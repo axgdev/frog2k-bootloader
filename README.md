@@ -24,11 +24,34 @@ The physical artifact is written to:
 build/sdcard/bios/bisrv.asd
 build/sdcard/log.txt
 build/sdcard/nuttx.cfg
+build/sdcard/bios/boot.cfg
 ```
 
 The ASD uses the stock SF2000 LCFG container format and is CRC-checked before
 it is produced. The image contains the NuttX explorer and the direct handoff
 path.
+
+`bios/boot.cfg` is generated with a safe default (`0` followed by
+`explore`). It is part of the SD-card interface and may be edited in a text
+editor. The first non-empty, non-comment line is the countdown in seconds
+(0--3600). Every following non-empty line is an option, interpreted relative
+to the SD-card root. The final option is always `explore`; it is added
+automatically if it is omitted. For example:
+
+```text
+# Wait ten seconds unless a button is pressed.
+10
+sf2000_linux.asd
+sf2000_nuttx.asd
+explore
+```
+
+When the first option is a boot image, the countdown starts immediately. Any
+button interrupts it and opens the configured option menu. `UP/DOWN` selects,
+`L/R` pages, `A` boots the selected configured image, and `B` (or the
+`explore` entry) opens the full file browser. A path may also begin with `/`;
+it is then interpreted as relative to the card root, while the explicit
+`/media/mmcblk0/...` spelling is accepted as well.
 
 ## Direct boot contract
 
@@ -42,9 +65,20 @@ header-to-entry gap and starts execution at `0x80001000`. A raw BIN is copied
 directly to `0x80001000`. The handoff stub is position-independent and is
 copied above the NuttX allocator before it overwrites the running image.
 
-This follows the MuFrog/Unifrog family loader contract. The selected image
+This follows the MuFrog/Unifrog family loader contract. Every regular file is
+launchable from the explorer; `.asd` selects the LCFG payload contract and
+any other extension is treated as a raw direct-boot image (the usual `.bin`
+case). The selected image
 must initialize its own stack, GP, caches, hardware, and interrupt state, as
 the handoff intentionally does not retain NuttX runtime state.
+
+For `.asd`, the bootloader first validates the complete image, copies it into
+the existing stock `BIOS/bisrv.asd` file through the vendor-compatible
+sector-write bridge, and arms WDT0 to re-enter the stock loader. The existing
+file's cluster chain is extended when necessary, so the operation is not
+limited to images smaller than the bootloader ASD. A failed write leaves the
+current explorer running and records the failure in retained logs. Raw files
+with other extensions continue to use the in-place direct handoff.
 
 ## QEMU checks
 
@@ -55,6 +89,8 @@ and `make qemu-family-input-smoke` checks the input routes.
 `make qemu-loader-smoke` exercises the embedded loader relocation and cache
 handoff. `make qemu-stock-chain-smoke` exercises the generated stock-loader /
 FAT32 chain and the raw-sector VFAT reader, including long names.
+`make qemu-boot-config-smoke` checks the countdown, any-button interruption,
+configured menu, automatic `explore` entry, and long-name browser fallback.
 
 QEMU does not currently emulate selecting a file through the physical stock
 FatFs ABI, so direct ASD/BIN selection remains a physical test. The build and
@@ -69,7 +105,7 @@ original card backed up. The explorer controls are:
 ```text
 UP/DOWN  select (UP at the first entry wraps to the bottom)
 L/R      page by one screen
-A        enter a directory or boot a selected ASD/BIN
+A        enter a directory or boot a selected regular file
 B        return to the parent directory
 ```
 
@@ -77,7 +113,7 @@ The panel backlight is held off until the first valid GE frame. This avoids
 both the SF2000 uninitialized-GRAM artifact and the GB300 white power-on
 flash. After entering a directory, select a known-good `bisrv.asd`, raw
 NuttX/Linux `.bin`, or other family image and press A. The browser reads
-normal long filenames and only treats `.asd` and `.bin` files as bootable.
+normal long filenames and treats every regular file as a possible boot image.
 
 If the screen stays blank, power-cycle quickly and inspect the recovered
 `log.txt`; the retained journal records `bootloader-explorer-start`,

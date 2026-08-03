@@ -3,6 +3,7 @@
 #include "sf2000_storage.h"
 #include "sf2000_sdio.h"
 
+#include <nuttx/cache.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -19,6 +20,7 @@
 #define SF2000_STORAGE_LFN_MAX 255u
 #define SF2000_STORAGE_DIRECTORY_SCAN_SECTORS 2048u
 #define SF2000_STORAGE_SECTOR_CACHE_COUNT 128u
+#define SF2000_VENDOR_DISK_WRITE_ADDR 0x81020020u
 #define SF2000_STORAGE_ROOT "/media/mmcblk0/"
 #define SF2000_STORAGE_ROOT_P1 "/media/mmcblk0p1/"
 #define SF2000_STORAGE_ROOT_P2 "/media/mmcblk0p2/"
@@ -29,6 +31,11 @@ typedef unsigned char sf2000_u8;
 typedef unsigned short sf2000_u16;
 typedef unsigned int sf2000_u32;
 typedef unsigned long long sf2000_u64;
+
+typedef int (*sf2000_vendor_disk_write_fn)(sf2000_u8 drive,
+                                           const sf2000_u8 *buffer,
+                                           sf2000_u32 sector,
+                                           sf2000_u32 count);
 
 /* These are the vendor FatFs objects used by the bootloader.  They are an
  * ABI, not a HCRTOS dependency; keeping the definition local makes the rest
@@ -429,7 +436,8 @@ static int sf2000_storage_scan_directory_sector(
   size_t component_length, struct sf2000_lfn_state *lfn, char *short_name,
   size_t short_name_capacity, sf2000_u32 *child_cluster,
   sf2000_u8 *attribute, sf2000_u32 *child_size,
-  sf2000_u8 *directory_sector)
+  sf2000_u8 *directory_sector, sf2000_u32 *found_sector,
+  sf2000_u32 *found_offset)
 {
   unsigned int offset;
 
@@ -488,6 +496,10 @@ static int sf2000_storage_scan_directory_sector(
           *child_cluster = (sf2000_u32)sf2000_storage_le16(entry + 20u) << 16 |
                            sf2000_storage_le16(entry + 26u);
           *child_size = sf2000_storage_le32(entry + 28u);
+          if (found_sector != NULL)
+            *found_sector = sector;
+          if (found_offset != NULL)
+            *found_offset = offset;
           return 0;
         }
       sf2000_lfn_reset(lfn);
@@ -504,7 +516,9 @@ static int sf2000_storage_find_component(const struct sf2000_fatfs *fs,
                                          size_t short_name_capacity,
                                          sf2000_u32 *child_cluster,
                                          sf2000_u8 *attribute,
-                                         sf2000_u32 *child_size)
+                                         sf2000_u32 *child_size,
+                                         sf2000_u32 *found_sector,
+                                         sf2000_u32 *found_offset)
 {
   static sf2000_u8 directory_sector[SF2000_STORAGE_SECTOR];
   static sf2000_u8 fat_sector[SF2000_STORAGE_SECTOR];
@@ -529,7 +543,7 @@ static int sf2000_storage_find_component(const struct sf2000_fatfs *fs,
           int result = sf2000_storage_scan_directory_sector(
             fs, fs->dirbase + sector, component, component_length, &lfn,
             short_name, short_name_capacity, child_cluster, attribute,
-            child_size, directory_sector);
+            child_size, directory_sector, found_sector, found_offset);
 
           if (result != 2)
             {
@@ -572,7 +586,7 @@ static int sf2000_storage_find_component(const struct sf2000_fatfs *fs,
           result = sf2000_storage_scan_directory_sector(
             fs, sector, component, component_length, &lfn, short_name,
             short_name_capacity, child_cluster, attribute, child_size,
-            directory_sector);
+            directory_sector, found_sector, found_offset);
           if (result != 2)
             {
               sf2000_retained_mark("nuttx-storage-find-result",
@@ -755,7 +769,8 @@ static int sf2000_storage_resolve_directory(const struct sf2000_fatfs *fs,
           sf2000_storage_find_component(fs, current, root, component,
                                         component_length, short_name,
                                         sizeof(short_name), &child_cluster,
-                                        &attribute, &child_size) != 0 ||
+                                        &attribute, &child_size, NULL,
+                                        NULL) != 0 ||
           (attribute & SF2000_FAT_ATTR_DIRECTORY) == 0u)
         {
           sf2000_retained_mark("nuttx-storage-dir-fail",
@@ -989,7 +1004,9 @@ static int sf2000_storage_resolve_file(const struct sf2000_fatfs *fs,
                                         const char *path,
                                         sf2000_u32 *cluster,
                                         sf2000_u32 *size,
-                                        sf2000_u8 *attribute)
+                                        sf2000_u8 *attribute,
+                                        sf2000_u32 *entry_sector,
+                                        sf2000_u32 *entry_offset)
 {
   const char *source = path;
   sf2000_u32 directory = fs->fs_type == 3u ? fs->dirbase : 0u;
@@ -1018,7 +1035,7 @@ static int sf2000_storage_resolve_file(const struct sf2000_fatfs *fs,
           sf2000_storage_find_component(
             fs, directory, root_directory, component, component_length,
             short_name, sizeof(short_name), &child_cluster,
-            &child_attribute, &child_size) != 0)
+            &child_attribute, &child_size, entry_sector, entry_offset) != 0)
         {
           return -1;
         }
@@ -1076,6 +1093,240 @@ static int sf2000_storage_read_file_sectors(const struct sf2000_fatfs *fs,
                             sector, count);
   sf2000_watchdog_storage_end(sector, result);
   return result;
+}
+
+static int sf2000_storage_write_sector(const struct sf2000_fatfs *fs,
+                                       sf2000_u32 sector,
+                                       const sf2000_u8 *buffer)
+{
+  sf2000_vendor_disk_write_fn disk_write =
+    (sf2000_vendor_disk_write_fn)SF2000_VENDOR_DISK_WRITE_ADDR;
+  int result;
+
+  if (fs == NULL || buffer == NULL ||
+      ((uintptr_t)buffer & (SF2000_STORAGE_SECTOR - 1u)) != 0u)
+    return -1;
+  up_flush_dcache((uintptr_t)buffer,
+                  (uintptr_t)buffer + SF2000_STORAGE_SECTOR);
+  sf2000_retained_mark("nuttx-storage-write-sector",
+                       SF2000_RETAINED_KIND_BOOT, sector);
+  sf2000_watchdog_storage_begin(sector);
+  result = disk_write(fs->pdrv, buffer, sector, 1u);
+  sf2000_watchdog_storage_end(sector, result);
+  return result;
+}
+
+static int sf2000_storage_fat_read_entry(const struct sf2000_fatfs *fs,
+                                         sf2000_u32 cluster,
+                                         sf2000_u32 *value,
+                                         sf2000_u8 *fat_sector)
+{
+  sf2000_u32 entry_bytes;
+  sf2000_u32 sector;
+  sf2000_u32 offset;
+
+  if (fs == NULL || value == NULL || fat_sector == NULL || cluster < 2u ||
+      cluster >= fs->n_fatent || (fs->fs_type != 2u && fs->fs_type != 3u))
+    return -1;
+  entry_bytes = fs->fs_type == 3u ? 4u : 2u;
+  offset = cluster * entry_bytes;
+  sector = fs->fatbase + offset / SF2000_STORAGE_SECTOR;
+  offset %= SF2000_STORAGE_SECTOR;
+  if (offset + entry_bytes > SF2000_STORAGE_SECTOR ||
+      sf2000_storage_read_sector(fs, sector, fat_sector) != 0)
+    return -1;
+  *value = fs->fs_type == 3u ?
+    sf2000_storage_le32(fat_sector + offset) & 0x0fffffffu :
+    sf2000_storage_le16(fat_sector + offset);
+  return 0;
+}
+
+static int sf2000_storage_fat_write_entry(const struct sf2000_fatfs *fs,
+                                          sf2000_u32 cluster,
+                                          sf2000_u32 value,
+                                          sf2000_u8 *fat_sector)
+{
+  sf2000_u32 entry_bytes;
+  sf2000_u32 fat;
+  sf2000_u32 sector;
+  sf2000_u32 offset;
+  sf2000_u32 old_value;
+
+  if (fs == NULL || fat_sector == NULL || cluster < 2u ||
+      cluster >= fs->n_fatent || (fs->fs_type != 2u && fs->fs_type != 3u))
+    return -1;
+  entry_bytes = fs->fs_type == 3u ? 4u : 2u;
+  offset = cluster * entry_bytes;
+  sector = offset / SF2000_STORAGE_SECTOR;
+  offset %= SF2000_STORAGE_SECTOR;
+  if (offset + entry_bytes > SF2000_STORAGE_SECTOR)
+    return -1;
+
+  for (fat = 0u; fat < fs->n_fats; fat++)
+    {
+      sf2000_u32 fat_sector_lba = fs->fatbase + fat * fs->fsize + sector;
+
+      if (sf2000_storage_read_sector(fs, fat_sector_lba, fat_sector) != 0)
+        return -1;
+      old_value = fs->fs_type == 3u ?
+        sf2000_storage_le32(fat_sector + offset) :
+        sf2000_storage_le16(fat_sector + offset);
+      if (fs->fs_type == 3u)
+        {
+          sf2000_u32 next = (old_value & 0xf0000000u) |
+                            (value & 0x0fffffffu);
+          fat_sector[offset] = (sf2000_u8)next;
+          fat_sector[offset + 1u] = (sf2000_u8)(next >> 8);
+          fat_sector[offset + 2u] = (sf2000_u8)(next >> 16);
+          fat_sector[offset + 3u] = (sf2000_u8)(next >> 24);
+        }
+      else
+        {
+          fat_sector[offset] = (sf2000_u8)value;
+          fat_sector[offset + 1u] = (sf2000_u8)(value >> 8);
+        }
+      if (sf2000_storage_write_sector(fs, fat_sector_lba, fat_sector) != 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int sf2000_storage_find_free_cluster(const struct sf2000_fatfs *fs,
+                                             sf2000_u32 *cluster,
+                                             sf2000_u8 *fat_sector)
+{
+  sf2000_u32 candidate;
+
+  for (candidate = 2u; candidate < fs->n_fatent; candidate++)
+    {
+      sf2000_u32 value;
+
+      if (sf2000_storage_fat_read_entry(fs, candidate, &value,
+                                        fat_sector) != 0)
+        return -1;
+      if (value == 0u)
+        {
+          *cluster = candidate;
+          return 0;
+        }
+    }
+  return -1;
+}
+
+static int sf2000_storage_install_stock_asd_physical(const void *image,
+                                                     size_t size)
+{
+  const struct sf2000_fatfs *fs =
+    (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
+  static sf2000_u8 fat_sector[SF2000_STORAGE_SECTOR]
+    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+  static sf2000_u8 directory_sector[SF2000_STORAGE_SECTOR]
+    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+  static sf2000_u8 write_sector[SF2000_STORAGE_SECTOR]
+    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+  sf2000_u32 cluster;
+  sf2000_u32 old_size;
+  sf2000_u8 attribute;
+  sf2000_u32 entry_sector;
+  sf2000_u32 entry_offset;
+  sf2000_u32 bytes_per_cluster;
+  sf2000_u32 required_clusters;
+  sf2000_u32 cluster_index;
+  sf2000_u32 remaining;
+  sf2000_u32 current_cluster;
+  const sf2000_u8 *source = (const sf2000_u8 *)image;
+
+  if (image == NULL || size == 0u || size > 0xffffffffu ||
+      fs->fs_type < 2u || fs->fs_type > 3u || fs->csize == 0u)
+    return -1;
+  if (sf2000_storage_resolve_file(
+        fs, "bios/bisrv.asd", &cluster, &old_size, &attribute,
+        &entry_sector, &entry_offset) != 0 ||
+      (attribute & SF2000_FAT_ATTR_DIRECTORY) != 0u)
+    {
+      sf2000_retained_mark("bootloader-stock-asd-missing",
+                           SF2000_RETAINED_KIND_BOOT, 0u);
+      return -1;
+    }
+
+  bytes_per_cluster = (sf2000_u32)fs->csize * SF2000_STORAGE_SECTOR;
+  required_clusters = (sf2000_u32)(((sf2000_u64)size + bytes_per_cluster -
+                                    1u) / bytes_per_cluster);
+  if (required_clusters == 0u || cluster < 2u ||
+      cluster >= fs->n_fatent)
+    return -1;
+  current_cluster = cluster;
+  remaining = (sf2000_u32)size;
+  for (cluster_index = 0u; cluster_index < required_clusters;
+       cluster_index++)
+    {
+      sf2000_u32 sector_index;
+
+      if (current_cluster < 2u || current_cluster >= fs->n_fatent)
+        return -1;
+      for (sector_index = 0u; sector_index < fs->csize; sector_index++)
+        {
+          sf2000_u32 lba = fs->database +
+            (current_cluster - 2u) * fs->csize + sector_index;
+          sf2000_u32 bytes = remaining > SF2000_STORAGE_SECTOR ?
+                             SF2000_STORAGE_SECTOR : remaining;
+
+          memset(write_sector, 0, sizeof(write_sector));
+          if (bytes != 0u)
+            memcpy(write_sector,
+                   source + (size - remaining), bytes);
+          if (sf2000_storage_write_sector(fs, lba, write_sector) != 0)
+            {
+              sf2000_retained_mark("bootloader-stock-asd-write-fail",
+                                   SF2000_RETAINED_KIND_BOOT, lba);
+              return -1;
+            }
+          if (remaining > bytes)
+            remaining -= bytes;
+          else
+            remaining = 0u;
+          if (remaining == 0u)
+            break;
+        }
+
+      if (cluster_index + 1u < required_clusters)
+        {
+          sf2000_u32 next;
+          int next_result = sf2000_storage_fat_next(
+            fs, current_cluster, &next, fat_sector);
+
+          if (next_result == 1)
+            {
+              if (sf2000_storage_find_free_cluster(fs, &next,
+                                                   fat_sector) != 0 ||
+                  sf2000_storage_fat_write_entry(
+                    fs, current_cluster, next, fat_sector) != 0 ||
+                  sf2000_storage_fat_write_entry(
+                    fs, next, fs->fs_type == 3u ? 0x0fffffffu : 0xffffu,
+                    fat_sector) != 0)
+                return -1;
+            }
+          else if (next_result != 0)
+            {
+              return -1;
+            }
+          current_cluster = next;
+        }
+    }
+  if (remaining != 0u)
+    return -1;
+
+  if (sf2000_storage_read_sector(fs, entry_sector, directory_sector) != 0)
+    return -1;
+  directory_sector[entry_offset + 28u] = (sf2000_u8)size;
+  directory_sector[entry_offset + 29u] = (sf2000_u8)(size >> 8);
+  directory_sector[entry_offset + 30u] = (sf2000_u8)(size >> 16);
+  directory_sector[entry_offset + 31u] = (sf2000_u8)(size >> 24);
+  if (sf2000_storage_write_sector(fs, entry_sector, directory_sector) != 0)
+    return -1;
+  sf2000_retained_mark("bootloader-stock-asd-installed",
+                       SF2000_RETAINED_KIND_BOOT, (sf2000_u32)size);
+  return 0;
 }
 #endif
 
@@ -1159,7 +1410,7 @@ static int sf2000_storage_read_file_manual(const char *path,
   sf2000_retained_mark("nuttx-storage-manual-open",
                        SF2000_RETAINED_KIND_BOOT, 1u);
   result = sf2000_storage_resolve_file(fs, fat_path, &cluster, &file_size,
-                                       &attribute);
+                                       &attribute, NULL, NULL);
   sf2000_retained_mark("nuttx-storage-manual-entry",
                        SF2000_RETAINED_KIND_BOOT,
                        (cluster & 0x00ffffffu) |
@@ -1276,6 +1527,19 @@ int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size)
 {
   return sf2000_storage_read_file_manual(path, destination, capacity, size);
+}
+
+int sf2000_storage_install_stock_asd(const void *image, size_t size)
+{
+#ifdef SF2000_NUTTX_QEMU
+  (void)image;
+  (void)size;
+  sf2000_retained_mark("bootloader-stock-asd-qemu-unsupported",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
+  return -1;
+#else
+  return sf2000_storage_install_stock_asd_physical(image, size);
+#endif
 }
 
 int sf2000_storage_list_directory(const char *path,
@@ -1406,6 +1670,19 @@ int sf2000_storage_list_directory(const char *path,
             }
           sf2000_retained_mark("nuttx-storage-unique",
                                SF2000_RETAINED_KIND_BOOT, unique_reads);
+
+          /* Keep the long-name assertions useful after the stress pass has
+           * filled the retained journal.  Normal builds do not compile this
+           * block, and the browser has already decoded these names above. */
+          if (result == 0)
+            {
+              size_t path_index;
+
+              for (path_index = 0u; path_index < *count; path_index++)
+                {
+                  sf2000_mark_path("ex", entries[path_index].name);
+                }
+            }
         }
       }
 #endif

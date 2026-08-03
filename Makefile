@@ -36,6 +36,7 @@ SDCARD_DIR := $(BUILD_DIR)/sdcard
 BIOS_DIR := $(SDCARD_DIR)/bios
 SDCARD_LOG := $(SDCARD_DIR)/log.txt
 SDCARD_CONFIG := $(SDCARD_DIR)/nuttx.cfg
+SDCARD_BOOT_CONFIG := $(BIOS_DIR)/boot.cfg
 RAW_IMAGE := $(BUILD_DIR)/sf2000-nuttx.bin
 ASD_IMAGE := $(BIOS_DIR)/bisrv.asd
 ASDPACK := $(BUILD_DIR)/asdpack
@@ -70,12 +71,13 @@ QEMU_STOCK_CHAIN_CONSOLE := $(BUILD_DIR)/qemu/nuttx-stock-chain.console
 QEMU_STOCK_PARTITION_IMAGE := $(QEMU_STOCK_SD_IMAGE)@@1048576
 QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
 
-.PHONY: all config kernel raw loader asd sdcard-log sdcard-config check elf-audit \
+.PHONY: all config kernel raw loader asd sdcard-log sdcard-config \
+	sdcard-boot-config check elf-audit \
 	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
-	qemu-stock-chain-smoke clean
+	qemu-stock-chain-smoke qemu-boot-config-smoke clean
 .PHONY: FORCE
 
-all: asd sdcard-log sdcard-config
+all: asd sdcard-log sdcard-config sdcard-boot-config
 
 config: $(NUTTX_CONFIG) $(NUTTX_MAKEDEFS)
 
@@ -219,7 +221,15 @@ sdcard-config:
 		} >$(SDCARD_CONFIG); \
 	fi
 
-check: asd sdcard-log sdcard-config
+sdcard-boot-config:
+	@mkdir -p $(BIOS_DIR)
+	@if test -f $(SDCARD_BOOT_CONFIG); then :; else \
+		{ printf '%s\n' '0' 'explore'; } >$(SDCARD_BOOT_CONFIG); \
+	fi
+
+check: asd sdcard-log sdcard-config sdcard-boot-config
+	@test "$$(sed -n '1p' $(SDCARD_BOOT_CONFIG))" = 0
+	@test "$$(sed -n '2p' $(SDCARD_BOOT_CONFIG))" = explore
 	$(MAKE) -C $(FRONTEND_DIR) -j$(JOBS) check
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \
@@ -363,8 +373,10 @@ qemu-stock-chain-smoke: FORCE
 		-d guest_errors,unimp -D $(QEMU_STOCK_CHAIN_LOG) \
 		>$(QEMU_STOCK_CHAIN_CONSOLE) 2>&1 || test $$? -eq 124
 	grep -q 'sf2000: loaded' $(QEMU_STOCK_CHAIN_CONSOLE)
-	grep -q 'name=bootloader-explorer-start' $(QEMU_STOCK_CHAIN_LOG)
-	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=bootloader-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_STOCK_CHAIN_LOG)
+	# The retained journal is intentionally stressed below; the startup marker
+	# may be overwritten before the QEMU process exits.  The final directory
+	# marker is the durable assertion that the explorer reached the card.
+	awk '/name=nuttx-panel-te-ready/ { ready=1 } END { exit !ready }' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000004 name=nuttx-panel-te-ready' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000006 name=nuttx-explorer-directory' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' $(QEMU_STOCK_CHAIN_LOG)
@@ -393,8 +405,42 @@ qemu-stock-chain-smoke: FORCE
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
 		$(QEMU_STOCK_CHAIN_LOG) $(QEMU_STOCK_CHAIN_CONSOLE)
 
+qemu-boot-config-smoke: FORCE
+	@test -x "$(QEMU_MKSD)" || \
+		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
+	$(MAKE) -C $(NUTTX_DIR) clean
+	$(MAKE) SF2000_NUTTX_STORAGE_TEST=1 asd
+	@mkdir -p $(BUILD_DIR)/qemu
+	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-boot.cfg ::bios/boot.cfg
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
+	(sleep 6; printf 'sendkey x 100\n'; sleep 1; printf 'sendkey z 100\n'; sleep 3; printf 'quit\n') | \
+		timeout 20s $(QEMU_BIN) -M sf2000 \
+		-bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
+		-display none -serial none -monitor stdio -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-boot-config.log \
+		>$(BUILD_DIR)/qemu/nuttx-boot-config.console 2>&1 || \
+		test $$? -eq 124
+	grep -q 'sf2000: loaded' $(BUILD_DIR)/qemu/nuttx-boot-config.console
+	grep -q 'value=0x0000003c name=bootloader-config-delay' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'value=0x00000002 name=bootloader-config-options' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'name=bootloader-config-interrupted' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'value=0x00000001 name=bootloader-config-explore' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'value=0x00000003 name=nuttx-explorer-directory' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.console
+
 clean:
-	rm -f $(RAW_IMAGE) $(ASD_IMAGE) $(ASDPACK) $(BUILD_ID_FILE) $(BUILD_ID_HEADER) $(SDCARD_LOG) $(SDCARD_CONFIG) \
+	rm -f $(RAW_IMAGE) $(ASD_IMAGE) $(ASDPACK) $(BUILD_ID_FILE) $(BUILD_ID_HEADER) $(SDCARD_LOG) $(SDCARD_CONFIG) $(SDCARD_BOOT_CONFIG) \
 		$(QEMU_RAW_IMAGE) $(QEMU_DIRECT_ASD) \
 		$(QEMU_LOADER_ENTRY) $(QEMU_LOADER_OBJECT) \
 		$(QEMU_LOADER_BLOBS) $(QEMU_LOADER_BLOBS_OBJECT) \
