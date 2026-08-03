@@ -1,0 +1,16 @@
+/.deps/
+/build/*
+!/build/sdcard/
+/build/sdcard/*
+!/build/sdcard/bios/
+/build/sdcard/bios/*
+!/build/sdcard/bios/.keep
+
+# NuttX emits its board objects and stages the shared frontend source here.
+/boards/mips/sf2000/src/*.o
+/boards/mips/sf2000/src/*.a
+/boards/mips/sf2000/src/Make.dep
+/boards/mips/sf2000/src/.depend
+/boards/mips/sf2000/src/sf2000_nuttx_frontend.c
+/arch/mips/src/sf2000/*.o
+/arch/mips/src/sf2000/*.a

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if ARCH_CHIP_MIPS_CUSTOM
+
+config SF2000
+	bool
+	default y
+
+endif

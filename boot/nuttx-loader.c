@@ -1,0 +1,695 @@
+/* SPDX-License-Identifier: MIT */
+
+/*
+ * Small pre-NuttX loader for the SF2000 ASD image.
+ *
+ * The stock boot ROM can load and enter an ASD payload, but it does not know
+ * about the retained NuttX journal.  This loader therefore does the one job
+ * which must happen before NuttX starts: recover the previous retained RAM
+ * into the preallocated SD-root log.txt.  It then copies the raw NuttX image
+ * to its linked address and enters it.
+ *
+ * This is deliberately freestanding and uses only the ROM FatFs/disk entry
+ * points already used by the Linux loader.  It does not depend on HCRTOS or
+ * on any NuttX headers.
+ */
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned int usize;
+typedef unsigned long uintptr;
+
+#define UART_BASE 0xb8818600u
+#define UART_THR 0
+#define UART_LSR 5
+#define UART_LSR_THRE 0x20u
+
+#define KSEG0_BASE 0x80000000u
+#define RAM_TOP 0x88000000u
+#define ROM_F_MOUNT_ADDR 0x8101f044u
+#define ROM_F_OPEN_ADDR 0x8101f0d4u
+#define ROM_DISK_READ_ADDR 0x8101ffb4u
+#define ROM_DISK_WRITE_ADDR 0x81020020u
+#define ROM_CACHE_FLUSH_ADDR 0x810032f4u
+
+#define LOG_SECTOR_SIZE 512u
+#define LOG_LIMIT 262144u
+#define FA_READ 0x01u
+#define MOUNT_TRIES 4u
+
+#define PROGRESS_ADDR 0xa7a00000u
+#define RAW_DIAG_ADDR 0xa7a10000u
+#define PROGRESS_MAGIC 0x52504653u
+#define PROGRESS_VERSION 1u
+#define PROGRESS_ENTRIES 1024u
+#define PROGRESS_NAME_LEN 32u
+#define HANDOFF_STORE_ADDR 0xa7f00000u
+#define HANDOFF_EXEC_ADDR 0xa7f00000u
+/* The loader's BSS is overwritten when the embedded NuttX image is moved to
+ * 0x80001000.  FatFs keeps a pointer to the object passed to f_mount, so the
+ * mounted volume must live in retained high RAM for the whole NuttX session. */
+#define HANDOFF_VENDOR_GP_ADDR 0xa7f01800u
+#define HANDOFF_FATFS_ADDR 0xa7f02000u
+
+#ifndef LOADER_BUILD_TAG
+#define LOADER_BUILD_TAG "unknown"
+#endif
+
+typedef unsigned long long u64;
+
+struct fatfs {
+	u8 fs_type;
+	u8 pdrv;
+	u8 n_fats;
+	u8 wflag;
+	u8 fsi_flag;
+	u8 reserved0;
+	u16 id;
+	u16 n_rootdir;
+	u16 csize;
+	void *lfnbuf;
+	u8 *dirbuf;
+	u32 last_clst;
+	u32 free_clst;
+	u32 cdir;
+	u32 cdc_scl;
+	u32 cdc_size;
+	u32 cdc_ofs;
+	u32 n_fatent;
+	u32 fsize;
+	u32 volbase;
+	u32 fatbase;
+	u32 dirbase;
+	u32 database;
+	u32 bitbase;
+	u32 winsect;
+	u8 win[LOG_SECTOR_SIZE];
+};
+
+struct ffobjid {
+	struct fatfs *fs;
+	u16 id;
+	u8 attr;
+	u8 stat;
+	u32 sclust;
+	u8 reserved0[4];
+	u64 objsize;
+	u32 n_cont;
+	u32 n_frag;
+	u32 c_scl;
+	u32 c_size;
+	u32 c_ofs;
+	u8 reserved1[4];
+};
+
+struct fil {
+	struct ffobjid obj;
+	u8 flag;
+	u8 err;
+	u8 reserved0[6];
+	u64 fptr;
+	u32 clust;
+	u32 sect;
+	u32 dir_sect;
+	u8 *dir_ptr;
+	u8 buf[LOG_SECTOR_SIZE];
+};
+
+struct progress_entry {
+	u32 seq;
+	u32 kind;
+	u32 value;
+	u32 name_ptr;
+	char name[PROGRESS_NAME_LEN];
+};
+
+struct progress_log {
+	u32 magic;
+	u32 version;
+	u32 seq;
+	u32 write_index;
+	u32 wrapped;
+	u32 reserved[3];
+	struct progress_entry entries[PROGRESS_ENTRIES];
+};
+
+typedef int (*rom_f_mount_fn)(struct fatfs *fs, const char *path, u8 opt);
+typedef int (*rom_f_open_fn)(struct fil *fp, const char *path, u8 mode);
+typedef int (*rom_disk_read_fn)(u8 pdrv, u8 *buff, u32 sector, u32 count);
+typedef int (*rom_disk_write_fn)(u8 pdrv, const u8 *buff, u32 sector,
+		 u32 count);
+typedef void (*rom_cache_flush_fn)(void *addr, unsigned long len);
+
+static rom_f_mount_fn const rom_f_mount =
+	(rom_f_mount_fn)ROM_F_MOUNT_ADDR;
+static rom_f_open_fn const rom_f_open = (rom_f_open_fn)ROM_F_OPEN_ADDR;
+static rom_disk_read_fn const rom_disk_read =
+	(rom_disk_read_fn)ROM_DISK_READ_ADDR;
+static rom_disk_write_fn const rom_disk_write =
+	(rom_disk_write_fn)ROM_DISK_WRITE_ADDR;
+static rom_cache_flush_fn const rom_cache_flush =
+	(rom_cache_flush_fn)ROM_CACHE_FLUSH_ADDR;
+
+extern u8 __bss_start[];
+extern u8 __bss_end[];
+extern const u8 nuttx_payload_start[];
+extern const u8 nuttx_payload_end[];
+extern const u8 nuttx_payload_handoff_start[];
+extern const u8 nuttx_payload_handoff_end[];
+
+static struct fatfs * const log_fs =
+	(struct fatfs *)(uintptr)HANDOFF_FATFS_ADDR;
+static struct fil log_file;
+static u8 log_sector[LOG_SECTOR_SIZE];
+static u8 log_fat_sector[LOG_SECTOR_SIZE];
+static u8 log_live_sector[LOG_SECTOR_SIZE];
+static u32 log_fat_lba = 0xffffffffu;
+static u32 log_sector_index = 0xffffffffu;
+static u32 log_pos;
+static u32 log_limit;
+static int log_ready;
+static int log_tried;
+static volatile struct progress_log * const progress_log =
+	(volatile struct progress_log *)PROGRESS_ADDR;
+
+static volatile u32 * const loader_diag =
+	(volatile u32 *)RAW_DIAG_ADDR;
+
+static void uart_putc(char ch)
+{
+	volatile u8 *uart = (volatile u8 *)UART_BASE;
+	unsigned int timeout = 100000;
+
+	if (ch == '\n')
+		uart_putc('\r');
+	while (timeout-- != 0 && (uart[UART_LSR] & UART_LSR_THRE) == 0)
+		;
+	uart[UART_THR] = (u8)ch;
+}
+
+static void uart_puts(const char *s)
+{
+	while (*s != '\0')
+		uart_putc(*s++);
+}
+
+static void uart_hex(u32 value)
+{
+	static const char digits[] = "0123456789abcdef";
+	int shift;
+
+	uart_puts("0x");
+	for (shift = 28; shift >= 0; shift -= 4)
+		uart_putc(digits[(value >> shift) & 0xfu]);
+}
+
+static u32 le16(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8);
+}
+
+static u32 le32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) |
+		((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static int rom_word_present(u32 value)
+{
+	return value != 0 && value != 0xffffffffu;
+}
+
+static int rom_call_present(u32 address)
+{
+	return rom_word_present(*(volatile u32 *)address);
+}
+
+static void zero_memory(u8 *memory, usize size)
+{
+	u32 i;
+
+	for (i = 0; i < size; i++)
+		memory[i] = 0;
+}
+
+static void zero_sector(u8 *sector)
+{
+	zero_memory(sector, LOG_SECTOR_SIZE);
+}
+
+static void loader_delay(void)
+{
+	volatile u32 i;
+
+	/* A quick powercycle can leave the card controller between the stock
+	 * loader's final read and the next f_mount call.  This delay is used only
+	 * after a failed mount, so the normal boot path is unchanged. */
+	for (i = 0; i < 4000000u; i++)
+		__asm__ volatile ("nop");
+}
+
+static int log_fat_next(u32 cluster, u32 *next)
+{
+	u32 fat_offset;
+	u32 fat_lba;
+	u32 offset;
+	u32 value;
+
+	if (cluster < 2 || cluster >= log_fs->n_fatent)
+		return -1;
+
+	if (log_fs->fs_type == 3) {
+		fat_offset = cluster * 4u;
+		fat_lba = log_fs->fatbase + fat_offset / LOG_SECTOR_SIZE;
+		offset = fat_offset % LOG_SECTOR_SIZE;
+		if (fat_lba != log_fat_lba) {
+			if (rom_disk_read(log_fs->pdrv, log_fat_sector,
+					fat_lba, 1) != 0)
+				return -1;
+			log_fat_lba = fat_lba;
+		}
+		value = le32(log_fat_sector + offset) & 0x0fffffffu;
+		if (value >= 0x0ffffff8u)
+			return 1;
+		*next = value;
+		return 0;
+	}
+
+	if (log_fs->fs_type == 2) {
+		fat_offset = cluster * 2u;
+		fat_lba = log_fs->fatbase + fat_offset / LOG_SECTOR_SIZE;
+		offset = fat_offset % LOG_SECTOR_SIZE;
+		if (fat_lba != log_fat_lba) {
+			if (rom_disk_read(log_fs->pdrv, log_fat_sector,
+					fat_lba, 1) != 0)
+				return -1;
+			log_fat_lba = fat_lba;
+		}
+		value = le16(log_fat_sector + offset);
+		if (value >= 0xfff8u)
+			return 1;
+		*next = value;
+		return 0;
+	}
+
+	return -1;
+}
+
+static int log_file_lba(u32 file_sector, u32 *lba)
+{
+	u32 cluster = log_file.obj.sclust;
+	u32 cluster_index;
+	u32 sector_in_cluster;
+
+	if (log_fs->csize == 0 || cluster < 2)
+		return -1;
+
+	cluster_index = file_sector / log_fs->csize;
+	sector_in_cluster = file_sector % log_fs->csize;
+	while (cluster_index-- != 0) {
+		u32 next = 0;
+		int ret = log_fat_next(cluster, &next);
+
+		if (ret != 0)
+			return -1;
+		cluster = next;
+	}
+
+	if (cluster < 2 || cluster >= log_fs->n_fatent)
+		return -1;
+	*lba = log_fs->database + (cluster - 2u) * log_fs->csize +
+		sector_in_cluster;
+	return 0;
+}
+
+static void bootlog_flush_current(void)
+{
+	u32 lba;
+
+	if (!log_ready || log_sector_index == 0xffffffffu)
+		return;
+	if (log_file_lba(log_sector_index, &lba) != 0)
+		return;
+	if (rom_call_present(ROM_CACHE_FLUSH_ADDR))
+		rom_cache_flush(log_sector, LOG_SECTOR_SIZE);
+	rom_disk_write(log_fs->pdrv, log_sector, lba, 1);
+}
+
+static void bootlog_open_sector(u32 sector_index)
+{
+	if (sector_index == log_sector_index)
+		return;
+	bootlog_flush_current();
+	zero_sector(log_sector);
+	log_sector_index = sector_index;
+}
+
+static void bootlog_putc(char ch)
+{
+	u32 off;
+
+	if (!log_ready || log_pos >= log_limit)
+		return;
+	bootlog_open_sector(log_pos / LOG_SECTOR_SIZE);
+	off = log_pos % LOG_SECTOR_SIZE;
+	log_sector[off] = (u8)ch;
+	log_pos++;
+	if (log_pos % LOG_SECTOR_SIZE == 0) {
+		bootlog_flush_current();
+		log_sector_index = 0xffffffffu;
+	} else if (off + 1u < LOG_SECTOR_SIZE) {
+		log_sector[off + 1u] = 0;
+	}
+}
+
+static void bootlog_flush(void)
+{
+	u32 off;
+
+	if (!log_ready || log_sector_index == 0xffffffffu)
+		return;
+	off = log_pos % LOG_SECTOR_SIZE;
+	if (off < LOG_SECTOR_SIZE)
+		log_sector[off] = 0;
+	bootlog_flush_current();
+}
+
+static void bootlog_puts(const char *s)
+{
+	while (*s != '\0')
+		bootlog_putc(*s++);
+}
+
+static void bootlog_hex(u32 value)
+{
+	static const char digits[] = "0123456789abcdef";
+	int shift;
+
+	bootlog_puts("0x");
+	for (shift = 28; shift >= 0; shift -= 4)
+		bootlog_putc(digits[(value >> shift) & 0xfu]);
+}
+
+static void progress_reset(void)
+{
+	u32 i;
+
+	progress_log->magic = PROGRESS_MAGIC;
+	progress_log->version = PROGRESS_VERSION;
+	progress_log->seq = 0;
+	progress_log->write_index = 0;
+	progress_log->wrapped = 0;
+	for (i = 0; i < PROGRESS_ENTRIES; i++) {
+		progress_log->entries[i].seq = 0;
+		progress_log->entries[i].kind = 0;
+		progress_log->entries[i].value = 0;
+		progress_log->entries[i].name_ptr = 0;
+		progress_log->entries[i].name[0] = '\0';
+	}
+}
+
+static void bootlog_dump_raw_diag(void)
+{
+	volatile u32 *diag = (volatile u32 *)RAW_DIAG_ADDR;
+	u32 i;
+
+	bootlog_puts("raw diag addr=");
+	bootlog_hex(RAW_DIAG_ADDR);
+	for (i = 0; i < 96; i++) {
+		bootlog_puts(" w");
+		bootlog_hex(i);
+		bootlog_puts("=");
+		bootlog_hex(diag[i]);
+	}
+	bootlog_puts("\n");
+}
+
+static void bootlog_dump_entry(volatile struct progress_entry *entry)
+{
+	u32 i;
+
+	if (entry->seq == 0)
+		return;
+	bootlog_puts("progress seq=");
+	bootlog_hex(entry->seq);
+	bootlog_puts(" kind=");
+	bootlog_hex(entry->kind);
+	bootlog_puts(" value=");
+	bootlog_hex(entry->value);
+	bootlog_puts(" name=");
+	for (i = 0; i < PROGRESS_NAME_LEN && entry->name[i] != '\0'; i++)
+		bootlog_putc(entry->name[i]);
+	bootlog_puts(" ptr=");
+	bootlog_hex(entry->name_ptr);
+	bootlog_puts("\n");
+}
+
+static void bootlog_dump_previous_progress(void)
+{
+	u32 i;
+	u32 count;
+	u32 start;
+
+	bootlog_puts("progress raw addr=");
+	bootlog_hex(PROGRESS_ADDR);
+	bootlog_puts(" magic=");
+	bootlog_hex(progress_log->magic);
+	bootlog_puts(" version=");
+	bootlog_hex(progress_log->version);
+	bootlog_puts(" seq=");
+	bootlog_hex(progress_log->seq);
+	bootlog_puts(" write=");
+	bootlog_hex(progress_log->write_index);
+	bootlog_puts(" wrapped=");
+	bootlog_hex(progress_log->wrapped);
+	bootlog_puts("\n");
+	bootlog_dump_raw_diag();
+
+	if (progress_log->version != PROGRESS_VERSION ||
+		progress_log->seq == 0 ||
+		progress_log->write_index > PROGRESS_ENTRIES ||
+		progress_log->wrapped > 1)
+		return;
+
+	count = progress_log->wrapped ? PROGRESS_ENTRIES :
+		progress_log->write_index;
+	start = progress_log->wrapped ? progress_log->write_index : 0;
+	if (start >= PROGRESS_ENTRIES)
+		start = 0;
+	for (i = 0; i < count; i++)
+		bootlog_dump_entry(&progress_log->entries[
+			(start + i) % PROGRESS_ENTRIES]);
+}
+
+static void bootlog_dump_previous_live_sector(void)
+{
+	u32 sector_index;
+	u32 lba;
+	u32 i;
+
+	if (!log_ready || log_limit < LOG_SECTOR_SIZE * 2u)
+		return;
+	sector_index = log_limit / LOG_SECTOR_SIZE - 1u;
+	if (log_file_lba(sector_index, &lba) != 0 ||
+		rom_disk_read(log_fs->pdrv, log_live_sector, lba, 1) != 0)
+		return;
+
+	bootlog_puts("previous live sector index=");
+	bootlog_hex(sector_index);
+	bootlog_puts(" lba=");
+	bootlog_hex(lba);
+	bootlog_puts(" first=");
+	bootlog_hex(le32(log_live_sector));
+	bootlog_puts("\n");
+	if (log_live_sector[0] == 0)
+		return;
+	bootlog_puts("previous live text begin\n");
+	for (i = 0; i < LOG_SECTOR_SIZE && log_live_sector[i] != 0; i++) {
+		char ch = (char)log_live_sector[i];
+		if (ch == '\n' || ch == '\r' || ch == '\t' ||
+			(ch >= ' ' && ch <= '~'))
+			bootlog_putc(ch);
+		else
+			bootlog_putc('.');
+	}
+	bootlog_puts("\nprevious live text end\n");
+}
+
+static void bootlog_init(void)
+{
+	u32 attempt;
+	u32 attempts = 0;
+	int rc = -1;
+
+	if (log_tried)
+		return;
+	log_tried = 1;
+	if (!rom_call_present(ROM_F_MOUNT_ADDR) ||
+		!rom_call_present(ROM_F_OPEN_ADDR) ||
+		!rom_call_present(ROM_DISK_READ_ADDR) ||
+		!rom_call_present(ROM_DISK_WRITE_ADDR)) {
+		uart_puts("nuttx-loader: ROM storage hooks unavailable\n");
+		return;
+	}
+
+	uart_puts("nuttx-loader: ROM storage hooks present\n");
+	uart_puts("nuttx-loader: vendor gp=");
+	uart_hex(*(volatile u32 *)HANDOFF_VENDOR_GP_ADDR);
+	uart_puts(" fatfs=");
+	uart_hex(HANDOFF_FATFS_ADDR);
+	uart_puts("\n");
+	uart_puts("nuttx-loader: f_mount begin\n");
+	loader_diag[7] = 0x4d000000u;
+	for (attempt = 0; attempt < MOUNT_TRIES; attempt++) {
+		attempts = attempt + 1u;
+		zero_memory((u8 *)log_fs, sizeof(*log_fs));
+		rc = rom_f_mount(log_fs, "", 1);
+		if (rc == 0)
+			break;
+		loader_diag[7] = 0x4d000000u |
+			((attempt + 1u) << 16) | ((u32)rc & 0xffffu);
+		if (attempt + 1u < MOUNT_TRIES)
+			loader_delay();
+	}
+	if (rc == 0)
+		loader_diag[7] = 0x4d800000u |
+			((attempt + 1u) << 16) | log_fs->fs_type;
+	uart_puts("nuttx-loader: f_mount end rc=");
+	uart_hex((u32)rc);
+	uart_puts(" attempts=");
+	uart_hex(attempts);
+	uart_puts(" fs_type=");
+	uart_hex(log_fs->fs_type);
+	uart_puts("\n");
+	if (rc != 0) {
+		uart_puts("nuttx-loader: f_mount rc=");
+		uart_hex((u32)rc);
+		uart_puts("\n");
+		return;
+	}
+	uart_puts("nuttx-loader: f_open begin\n");
+	rc = rom_f_open(&log_file, "log.txt", FA_READ);
+	uart_puts("nuttx-loader: f_open end rc=");
+	uart_hex((u32)rc);
+	uart_puts("\n");
+	if (rc != 0 || log_file.obj.fs == (void *)0 ||
+		log_file.obj.sclust < 2 || log_file.obj.objsize < LOG_SECTOR_SIZE) {
+		loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
+		uart_puts("nuttx-loader: log.txt unavailable rc=");
+		uart_hex((u32)rc);
+		uart_puts("\n");
+		return;
+	}
+
+	log_limit = log_file.obj.objsize < LOG_LIMIT ?
+		(u32)log_file.obj.objsize : LOG_LIMIT;
+	log_ready = 1;
+	log_pos = 0;
+	log_fat_lba = 0xffffffffu;
+	log_sector_index = 0xffffffffu;
+	bootlog_puts("loader mount=ok attempts=");
+	bootlog_hex(attempts);
+	bootlog_puts(" fs_type=");
+	bootlog_hex(log_fs->fs_type);
+	bootlog_puts("\n");
+	bootlog_puts("sf2000-nuttx loader bootlog\n");
+	bootlog_puts("loader build=" LOADER_BUILD_TAG "\n");
+	bootlog_dump_previous_live_sector();
+	bootlog_dump_previous_progress();
+	bootlog_flush();
+}
+
+static void clear_bss(void)
+{
+	u8 *p;
+
+	for (p = __bss_start; p < __bss_end; p++)
+		*p = 0;
+}
+
+static void disable_interrupts(void)
+{
+	u32 status;
+
+	__asm__ volatile(
+		"mfc0 %0, $12\n\t"
+		"li $8, -2\n\t"
+		"and %0, %0, $8\n\t"
+		"mtc0 %0, $12\n\t"
+		"nop\n\t"
+		"nop\n\t"
+		"nop"
+		: "=&r"(status) : : "$8", "memory");
+}
+
+static void copy_forward(u8 *dst, const u8 *src, usize len)
+{
+	while (len-- != 0)
+		*dst++ = *src++;
+}
+
+static void copy_handoff_to_high_ram(void)
+{
+	usize handoff_size = (usize)(nuttx_payload_handoff_end -
+		nuttx_payload_handoff_start);
+
+	if (handoff_size == 0 || handoff_size > 0x1000u) {
+		uart_puts("nuttx-loader: invalid handoff blob\n");
+		for (;;)
+			;
+	}
+
+	/* KSEG1 prevents a dirty D-cache alias from hiding the copied code. */
+	copy_forward((u8 *)HANDOFF_STORE_ADDR, nuttx_payload_handoff_start,
+		handoff_size);
+	__asm__ volatile("sync" ::: "memory");
+}
+
+typedef void (*nuttx_handoff_fn)(const u8 *payload, usize payload_size);
+
+void nuttx_loader_main(void)
+{
+	usize payload_size;
+	u32 vendor_gp;
+
+	/* The stock loader enters an ASD with the vendor FatFs $gp already live.
+	 * Capture it before NuttX installs its own ABI globals. */
+	__asm__ volatile("move %0, $gp" : "=r"(vendor_gp));
+	*(volatile u32 *)HANDOFF_VENDOR_GP_ADDR = vendor_gp;
+	clear_bss();
+	disable_interrupts();
+	uart_puts("\nnuttx-loader: start\n");
+#ifdef NUTTX_LOADER_SKIP_STORAGE
+	uart_puts("nuttx-loader: storage recovery skipped for QEMU handoff test\n");
+#else
+	bootlog_init();
+#endif
+	progress_reset();
+	bootlog_puts("stage loader-entry\n");
+	bootlog_flush();
+
+	payload_size = (usize)(nuttx_payload_end - nuttx_payload_start);
+	uart_puts("nuttx-loader: payload=");
+	uart_hex((u32)payload_size);
+	uart_puts("\n");
+	if (payload_size == 0 || payload_size > RAM_TOP - KSEG0_BASE) {
+		uart_puts("nuttx-loader: invalid payload\n");
+		for (;;)
+			;
+	}
+
+	bootlog_puts("stage loader-handoff\n");
+	bootlog_puts("payload=");
+	bootlog_hex((u32)payload_size);
+	bootlog_puts("\n");
+	bootlog_flush();
+	copy_handoff_to_high_ram();
+	uart_puts("nuttx-loader: handoff copied\n");
+	/* The high-RAM routine can no longer be affected by payload overwrite. */
+	((nuttx_handoff_fn)(uintptr)HANDOFF_EXEC_ADDR)(nuttx_payload_start,
+		payload_size);
+
+	for (;;)
+		;
+}

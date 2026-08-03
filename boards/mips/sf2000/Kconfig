@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if ARCH_BOARD_CUSTOM
+endif

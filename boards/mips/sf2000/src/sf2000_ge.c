@@ -1,0 +1,160 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <nuttx/arch.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <arch/chip/chip.h>
+#include <arch/chip/retained.h>
+
+#include "sf2000_board.h"
+
+#define SF2000_GE_CLOCK_BIT 4u
+#define SF2000_GE_NODE_WORDS 9u
+#define SF2000_GE_NODE_BYTES (SF2000_GE_NODE_WORDS * sizeof(uint32_t))
+#define SF2000_GE_WAIT_MS 100u
+#define SF2000_GE_SW_ACCESS (1u << 31)
+#define SF2000_GE_IRQ_ENABLE (1u << 17)
+
+static uint32_t g_ge_next;
+static unsigned int g_ge_frames;
+static int g_ge_ready;
+
+static volatile uint32_t *sf2000_ge_context(void)
+{
+  return (volatile uint32_t *)SF2000_KSEG1(SF2000_GE_QUEUE_PHYS);
+}
+
+static volatile uint32_t *sf2000_ge_node(uint32_t physical)
+{
+  return (volatile uint32_t *)SF2000_KSEG1(physical);
+}
+
+static int sf2000_ge_wait(void)
+{
+  uint32_t status;
+  unsigned int elapsed;
+
+  for (elapsed = 0; elapsed < SF2000_GE_WAIT_MS; elapsed++)
+    {
+      status = SF2000_REG32(SF2000_GE_STATUS);
+      if ((status & SF2000_GE_STATUS_BUSY) == 0u)
+        {
+          if ((status & SF2000_GE_STATUS_DONE) != 0u)
+            {
+              /* STATUS is write-one-to-clear on HC15xx. */
+              SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
+            }
+          return 0;
+        }
+      up_mdelay(1);
+    }
+
+  return -1;
+}
+
+int sf2000_ge_initialize(void)
+{
+  volatile uint32_t *context = sf2000_ge_context();
+  uint32_t control;
+
+  /* The GE clock gate is active-low.  This is the same operation as the
+   * vendor hc_clk_enable(GE_CLK), and is required when NuttX starts without
+   * the HCRTOS GE driver having probed first. */
+  SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &= ~(1u << SF2000_GE_CLOCK_BIT);
+
+  memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
+  context[0] = SF2000_GE_QUEUE_MIN;
+  context[1] = SF2000_GE_QUEUE_MAX;
+  context[5] = SF2000_GE_QUEUE_MAX;
+  context[6] = SF2000_GE_QUEUE_MIN;
+  g_ge_next = SF2000_GE_QUEUE_MIN;
+
+  control = SF2000_REG32(SF2000_GE_CTRL);
+  SF2000_REG32(SF2000_GE_CTRL) = control | SF2000_GE_SW_ACCESS |
+                                 SF2000_GE_IRQ_ENABLE;
+  g_ge_ready = 1;
+  sf2000_retained_mark("nuttx-ge-ready", SF2000_RETAINED_KIND_BOOT,
+                       SF2000_GE_QUEUE_PHYS);
+  return 0;
+}
+
+static int sf2000_ge_submit_copy(void)
+{
+  volatile uint32_t *context;
+  volatile uint32_t *node;
+  uint32_t first;
+  uint32_t last;
+  uint32_t control;
+
+  if (!g_ge_ready || sf2000_ge_wait() < 0)
+    {
+      return -1;
+    }
+
+  if (g_ge_next + SF2000_GE_NODE_BYTES > SF2000_GE_QUEUE_MAX)
+    {
+      /* A synchronous one-node submission leaves no old work in flight.  A
+       * wrapped HQ_FIRST is nevertheless a hardware contract: publish the
+       * command context immediately before the queue, including the old
+       * consumer pointer, before rewinding the producer. */
+      uint32_t old_first = SF2000_REG32(SF2000_GE_HQ_FIRST);
+
+      context = sf2000_ge_context();
+      context[0] = SF2000_GE_QUEUE_MIN;
+      context[1] = SF2000_GE_QUEUE_MAX;
+      context[5] = old_first;
+      context[6] = SF2000_GE_QUEUE_MIN | 1u;
+      __asm__ volatile ("sync" : : : "memory");
+      g_ge_next = SF2000_GE_QUEUE_MIN;
+    }
+
+  first = g_ge_next;
+  last = first + SF2000_GE_NODE_BYTES - sizeof(uint32_t);
+  node = sf2000_ge_node(first);
+
+  /* HCGE's direct RGB16 blit node.  The GE copies the complete render
+   * surface into the fixed GMA scanout surface; the panel never observes the
+   * partially rendered source. */
+  node[0] = 0x02000307u;
+  node[1] = 0x00000002u;
+  node[2] = SF2000_FRAMEBUFFER;
+  node[3] = (6u << 12) | (SF2000_FRAMEBUFFER_STRIDE / 2u);
+  node[4] = SF2000_RENDER_FRAMEBUFFER;
+  node[5] = (6u << 12) | (SF2000_FRAMEBUFFER_STRIDE / 2u);
+  node[6] = 0u;
+  node[7] = (SF2000_FRAMEBUFFER_H << 16) | SF2000_FRAMEBUFFER_W;
+  node[8] = 0u;
+  __asm__ volatile ("sync" : : : "memory");
+
+  SF2000_REG32(SF2000_GE_HQ_FIRST) = first;
+  SF2000_REG32(SF2000_GE_HQ_LAST) = last;
+  control = SF2000_REG32(SF2000_GE_CTRL);
+  SF2000_REG32(SF2000_GE_CTRL) = control | SF2000_GE_SW_ACCESS |
+                                 SF2000_GE_IRQ_ENABLE;
+  SF2000_REG32(SF2000_GE_START) = SF2000_REG32(SF2000_GE_START) | 2u;
+  g_ge_next = last + sizeof(uint32_t);
+  return 0;
+}
+
+int sf2000_ge_copy_frame(void)
+{
+  if (sf2000_ge_submit_copy() < 0 || sf2000_ge_wait() < 0)
+    {
+      if (g_ge_frames == 0u ||
+          (g_ge_frames & (g_ge_frames - 1u)) == 0u)
+        {
+          sf2000_retained_mark("nuttx-ge-copy-fail",
+                               SF2000_RETAINED_KIND_BOOT, g_ge_frames);
+        }
+      return -1;
+    }
+
+  g_ge_frames++;
+  if (g_ge_frames == 1u || (g_ge_frames % 60u) == 0u)
+    {
+      sf2000_retained_mark("nuttx-ge-frame", SF2000_RETAINED_KIND_BOOT,
+                           g_ge_frames);
+    }
+  return 0;
+}

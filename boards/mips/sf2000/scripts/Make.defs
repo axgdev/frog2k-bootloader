@@ -1,0 +1,23 @@
+############################################################################
+
+include $(TOPDIR)/.config
+include $(TOPDIR)/tools/Config.mk
+
+CROSSDEV ?= /root/toolchain/mipsel-mti-elf/bin/mipsel-mti-elf-
+include $(TOPDIR)/arch/mips/src/mips32/Toolchain.defs
+
+# The stock toolchain's m4k preset selects MIPS32r2.  The SF2000 silicon is
+# MIPS32r1-compatible and has only partial, unreliable r2 support, so use the
+# mips32 preset explicitly for every C and assembly translation unit.
+ARCHCPUFLAGS := $(subst -march=m4k,-march=mips32,$(ARCHCPUFLAGS))
+
+ARCHSCRIPT += $(BOARD_DIR)$(DELIM)scripts$(DELIM)sf2000.ld
+
+CFLAGS := $(ARCHCFLAGS) $(ARCHOPTIMIZATION) $(ARCHCPUFLAGS) \
+  $(ARCHINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS) -pipe -G 0
+CPICFLAGS = $(ARCHPICFLAGS) $(CFLAGS)
+CXXFLAGS := $(ARCHCXXFLAGS) $(ARCHOPTIMIZATION) $(ARCHCPUFLAGS) \
+  $(ARCHXXINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS) -pipe -G 0
+CXXPICFLAGS = $(ARCHPICFLAGS) $(CXXFLAGS)
+CPPFLAGS := $(ARCHINCLUDES) $(ARCHDEFINES) $(EXTRAFLAGS)
+AFLAGS := $(CFLAGS) -D__ASSEMBLY__
