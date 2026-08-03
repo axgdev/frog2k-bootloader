@@ -16,8 +16,7 @@
 #include "sf2000_board.h"
 #include "sf2000_audio.h"
 #include "sf2000_input.h"
-#include "sf2000_explorer.h"
-#include "sf2000_frontend_smoke_core.h"
+#include "sf2000_bootloader.h"
 #include "sf2000_storage.h"
 #include "sf2000_watchdog.h"
 
@@ -1319,6 +1318,15 @@ void sf2000_boardinitialize(void)
 
 int sf2000_nuttx_demo(int argc, char **argv)
 {
+#ifdef SF2000_NUTTX_BOOTLOADER
+  (void)argc;
+  (void)argv;
+  sf2000_retained_mark("bootloader-demo-start", SF2000_RETAINED_KIND_BOOT,
+                       1u);
+  printf("sf2000-bootloader: file explorer application\n");
+  sf2000_bootloader_run(&g_frontend, &g_input);
+  return 0;
+#else
 #ifndef SF2000_NUTTX_LIBRETRO
   (void)argc;
   (void)argv;
@@ -1538,5 +1546,6 @@ int sf2000_nuttx_demo(int argc, char **argv)
         }
     }
   return 0;
+#endif
 #endif
 }

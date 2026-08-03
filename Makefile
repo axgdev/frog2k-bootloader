@@ -25,20 +25,8 @@ FRONTEND_DIR ?= $(PROJECT_DIR)/../sf2000_nuttx_frontend
 FRONTEND_DIR := $(abspath $(FRONTEND_DIR))
 FRONTEND_COMMIT := $(shell git -C $(FRONTEND_DIR) rev-parse --short=12 HEAD 2>/dev/null || printf '%s' unknown)
 FRONTEND_DIRTY := $(shell if test -n "$$(git -C $(FRONTEND_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
-PROSYSTEM_CORE_ARCHIVE ?=
-LIBRETRO_CORE_ARCHIVE ?= $(PROSYSTEM_CORE_ARCHIVE)
-LIBRETRO_CORE_PREFIX ?= prosystem
-LIBRETRO_CORE_NAME ?= ProSystem
-CORE_STAMP := $(shell if test -n "$(strip $(LIBRETRO_CORE_ARCHIVE))"; then \
-	if test -r "$(LIBRETRO_CORE_ARCHIVE)"; then \
-		sha256sum "$(LIBRETRO_CORE_ARCHIVE)" | cut -c1-6; \
-	else \
-		printf '%s' missing; \
-	fi; \
-else \
-	printf '%s' smoke; \
-fi)
-APP_STAMP := $(if $(strip $(SF2000_NUTTX_APP)),$(strip $(SF2000_NUTTX_APP)),explorer)
+CORE_STAMP := none
+APP_STAMP := bootloader
 BUILD_ID ?= $(SOURCE_COMMIT)-$(APP_STAMP)-$(FRONTEND_COMMIT)-$(CORE_STAMP)$(SOURCE_DIRTY)$(FRONTEND_DIRTY)
 BUILD_ID_FILE := $(BUILD_DIR)/nuttx-build-id
 BUILD_ID_HEADER := $(BUILD_DIR)/sf2000_build_id.h
@@ -76,10 +64,6 @@ QEMU_LOADER_BIN := $(BUILD_DIR)/qemu/nuttx-loader.bin
 QEMU_LOADER_ASD := $(BUILD_DIR)/qemu/nuttx-loader.asd
 QEMU_LOADER_LOG := $(BUILD_DIR)/qemu/nuttx-loader-smoke.log
 QEMU_LOADER_CONSOLE := $(BUILD_DIR)/qemu/nuttx-loader-smoke.console
-QEMU_CORE_RAW_IMAGE := $(BUILD_DIR)/qemu/sf2000-nuttx-core.bin
-QEMU_CORE_ASD := $(BUILD_DIR)/qemu/nuttx-core.asd
-QEMU_CORE_LOG := $(BUILD_DIR)/qemu/nuttx-core.log
-QEMU_CORE_CONSOLE := $(BUILD_DIR)/qemu/nuttx-core.console
 QEMU_STOCK_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-stock.sd.img
 QEMU_STOCK_CHAIN_LOG := $(BUILD_DIR)/qemu/nuttx-stock-chain.log
 QEMU_STOCK_CHAIN_CONSOLE := $(BUILD_DIR)/qemu/nuttx-stock-chain.console
@@ -87,7 +71,7 @@ QEMU_STOCK_PARTITION_IMAGE := $(QEMU_STOCK_SD_IMAGE)@@1048576
 QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
 
 .PHONY: all config kernel raw loader asd sdcard-log sdcard-config check elf-audit \
-	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke qemu-core-smoke \
+	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
 	qemu-stock-chain-smoke clean
 .PHONY: FORCE
 
@@ -119,20 +103,10 @@ kernel: config $(BUILD_ID_FILE)
 		$(MAKE) -C $(NUTTX_DIR) clean; \
 	fi
 	@printf '%s\n' physical >$(NUTTX_PROFILE_FILE)
-	$(if $(strip $(LIBRETRO_CORE_ARCHIVE)),\
-	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
-		$(NUTTX_BUILD_ARGS) \
-		LIBRETRO_CORE_ARCHIVE=$(LIBRETRO_CORE_ARCHIVE) \
-		LIBRETRO_CORE_PREFIX=$(LIBRETRO_CORE_PREFIX) \
-		LIBRETRO_CORE_NAME=$(LIBRETRO_CORE_NAME) \
-		SF2000_NUTTX_APP=$(SF2000_NUTTX_APP) \
-		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) \
-		EXTRA_LIBS="$(MIPSLIBGCC) $(MIPSLIBM) $(LIBRETRO_CORE_ARCHIVE)" -j$(JOBS),\
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \
 		LIBRETRO_CORE_ARCHIVE= \
-		SF2000_NUTTX_APP=$(SF2000_NUTTX_APP) \
-		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) -j$(JOBS))
+		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) -j$(JOBS)
 
 raw: $(RAW_IMAGE)
 
@@ -241,24 +215,16 @@ sdcard-config:
 	@if test -f $(SDCARD_CONFIG); then :; else \
 		{ printf '%s\n' '# NuttX file explorer configuration' \
 			'# The default application starts at the SD-card root.' \
-			'# content= is used only by an explicit SF2000_NUTTX_APP=libretro build.'; \
+			'# Select an ASD or BIN from the browser to boot it in place.'; \
 		} >$(SDCARD_CONFIG); \
 	fi
 
 check: asd sdcard-log sdcard-config
 	$(MAKE) -C $(FRONTEND_DIR) -j$(JOBS) check
-	$(if $(strip $(LIBRETRO_CORE_ARCHIVE)),\
-	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
-		$(NUTTX_BUILD_ARGS) \
-		LIBRETRO_CORE_ARCHIVE=$(LIBRETRO_CORE_ARCHIVE) \
-		LIBRETRO_CORE_PREFIX=$(LIBRETRO_CORE_PREFIX) \
-		LIBRETRO_CORE_NAME=$(LIBRETRO_CORE_NAME) \
-		SF2000_NUTTX_APP=$(SF2000_NUTTX_APP) \
-		EXTRA_LIBS="$(MIPSLIBGCC) $(MIPSLIBM) $(LIBRETRO_CORE_ARCHIVE)" -j$(JOBS),\
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \
 		LIBRETRO_CORE_ARCHIVE= \
-		SF2000_NUTTX_APP=$(SF2000_NUTTX_APP) -j$(JOBS))
+		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) -j$(JOBS)
 	$(ASDPACK) --check $(ASD_IMAGE)
 	strings -a $(ASD_IMAGE) | grep -q 'loader build=$(BUILD_ID)'
 	strings -a $(ASD_IMAGE) | grep -q 'nuttx-build-$(BUILD_ID)'
@@ -283,15 +249,14 @@ qemu-smoke: $(QEMU_DIRECT_ASD) sdcard-log
 	grep -q 'sf2000: panel MCU GRAM prime complete' $(QEMU_LOG)
 	grep -q 'sf2000: panel H3 RGB handoff complete' $(QEMU_LOG)
 	grep -q 'sf2000: VOU RGB compositor latch complete' $(QEMU_CONSOLE)
-	grep -q 'sf2000-nuttx: hello from NuttX' $(QEMU_LOG)
+	grep -q 'sf2000-bootloader: file explorer application' $(QEMU_LOG)
 	grep -q 'value=0x81002000 name=nuttx-vector-base' $(QEMU_LOG)
 	grep -q 'value=0xa1002180 name=nuttx-vector-write' $(QEMU_LOG)
 	grep -q 'name=nuttx-build-' $(QEMU_LOG)
 	grep -q 'value=0x00000400 name=nuttx-vectors-installed' $(QEMU_LOG)
 	grep -q 'name=nuttx-irq-ready' $(QEMU_LOG)
-	grep -q 'sf2000-nuttx: file explorer application' $(QEMU_LOG)
-	grep -q 'name=nuttx-explorer-start' $(QEMU_LOG)
-	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=nuttx-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_LOG)
+	grep -q 'name=bootloader-explorer-start' $(QEMU_LOG)
+	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=bootloader-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_LOG)
 	grep -q 'value=0x00000004 name=nuttx-panel-te-ready' $(QEMU_LOG)
 	grep -q 'value=0x00000100 name=nuttx-panel-te-latch' $(QEMU_LOG)
 	awk '/name=nuttx-gma-live/ { live=1 } live && /gma-doorbell/ { bad=1 } END { exit bad }' $(QEMU_LOG)
@@ -342,7 +307,7 @@ qemu-family-smoke: $(QEMU_DIRECT_ASD)
 		grep -q "panel MADCTL=0x$$madctl board=$$profile" $$log; \
 		grep -q 'panel MCU GRAM prime complete pixels=76800' $$log; \
 		grep -q 'panel H3 RGB handoff complete' $$log; \
-		grep -q 'name=nuttx-explorer-start' $$log; \
+		grep -q 'name=bootloader-explorer-start' $$log; \
 		! grep -Eq 'audio guest DMA active.*configured=0|panel entered RGB mode before|invalid|unexpected|assert|SF2000: exception' $$log $$console; \
 	done
 
@@ -369,40 +334,12 @@ qemu-loader-smoke: $(QEMU_LOADER_ASD)
 		-d guest_errors,unimp -D $(QEMU_LOADER_LOG) >$(QEMU_LOADER_CONSOLE) 2>&1 || test $$? -eq 124
 	grep -q 'sf2000: loaded ASD' $(QEMU_LOADER_CONSOLE)
 	grep -q 'nuttx-loader: handoff copied' $(QEMU_LOADER_LOG)
-	grep -q 'sf2000-nuttx: hello from NuttX' $(QEMU_LOADER_LOG)
-	grep -q 'sf2000-nuttx: file explorer application' $(QEMU_LOADER_LOG)
-	grep -q 'name=nuttx-explorer-start' $(QEMU_LOADER_LOG)
-	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=nuttx-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_LOADER_LOG)
+	grep -q 'sf2000-bootloader: file explorer application' $(QEMU_LOADER_LOG)
+	grep -q 'name=bootloader-explorer-start' $(QEMU_LOADER_LOG)
+	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=bootloader-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_LOADER_LOG)
 	grep -q 'value=0x00000004 name=nuttx-panel-te-ready' $(QEMU_LOADER_LOG)
 	awk '/name=nuttx-gma-live/ { live=1 } live && /gma-doorbell/ { bad=1 } END { exit bad }' $(QEMU_LOADER_LOG)
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' $(QEMU_LOADER_LOG)
-
-qemu-core-smoke: $(ASDPACK) $(BUILD_ID_FILE)
-	@test -n "$(strip $(LIBRETRO_CORE_ARCHIVE))" || \
-		{ echo 'set LIBRETRO_CORE_ARCHIVE to a prefixed MIPS32r1 core archive' >&2; exit 2; }
-	$(MAKE) -C $(NUTTX_DIR) clean
-	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
-		$(NUTTX_BUILD_ARGS) \
-		LIBRETRO_CORE_ARCHIVE=$(LIBRETRO_CORE_ARCHIVE) \
-		LIBRETRO_CORE_PREFIX=$(LIBRETRO_CORE_PREFIX) \
-		LIBRETRO_CORE_NAME=$(LIBRETRO_CORE_NAME) \
-		SF2000_NUTTX_QEMU=1 \
-		SF2000_NUTTX_APP=libretro \
-		EXTRA_LIBS="$(MIPSLIBGCC) $(MIPSLIBM) $(LIBRETRO_CORE_ARCHIVE)" -j$(JOBS)
-	@mkdir -p $(dir $(QEMU_CORE_RAW_IMAGE))
-	$(OBJCOPY) -O binary $(NUTTX_DIR)/nuttx $(QEMU_CORE_RAW_IMAGE)
-	$(ASDPACK) $(QEMU_CORE_RAW_IMAGE) $(QEMU_CORE_ASD)
-	$(ASDPACK) --check $(QEMU_CORE_ASD)
-	SF2000_TRACE_GMA=1 timeout 10s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
-		-kernel $(QEMU_CORE_ASD) -display none -serial none -monitor none \
-		-d guest_errors,unimp -D $(QEMU_CORE_LOG) >$(QEMU_CORE_CONSOLE) 2>&1 || test $$? -eq 124
-	grep -q 'sf2000: loaded ASD' $(QEMU_CORE_CONSOLE)
-	grep -q 'sf2000-nuttx: .* core linked' $(QEMU_CORE_LOG)
-	grep -q 'name=nuttx-vectors-installed' $(QEMU_CORE_LOG)
-	grep -q 'name=nuttx-build-' $(QEMU_CORE_LOG)
-	grep -q 'sf2000-nuttx: uart=' $(QEMU_CORE_LOG)
-	grep -q 'gma-present dmba=0x00f00000 .*320x240 pitch=640' $(QEMU_CORE_LOG)
-	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' $(QEMU_CORE_LOG) $(QEMU_CORE_CONSOLE)
 
 qemu-stock-chain-smoke: FORCE
 	@test -x "$(QEMU_MKSD)" || \
@@ -426,8 +363,8 @@ qemu-stock-chain-smoke: FORCE
 		-d guest_errors,unimp -D $(QEMU_STOCK_CHAIN_LOG) \
 		>$(QEMU_STOCK_CHAIN_CONSOLE) 2>&1 || test $$? -eq 124
 	grep -q 'sf2000: loaded' $(QEMU_STOCK_CHAIN_CONSOLE)
-	grep -q 'name=nuttx-explorer-start' $(QEMU_STOCK_CHAIN_LOG)
-	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=nuttx-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'name=bootloader-explorer-start' $(QEMU_STOCK_CHAIN_LOG)
+	awk '/name=nuttx-panel-te-ready/ { ready=1 } /name=bootloader-explorer-start/ && !ready { bad=1 } END { exit bad || !ready }' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000004 name=nuttx-panel-te-ready' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000006 name=nuttx-explorer-directory' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' $(QEMU_STOCK_CHAIN_LOG)
@@ -462,6 +399,6 @@ clean:
 		$(QEMU_LOADER_ENTRY) $(QEMU_LOADER_OBJECT) \
 		$(QEMU_LOADER_BLOBS) $(QEMU_LOADER_BLOBS_OBJECT) \
 		$(QEMU_LOADER_ELF) $(QEMU_LOADER_BIN) $(QEMU_LOADER_ASD) \
-		$(QEMU_CORE_RAW_IMAGE) $(QEMU_CORE_ASD) $(QEMU_STOCK_SD_IMAGE) \
+		$(QEMU_STOCK_SD_IMAGE) \
 		$(LOADER_ENTRY) $(LOADER_OBJECT) $(LOADER_BLOBS) \
 		$(LOADER_BLOBS_OBJECT) $(LOADER_ELF) $(LOADER_BIN)
