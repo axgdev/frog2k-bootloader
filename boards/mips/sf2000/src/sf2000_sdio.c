@@ -34,7 +34,15 @@
 #endif
 
 #define SF2000_SDIO_SECTOR_SIZE       512u
-#define SF2000_SDIO_POLL_LIMIT        20000u
+/*
+ * The vendor request layer gives a data phase roughly 100 ms before its
+ * timeout worker resets the HC15xx host.  The old standalone path polled for
+ * only 20 ms, which made a perfectly valid FAT directory look unavailable
+ * when an SD card briefly took longer to return one sector (logn046 stopped
+ * at root-directory LBA 0x74c2).  Keep the wait bounded, but use the same
+ * data-phase budget as the known-good vendor contract.
+ */
+#define SF2000_SDIO_POLL_LIMIT        100000u
 #define SF2000_SDIO_COMMAND_READ_ONE  17u
 #define SF2000_SDIO_RESPONSE_DATA_R1  0x98u
 #define SF2000_SDIO_DMA_ENABLE        0x20u
@@ -82,6 +90,10 @@ static void sf2000_sdio_recover(const struct sf2000_sdio_profile *profile)
   sf2000_sdio_profile_restore(profile);
   SF2000_REG8(SF2000_SDIO_PIO_CTRL) = 0u;
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = SF2000_SDIO_DMA_ENABLE;
+  /* Give the card and the reset state machine a short settling interval
+   * before the next command.  This is intentionally much shorter than the
+   * data timeout and does not turn a failed read into an unbounded wait. */
+  up_udelay(1000);
   sf2000_retained_mark("nuttx-sdio-recovered",
                        SF2000_RETAINED_KIND_BOOT, reset);
 }
