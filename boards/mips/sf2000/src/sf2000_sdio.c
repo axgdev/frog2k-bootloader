@@ -51,6 +51,7 @@
 #define SF2000_SDIO_NATIVE_MAX_CLOCK   25000000u
 #define SF2000_SDIO_NATIVE_INIT_CLOCK  400000u
 #define SF2000_SDIO_NATIVE_TIMEOUT     20000u /* 200 ms at 10 us/poll */
+#define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 1000u /* 1 s at 1 ms/poll */
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
 #define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
 #define SF2000_SDIO_NATIVE_DMA_START   0x01u
@@ -398,6 +399,7 @@ static int sf2000_sdio_native_command(
 static int sf2000_sdio_native_card_init(void)
 {
   uint32_t response = 0u;
+  uint32_t ocr_argument;
   unsigned int attempt;
   int result;
   int legacy = 0;
@@ -438,7 +440,16 @@ static int sf2000_sdio_native_card_init(void)
       sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
     }
 
-  for (attempt = 0u; attempt < 100u; attempt++)
+  /* A malformed CMD8 is not enough evidence that the card is SD-v1.  The
+   * physical SF2000 controller has been observed to return a completed but
+   * malformed R7 and then expose the SD-v2 HCS bit in the OCR exchange.  Start
+   * with the safe zero argument, but promote the probe to the modern OCR as
+   * soon as the card advertises high-capacity support.  This handles both
+   * real SD-v1 cards and cards whose CMD8 response is damaged by HC15xx
+   * response framing. */
+  ocr_argument = legacy ? 0u : SF2000_SDIO_NATIVE_OCR;
+  sf2000_sdio_native_mark("native-sdio-ocr-argument", ocr_argument);
+  for (attempt = 0u; attempt < SF2000_SDIO_NATIVE_OCR_ATTEMPTS; attempt++)
     {
       result = sf2000_sdio_native_command(
         55u, 0u, SF2000_SDIO_NATIVE_BCR,
@@ -446,16 +457,21 @@ static int sf2000_sdio_native_card_init(void)
       if (result != 0)
         return result;
       result = sf2000_sdio_native_command(
-        41u, legacy ? 0u : SF2000_SDIO_NATIVE_OCR,
+        41u, ocr_argument,
         SF2000_SDIO_NATIVE_BCR,
         SF2000_SDIO_NATIVE_R3, 0, &response);
       if (result != 0)
         return result;
       if ((response & 0x80000000u) != 0u)
         break;
+      if (ocr_argument == 0u && (response & 0x40000000u) != 0u)
+        {
+          ocr_argument = SF2000_SDIO_NATIVE_OCR;
+          sf2000_sdio_native_mark("native-sdio-ocr-modern", response);
+        }
       up_udelay(1000u);
     }
-  if (attempt == 100u)
+  if (attempt == SF2000_SDIO_NATIVE_OCR_ATTEMPTS)
     return -ETIMEDOUT;
   g_sf2000_sdio_native.high_capacity =
     (response & 0x40000000u) != 0u;

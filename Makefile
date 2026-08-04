@@ -451,6 +451,7 @@ qemu-stock-chain-legacy-smoke: FORCE
 qemu-stock-chain-malformed-cmd8-smoke: FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_CMD8_MALFORMED=1
 	grep -q 'name=native-sdio-cmd8-legacy' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'name=native-sdio-ocr-modern' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
