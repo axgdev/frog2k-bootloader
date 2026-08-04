@@ -58,8 +58,15 @@ it is then interpreted as relative to the card root, while the explicit
 ## Direct boot contract
 
 Selecting an ASD or BIN stages it in uncached high RAM, disables interrupts,
-performs the HC15xx primary-cache index writeback/invalidate sequence, and
-jumps to `0x80001000`.
+copies it through an uncached alias, discards stale D-cache and I-cache aliases
+over the exact destination range, and jumps to `0x80001000`. The final handoff
+runs from high RAM so it cannot overwrite itself.
+
+Before jumping, the handoff restores the stock loader's saved `$gp`. This is
+part of the vendor ROM FatFs ABI used by early loaders such as `sf2000_linux`;
+entering with NuttX's `$gp` hangs on the first ROM filesystem call. The NuttX
+storage watchdog is stopped at the same boundary and the selected OS becomes
+responsible for arming its own watchdog.
 
 For an ASD, the 0x200-byte LCFG header is skipped during staging and the
 payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
@@ -88,15 +95,17 @@ sequence. `make qemu-family-smoke` checks all four board/panel combinations,
 and `make qemu-family-input-smoke` checks the input routes.
 
 `make qemu-loader-smoke` exercises the embedded loader relocation and cache
-handoff. `make qemu-stock-chain-smoke` exercises the generated stock-loader /
+handoff. `make qemu-linux-handoff-smoke` boots the real `sf2000_linux` ASD from
+the NuttX menu and proves that its loader reaches the Linux kernel jump.
+`make qemu-stock-chain-smoke` exercises the generated stock-loader /
 FAT32 chain and the raw-sector VFAT reader, including long names.
 `make qemu-boot-config-smoke` checks the countdown, any-button interruption,
 configured menu, automatic `explore` entry, and long-name browser fallback.
 
-QEMU does not currently emulate selecting a file through the physical stock
-FatFs ABI, so direct ASD/BIN selection remains a physical test. The build and
-`make elf-audit` validate the ASD container, MIPS32 entry point, and absence of
-MIPS32r2-only instructions.
+QEMU's stock-storage chain exercises file selection through the same raw FAT32
+reader used on hardware. Physical testing remains necessary to confirm cache
+behavior. The build and `make elf-audit` validate the ASD container, MIPS32
+entry point, and absence of MIPS32r2-only instructions.
 
 ## Physical test
 

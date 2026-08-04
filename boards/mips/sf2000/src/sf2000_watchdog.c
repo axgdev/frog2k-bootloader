@@ -57,6 +57,12 @@ void sf2000_watchdog_pet(void)
     }
 }
 
+void sf2000_watchdog_stop(void)
+{
+  g_watchdog_active = 0;
+  sf2000_watchdog_disable();
+}
+
 void sf2000_watchdog_storage_begin(uint32_t sector)
 {
   /* Keep the application watchdog armed even if this is called before the

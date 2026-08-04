@@ -70,11 +70,14 @@ QEMU_STOCK_CHAIN_LOG := $(BUILD_DIR)/qemu/nuttx-stock-chain.log
 QEMU_STOCK_CHAIN_CONSOLE := $(BUILD_DIR)/qemu/nuttx-stock-chain.console
 QEMU_STOCK_PARTITION_IMAGE := $(QEMU_STOCK_SD_IMAGE)@@1048576
 QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
+LINUX_ASD ?= /root/sf2000_linux/build/sdcard/firmware/linux.asd
+LINUX_BIN ?= /root/sf2000_linux/build/sdcard/firmware/unifrog.bin
 
 .PHONY: all config kernel raw loader asd sdcard-log sdcard-config \
 	sdcard-boot-config check elf-audit \
 	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
-	qemu-stock-chain-smoke qemu-boot-config-smoke clean
+	qemu-stock-chain-smoke qemu-boot-config-smoke \
+	qemu-linux-handoff-smoke clean
 .PHONY: FORCE
 
 all: asd sdcard-log sdcard-config sdcard-boot-config
@@ -445,6 +448,65 @@ qemu-boot-config-smoke: FORCE
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.console
+
+qemu-linux-handoff-smoke: FORCE
+	@test -x "$(QEMU_MKSD)" || \
+		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
+	@test -r "$(LINUX_ASD)" || \
+		{ echo "missing Linux ASD: $(LINUX_ASD)" >&2; exit 2; }
+	@test -r "$(LINUX_BIN)" || \
+		{ echo "missing Linux BIN: $(LINUX_BIN)" >&2; exit 2; }
+	$(MAKE) -C $(NUTTX_DIR) clean
+	$(MAKE) SF2000_NUTTX_STORAGE_TEST=1 asd
+	@mkdir -p $(BUILD_DIR)/qemu
+	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
+		testdata/qemu-linux-boot.cfg ::bios/boot.cfg
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(LINUX_ASD) ::linux.asd
+	timeout 35s $(QEMU_BIN) -M sf2000 \
+		-bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
+		-display none -serial none -monitor none -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
+		>$(BUILD_DIR)/qemu/nuttx-linux-handoff.console 2>&1 || \
+		test $$? -eq 124
+	grep -q 'name=bootloader-asd-direct' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -qi 'handoff /media/mmcblk0/linux.asd' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'linux-loader: start kernel=' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'linux-loader: jump entry=' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	! grep -Eq 'invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
+	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
+		testdata/qemu-linux-bin-boot.cfg ::bios/boot.cfg
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(LINUX_BIN) ::linux.bin
+	timeout 35s $(QEMU_BIN) -M sf2000 \
+		-bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
+		-display none -serial none -monitor none -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
+		>$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console 2>&1 || \
+		test $$? -eq 124
+	grep -qi 'handoff /media/mmcblk0/linux.bin' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'dest=0x80001000' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'linux-loader: start kernel=' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'linux-loader: jump entry=' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	! grep -Eq 'invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console
 
 clean:
 	rm -f $(RAW_IMAGE) $(ASD_IMAGE) $(ASDPACK) $(BUILD_ID_FILE) $(BUILD_ID_HEADER) $(SDCARD_LOG) $(SDCARD_CONFIG) $(SDCARD_BOOT_CONFIG) \

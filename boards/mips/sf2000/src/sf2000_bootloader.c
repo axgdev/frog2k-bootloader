@@ -45,6 +45,7 @@
 #define SF2000_BOOT_ASD_ENTRY_OFFSET 0xe00u
 #define SF2000_BOOT_ASD_DEST 0x80000200u
 #define SF2000_BOOT_BIN_DEST 0x80001000u
+#define SF2000_BOOT_VENDOR_GP_ADDR 0xa7f01800u
 
 #define SF2000_BOOT_KEY(id) (1u << (id))
 #define SF2000_BOOT_DIRECTION_MASK \
@@ -552,7 +553,8 @@ static void sf2000_boot_disable_interrupts(void)
 }
 
 typedef void (*sf2000_boot_handoff_fn)(const uint8_t *source,
-                                       uint32_t size, uint32_t destination);
+                                       uint32_t size, uint32_t destination,
+                                       uint32_t vendor_gp);
 
 static int sf2000_boot_image(const char *path, int is_asd)
 {
@@ -561,6 +563,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
   size_t payload_size;
   const uint8_t *source;
   uint32_t destination;
+  uint32_t vendor_gp;
   size_t handoff_size = (size_t)(sf2000_boot_handoff_end -
                                  sf2000_boot_handoff_start);
   sf2000_boot_handoff_fn handoff;
@@ -614,6 +617,22 @@ static int sf2000_boot_image(const char *path, int is_asd)
       return -1;
     }
 
+  /* The stock loader's ROM FatFs entry points are PIC and require the
+   * vendor $gp.  The outer NuttX loader captures it before replacing the
+   * stock image.  Restore it for the selected loader just as Unifrog keeps
+   * the vendor ABI live through its stage-1 jump. */
+  vendor_gp = *(volatile const uint32_t *)(uintptr_t)
+    SF2000_BOOT_VENDOR_GP_ADDR;
+  if ((vendor_gp & 0xe0000000u) != 0x80000000u)
+    {
+      strcpy(g_boot_status, "Vendor boot ABI unavailable");
+      sf2000_retained_mark("bootloader-vendor-gp-invalid",
+                           SF2000_RETAINED_KIND_BOOT, vendor_gp);
+      return -1;
+    }
+  sf2000_retained_mark("bootloader-vendor-gp",
+                       SF2000_RETAINED_KIND_BOOT, vendor_gp);
+
   memcpy((void *)SF2000_KSEG1(SF2000_BOOT_HANDOFF_PHYS),
          sf2000_boot_handoff_start, handoff_size);
   __asm__ volatile("sync" : : : "memory");
@@ -622,10 +641,11 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
   printf("sf2000-bootloader: handoff %s bytes=%u dest=0x%08x\n",
          path, (unsigned int)payload_size, (unsigned int)destination);
+  sf2000_watchdog_stop();
   sf2000_boot_disable_interrupts();
   handoff = (sf2000_boot_handoff_fn)(uintptr_t)
     SF2000_KSEG1(SF2000_BOOT_HANDOFF_PHYS);
-  handoff(source, (uint32_t)payload_size, destination);
+  handoff(source, (uint32_t)payload_size, destination, vendor_gp);
   for (;;)
     ;
   return -1;
