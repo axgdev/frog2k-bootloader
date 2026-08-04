@@ -894,17 +894,6 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   have_config = sf2000_boot_config_load(&config_delay) == 0;
   if (have_config)
     {
-      /* Native SDIO access can leave the GE queue in a stale state on the
-       * physical HC15xx even though storage completed successfully.  Reset
-       * the small GE context after config reads and before the first visible
-       * countdown/menu frame; this is harmless on QEMU and makes display
-       * ownership explicit at the storage-to-UI boundary. */
-      if (sf2000_ge_initialize() == 0)
-        sf2000_retained_mark("bootloader-ge-reinit",
-                             SF2000_RETAINED_KIND_BOOT, 1u);
-      else
-        sf2000_retained_mark("bootloader-ge-reinit-fail",
-                             SF2000_RETAINED_KIND_BOOT, 1u);
       if (!g_boot_options[0].explore &&
           sf2000_boot_countdown(frontend, input, config_delay,
                                 g_boot_options[0].text) == 0)

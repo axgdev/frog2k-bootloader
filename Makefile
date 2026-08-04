@@ -496,7 +496,7 @@ qemu-boot-config-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'value=0x00000002 name=bootloader-config-options' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -q 'name=bootloader-ge-reinit' \
+	grep -q 'name=nuttx-ge-ready' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'name=nuttx-ge-frame' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
