@@ -196,6 +196,9 @@ static uint8_t sf2000_sdio_native_command_control(
     }
   else if (response == SF2000_SDIO_NATIVE_R2)
     value |= 0x20u;
+  else if (response == SF2000_SDIO_NATIVE_R3)
+    /* Linux hc15_cmd_type() maps MMC_RSP_PRESENT (R3) to 0x30. */
+    value |= 0x30u;
   else if (response == SF2000_SDIO_NATIVE_R6 ||
            response == SF2000_SDIO_NATIVE_R7)
     value |= 0x40u;
@@ -300,11 +303,16 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
   return result;
 }
 
-static uint32_t sf2000_sdio_native_short_response(void)
+static uint32_t sf2000_sdio_native_short_response(uint32_t *first_out,
+                                                   uint32_t *second_out)
 {
   uint32_t first = SF2000_REG32(SF2000_SDIO_BASE + 0x10u);
   uint32_t second = SF2000_REG32(SF2000_SDIO_BASE + 0x14u);
 
+  if (first_out != NULL)
+    *first_out = first;
+  if (second_out != NULL)
+    *second_out = second;
   return (second << 24) | (first >> 8);
 }
 
@@ -316,6 +324,8 @@ static int sf2000_sdio_native_command(
   uint8_t command_control =
     sf2000_sdio_native_command_control(response, data_read);
   uint8_t command_index = 0x40u | (opcode & 0x3fu);
+  uint32_t response_first = 0u;
+  uint32_t response_second = 0u;
   int result;
 
   if (!data_read)
@@ -329,7 +339,20 @@ static int sf2000_sdio_native_command(
                                    NULL, NULL);
   if (result == 0 && response != SF2000_SDIO_NATIVE_NO_RESPONSE &&
       short_response != NULL)
-    *short_response = sf2000_sdio_native_short_response();
+    {
+      *short_response = sf2000_sdio_native_short_response(
+        &response_first, &response_second);
+      /* Keep the raw HC15xx response framing alongside the Linux-compatible
+       * decoded value.  CMD8 is the decisive boundary between the modern
+       * SD path and the legacy-card fallback, so retain it even when a future
+       * stress run evicts the rest of the command journal. */
+      if (opcode == 8u || g_sf2000_sdio_native_commands < 16u)
+        {
+          sf2000_sdio_native_mark("native-sdio-resp-r10", response_first);
+          sf2000_sdio_native_mark("native-sdio-resp-r14", response_second);
+          sf2000_sdio_native_mark("native-sdio-resp0", *short_response);
+        }
+    }
   g_sf2000_sdio_native_commands++;
   return result;
 }
@@ -363,7 +386,22 @@ static int sf2000_sdio_native_card_init(void)
         return result;
     }
   else if ((response & 0xffu) != 0xaau)
-    return -EILSEQ;
+    {
+      /* CMD8 is not implemented by SD v1.x cards.  They commonly complete
+       * the command with an R1 illegal-command response instead of timing
+       * out.  Use the explicit illegal-command bit for the legacy argument;
+       * for any other malformed response, keep HCS enabled while ACMD41
+       * probes the card.  That latter path is important when a controller
+       * returns a framing-corrupted R7: a modern card can still identify
+       * itself through the OCR exchange. */
+      if ((response & 0x00400000u) != 0u)
+        {
+          legacy = 1;
+          sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
+        }
+      else
+        sf2000_sdio_native_mark("native-sdio-cmd8-invalid", response);
+    }
 
   for (attempt = 0u; attempt < 100u; attempt++)
     {
@@ -475,7 +513,7 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
                                    SF2000_SDIO_NATIVE_R1, NULL, &status);
   if (result == 0)
     {
-      response = sf2000_sdio_native_short_response();
+      response = sf2000_sdio_native_short_response(NULL, NULL);
       (void)response;
       up_invalidate_dcache(start, start + length);
     }
