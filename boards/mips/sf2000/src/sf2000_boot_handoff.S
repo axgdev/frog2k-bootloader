@@ -2,14 +2,14 @@
 
 /*
  * This routine is copied to uncached high RAM before it overwrites the
- * running NuttX image.  It deliberately has no calls, globals, or position-
- * dependent branches so it can hand off to any image using the family boot
- * contract.
+ * running NuttX image.  It has no globals or position-dependent branches;
+ * its only call is the fixed vendor ROM cache routine used by family
+ * fastboot implementations.
  *
  * a0: source address in high uncached RAM
  * a1: number of bytes to copy
  * a2: physical cached destination (0x80000200 for ASD, 0x80001000 for BIN)
- * a3: stock-loader $gp required by the vendor ROM filesystem entry points
+ * a3: stock-loader $gp preserved for the ambient vendor ABI
  */
 
 	.set noreorder
@@ -21,21 +21,25 @@
 	.globl sf2000_boot_handoff_end
 	.ent sf2000_boot_handoff_start
 sf2000_boot_handoff_start:
-	li	$t5, 0xa0000000
 	li	$t6, 0xa7a10000
+	sw	$zero, 0x6c($t6)
 	li	$t7, 0x42544844	/* BTHD */
 	sw	$t7, 0x40($t6)
 	sw	$a1, 0x44($t6)
 	sw	$a2, 0x48($t6)
 	sw	$a3, 0x58($t6)
+	move	$s0, $a0
+	move	$s1, $a1
+	move	$s2, $a2
+	move	$s3, $a3
 
 	move	$t0, $a0
 	move	$t2, $a2
-	or	$t0, $t0, $t5
-	or	$t2, $t2, $t5
 
-	/* Copy complete words first.  The source is uncached and remains above
-	 * the running NuttX image for the entire operation. */
+	/* The source is already a KSEG1 pointer.  Write the destination through
+	 * KSEG0, exactly like Unifrog fastboot stage-1: every target byte then
+	 * replaces any old NuttX cache data before the vendor cache routine writes
+	 * the new image back and invalidates its aliases. */
 	srl	$t1, $a1, 2
 	1:
 	beq	$t1, $zero, 2f
@@ -63,35 +67,44 @@ sf2000_boot_handoff_start:
 	li	$t7, 0x434f5059	/* COPY */
 	sw	$t7, 0x4c($t6)
 
-	/* The copy deliberately uses KSEG1.  Discard every old cached alias in
-	 * the destination range without writing it back: a write-back operation
-	 * here can restore NuttX bytes over the newly copied image.  This is the
-	 * same hit-invalidate sequence used by the physical stock-to-NuttX
-	 * handoff.  The former 16 KiB index sweep did not reliably cover both
-	 * ways of the HC15xx 32 KiB D-cache. */
-	move	$t0, $a2
-	addu	$t1, $a2, $a1
-	addiu	$t1, $t1, 15
-	li	$t2, -16
-	and	$t1, $t1, $t2
-5:
-	sltu	$t3, $t0, $t1
-	beq	$t3, $zero, 6f
-	nop
-	cache	0x11, 0($t0)
-	cache	0x10, 0($t0)
-	addiu	$t0, $t0, 16
-	b	5b
+	/* Record both the cached destination and staged source entry words.  They
+	 * survive a failed target boot and distinguish a bad copy from a cache or
+	 * post-entry failure on physical devices without UART. */
+	li	$t0, 0x80001000
+	lw	$t7, 0($t0)
+	sw	$t7, 0x5c($t6)
+	lw	$t7, 4($t0)
+	sw	$t7, 0x60($t6)
+	subu	$t1, $t0, $s2
+	addu	$t1, $s0, $t1
+	lw	$t7, 0($t1)
+	sw	$t7, 0x64($t6)
+	lw	$t7, 4($t1)
+	sw	$t7, 0x68($t6)
+
+	/* Run with a high stack and invoke the same ROM cache contract used by
+	 * Unifrog fastboot after its cached payload copy.  The handoff itself is
+	 * executing from uncached high RAM, so flushing the low destination cannot
+	 * overwrite the routine or its return path. */
+	li	$sp, 0x87fff000
+	move	$a0, $s2
+	move	$a1, $s1
+	move	$gp, $s3
+	li	$t9, 0x810032f4
+	jalr	$t9
 	nop
 
-6:
 	sync
+	li	$t6, 0xa7a10000
+	li	$t7, 0x52464c55	/* RFLU: ROM flush returned */
+	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
 	sw	$t7, 0x50($t6)
 	move	$a0, $zero
 	move	$a1, $zero
 	move	$a2, $zero
-	move	$gp, $a3
+	li	$t0, 0xa7f01800
+	lw	$gp, 0($t0)
 	move	$a3, $zero
 	li	$t7, 0x4a554d50	/* JUMP */
 	sw	$t7, 0x54($t6)

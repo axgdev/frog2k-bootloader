@@ -58,15 +58,18 @@ it is then interpreted as relative to the card root, while the explicit
 ## Direct boot contract
 
 Selecting an ASD or BIN stages it in uncached high RAM, disables interrupts,
-copies it through an uncached alias, discards stale D-cache and I-cache aliases
-over the exact destination range, and jumps to `0x80001000`. The final handoff
-runs from high RAM so it cannot overwrite itself.
+copies the final handoff routine to uncached high RAM, copies the selected
+payload through its cached KSEG0 destination, invokes the vendor ROM cache
+flush used by Unifrog fastboot, and jumps to `0x80001000`. The final handoff
+and its stack both remain in high RAM, so copying and flushing the selected
+image cannot overwrite its executing instructions or return path.
 
-Before jumping, the handoff restores the stock loader's saved `$gp`. This is
-part of the vendor ROM FatFs ABI used by early loaders such as `sf2000_linux`;
-entering with NuttX's `$gp` hangs on the first ROM filesystem call. The NuttX
-storage watchdog is stopped at the same boundary and the selected OS becomes
-responsible for arming its own watchdog.
+Before jumping, the handoff restores the stock loader's saved `$gp`, preserving
+the ambient vendor ABI for images which use ROM entry points before setting up
+their own runtime. Physical `logn051` proved that restoring `$gp` alone was not
+sufficient: the copied image also needs the vendor fastboot cache protocol
+described above. The NuttX storage watchdog is stopped at the same boundary
+and the selected OS becomes responsible for arming its own watchdog.
 
 For an ASD, the 0x200-byte LCFG header is skipped during staging and the
 payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
