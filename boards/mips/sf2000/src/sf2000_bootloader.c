@@ -749,6 +749,9 @@ static int sf2000_boot_countdown(struct sf2000_nuttx_frontend *frontend,
   unsigned int tick;
   uint32_t current;
 
+  sf2000_retained_mark("bootloader-countdown-start",
+                       SF2000_RETAINED_KIND_BOOT, delay_seconds);
+
   for (seconds = delay_seconds; seconds != 0u; seconds--)
     {
       sf2000_boot_draw_countdown(frontend, seconds, option);

@@ -21,6 +21,17 @@
 static uint32_t g_ge_next;
 static unsigned int g_ge_frames;
 static int g_ge_ready;
+static unsigned int g_ge_trace;
+
+static void sf2000_ge_trace_once(unsigned int bit, const char *name,
+                                 uint32_t value)
+{
+  if ((g_ge_trace & bit) == 0u)
+    {
+      g_ge_trace |= bit;
+      sf2000_retained_mark(name, SF2000_RETAINED_KIND_BOOT, value);
+    }
+}
 
 static volatile uint32_t *sf2000_ge_context(void)
 {
@@ -37,6 +48,9 @@ static int sf2000_ge_wait(void)
   uint32_t status;
   unsigned int elapsed;
 
+  sf2000_ge_trace_once(1u << 4, "nuttx-ge-wait-enter",
+                       SF2000_REG32(SF2000_GE_STATUS));
+
   for (elapsed = 0; elapsed < SF2000_GE_WAIT_MS; elapsed++)
     {
       status = SF2000_REG32(SF2000_GE_STATUS);
@@ -52,6 +66,8 @@ static int sf2000_ge_wait(void)
       up_mdelay(1);
     }
 
+  sf2000_ge_trace_once(1u << 5, "nuttx-ge-wait-timeout",
+                       SF2000_REG32(SF2000_GE_STATUS));
   return -1;
 }
 
@@ -110,7 +126,13 @@ static int sf2000_ge_submit_copy(void)
   uint32_t control;
   uint32_t wrap = 0u;
 
-  if (!g_ge_ready || sf2000_ge_wait() < 0)
+  if (!g_ge_ready)
+    {
+      sf2000_ge_trace_once(1u << 6, "nuttx-ge-not-ready", 0u);
+      return -1;
+    }
+
+  if (sf2000_ge_wait() < 0)
     {
       return -1;
     }
@@ -179,13 +201,20 @@ static int sf2000_ge_submit_copy(void)
       sf2000_retained_mark("nuttx-ge-submit-doorbell",
                            SF2000_RETAINED_KIND_BOOT, last);
     }
-  SF2000_REG32(SF2000_GE_START) = SF2000_REG32(SF2000_GE_START) | 2u;
+  /* GE_START[1:0] is a mode field.  Bit 1 selects the hardware queue; bit 0
+   * selects the low queue and must not leak from the stock/vendor owner. */
+  control = SF2000_REG32(SF2000_GE_START);
+  sf2000_ge_trace_once(1u << 7, "nuttx-ge-start-before", control);
+  SF2000_REG32(SF2000_GE_START) = (control & ~3u) | 2u;
+  sf2000_ge_trace_once(1u << 8, "nuttx-ge-start-after",
+                       SF2000_REG32(SF2000_GE_START));
   g_ge_next = last + sizeof(uint32_t);
   return 0;
 }
 
 int sf2000_ge_copy_frame(void)
 {
+  sf2000_ge_trace_once(1u << 9, "nuttx-ge-copy-enter", g_ge_frames);
   if (sf2000_ge_submit_copy() < 0 || sf2000_ge_wait() < 0)
     {
       if (g_ge_frames == 0u ||

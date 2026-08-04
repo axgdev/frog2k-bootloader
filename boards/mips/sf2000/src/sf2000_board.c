@@ -144,6 +144,15 @@ static void sf2000_cpu_publish_frame(const uint16_t *pixels, size_t height,
 static int sf2000_publish_frame(const uint16_t *pixels, size_t width,
                                 size_t height, size_t stride_pixels)
 {
+  static int first_present_traced;
+
+  if (!first_present_traced)
+    {
+      first_present_traced = 1;
+      sf2000_retained_mark("nuttx-present-enter", SF2000_RETAINED_KIND_BOOT,
+                           sf2000_gma_live_scanout ? 1u : 0u);
+    }
+
   if (width != SF2000_FRAMEBUFFER_W || height != SF2000_FRAMEBUFFER_H ||
       stride_pixels < SF2000_FRAMEBUFFER_W || pixels == NULL)
     {
