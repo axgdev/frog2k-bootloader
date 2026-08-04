@@ -73,6 +73,13 @@ sufficient: the copied image also needs the vendor fastboot cache protocol
 described above. The NuttX storage watchdog is stopped at the same boundary
 and the selected OS becomes responsible for arming its own watchdog.
 
+After the vendor data-cache flush returns, the handoff performs a MIPS32
+primary-cache index sweep: both D-cache ways are written back and invalidated,
+then both I-cache ways are invalidated across the observed 16 KiB index span.
+This boundary is required when NuttX and the selected image reuse the same low
+KSEG0 entry addresses; QEMU and retained diagnostics report `ICBG` and `ICOK`
+around the sweep.
+
 For an ASD, the 0x200-byte LCFG header is skipped during staging and the
 payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
 header-to-entry gap and starts execution at `0x80001000`. The direct fastboot

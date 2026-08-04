@@ -127,6 +127,30 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
 	sw	$t7, 0x50($t6)
+	/* The ROM routine is a data-cache writeback helper.  A resident NuttX
+	 * image has already executed from the low KSEG0 addresses which the
+	 * selected image is about to reuse, so a D-cache flush alone is not a
+	 * sufficient instruction-fetch boundary on the physical HC15xx cache.
+	 * Sweep both ways of the observed 16 KiB primary-cache index span, using
+	 * only MIPS32 operations.  This is the same maintenance sequence used by
+	 * the Linux loader before its own low-memory replacement. */
+	li	$t7, 0x49434247	/* ICBG: instruction-cache cleanup begins */
+	sw	$t7, 0x80($t6)
+	li	$t0, 0x80000000
+	li	$t1, 0x80004000
+	5:
+	cache	0x01, 0($t0)	/* Index_Writeback_Inv_D, way 0 */
+	cache	0x01, 0($t0)	/* Index_Writeback_Inv_D, way 1 */
+	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 0 */
+	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 1 */
+	addiu	$t0, $t0, 16
+	sltu	$t2, $t0, $t1
+	bne	$t2, $zero, 5b
+	nop
+	sync
+	li	$t6, 0xa6820000
+	li	$t7, 0x49434f4b	/* ICOK: instruction-cache cleanup complete */
+	sw	$t7, 0x84($t6)
 	move	$a0, $zero
 	move	$a1, $zero
 	move	$a2, $zero
