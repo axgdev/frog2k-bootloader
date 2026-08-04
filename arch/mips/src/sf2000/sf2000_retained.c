@@ -28,6 +28,9 @@ void sf2000_retained_init(void)
 {
   volatile uint32_t *raw =
     (volatile uint32_t *)SF2000_RETAINED_RAW_ADDR;
+  volatile uint32_t *handoff =
+    (volatile uint32_t *)SF2000_RETAINED_HANDOFF_ADDR;
+  unsigned int i;
 
   if (g_retained->magic != SF2000_RETAINED_MAGIC ||
       g_retained->version != SF2000_RETAINED_VERSION ||
@@ -47,6 +50,15 @@ void sf2000_retained_init(void)
   raw[0] = SF2000_RETAINED_MAGIC;
   raw[1] = SF2000_RETAINED_VERSION;
   raw[2] = 0x4e555458u; /* NUTX */
+
+  /* A previous direct handoff can leave BTHD/RFLU in this small diagnostic
+   * block.  Clear it only after the early loader has had a chance to copy it
+   * into log.txt, so the QEMU oracle and the next failure cannot mistake an
+   * old successful jump for the current one. */
+  for (i = 0; i < 32u; i++)
+    {
+      handoff[i] = 0u;
+    }
 }
 
 void sf2000_retained_mark(const char *name, uint32_t kind, uint32_t value)

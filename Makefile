@@ -481,6 +481,8 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'vendor_state=restored' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: jump entry=' \
@@ -507,6 +509,8 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'vendor_state=restored' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: jump entry=' \
@@ -528,6 +532,8 @@ qemu-linux-handoff-smoke: FORCE
 	grep -qi 'handoff /media/mmcblk0/stock.asd' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
+		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
+	grep -q 'vendor_state=restored' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'sf2000: pc-landmark create_main_task' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console

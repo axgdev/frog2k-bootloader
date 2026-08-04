@@ -8,13 +8,18 @@
 
 #include "chip.h"
 
-/* This layout is consumed by the existing SF2000 bootloader.  Keep it in
- * lockstep with sf2000_linux/include/hc15xx_retained.h. */
-
-#define SF2000_RETAINED_PHYS       0x07a00000u
+/* Keep this journal below the vendor fastboot staging window.  The exact
+ * fastboot image range is 0x07000000..0x07fe0000; the previous journal at
+ * 0x07a00000 was therefore overwritten by large stock ASD files while they
+ * were being read.  This ABI is private to the NuttX bootloader artifact;
+ * QEMU still accepts the legacy Linux/NuttX address for older images. */
+#define SF2000_RETAINED_PHYS       0x06800000u
 #define SF2000_RETAINED_ADDR       SF2000_KSEG1(SF2000_RETAINED_PHYS)
-#define SF2000_RETAINED_RAW_PHYS   0x07a10000u
+#define SF2000_RETAINED_RAW_PHYS   0x06810000u
 #define SF2000_RETAINED_RAW_ADDR   SF2000_KSEG1(SF2000_RETAINED_RAW_PHYS)
+#define SF2000_RETAINED_HANDOFF_PHYS 0x06820000u
+#define SF2000_RETAINED_HANDOFF_ADDR \
+  SF2000_KSEG1(SF2000_RETAINED_HANDOFF_PHYS)
 #define SF2000_RETAINED_MAGIC      0x52504653u
 #define SF2000_RETAINED_VERSION    1u
 #define SF2000_RETAINED_ENTRIES    1024u

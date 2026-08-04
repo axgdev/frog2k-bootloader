@@ -63,7 +63,7 @@ nuttx_payload_handoff_start:
 
 3:
 	/* Retain the handoff stage if the next image fails before NuttX logs. */
-	li	$t6, 0xa7a10000
+	li	$t6, 0xa6820000
 	li	$t7, 0x48414e44
 	sw	$t7, 0x20($t6)
 
@@ -95,7 +95,7 @@ nuttx_payload_handoff_start:
 5:
 	sync
 #endif
-	li	$t6, 0xa7a10000
+	li	$t6, 0xa6820000
 	li	$t7, 0x43414348
 	sw	$t7, 0x24($t6)
 	/* NuttX's reset entry does not take arguments. */
@@ -103,7 +103,7 @@ nuttx_payload_handoff_start:
 	move	$a1, $zero
 	move	$a2, $zero
 	move	$a3, $zero
-	li	$t6, 0xa7a10000
+	li	$t6, 0xa6820000
 	li	$t7, 0x4a554d50
 	sw	$t7, 0x28($t6)
 	li	$t9, 0x80001000

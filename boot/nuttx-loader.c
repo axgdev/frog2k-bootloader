@@ -38,8 +38,11 @@ typedef unsigned long uintptr;
 #define FA_READ 0x01u
 #define MOUNT_TRIES 4u
 
-#define PROGRESS_ADDR 0xa7a00000u
-#define RAW_DIAG_ADDR 0xa7a10000u
+/* Keep the retained journal and the direct-handoff diagnostic block below
+ * the vendor fastboot staging window (physical 0x07000000 and above). */
+#define PROGRESS_ADDR 0xa6800000u
+#define RAW_DIAG_ADDR 0xa6810000u
+#define HANDOFF_DIAG_ADDR 0xa6820000u
 #define PROGRESS_MAGIC 0x52504653u
 #define PROGRESS_VERSION 1u
 #define PROGRESS_ENTRIES 1024u
@@ -174,7 +177,7 @@ static volatile struct progress_log * const progress_log =
 	(volatile struct progress_log *)PROGRESS_ADDR;
 
 static volatile u32 * const loader_diag =
-	(volatile u32 *)RAW_DIAG_ADDR;
+	(volatile u32 *)HANDOFF_DIAG_ADDR;
 
 static void uart_putc(char ch)
 {
@@ -416,6 +419,17 @@ static void bootlog_dump_raw_diag(void)
 
 	bootlog_puts("raw diag addr=");
 	bootlog_hex(RAW_DIAG_ADDR);
+	for (i = 0; i < 32; i++) {
+		bootlog_puts(" w");
+		bootlog_hex(i);
+		bootlog_puts("=");
+		bootlog_hex(diag[i]);
+	}
+	bootlog_puts("\n");
+
+	diag = (volatile u32 *)HANDOFF_DIAG_ADDR;
+	bootlog_puts("handoff diag addr=");
+	bootlog_hex(HANDOFF_DIAG_ADDR);
 	/* The direct-boot stub records its source and reserved handoff ranges in
 	 * the extended portion of this diagnostic block.  Keep those fields in the
 	 * retained power-cycle log; the QEMU ownership oracle checks the same

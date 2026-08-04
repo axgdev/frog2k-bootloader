@@ -57,13 +57,14 @@ it is then interpreted as relative to the card root, while the explicit
 
 ## Direct boot contract
 
-Selecting an ASD or BIN stages it in uncached high RAM below the retained-log
-reservation, disables interrupts, copies the final handoff routine into the
-vendor fastboot-reserved top-of-RAM window, copies the selected payload through
-its cached KSEG0 destination, invokes the vendor ROM cache flush used by
-Unifrog fastboot, and jumps to `0x80001000`. The final handoff and its stack
-both remain in the reserved high-RAM window, so copying and flushing the
-selected image cannot overwrite its executing instructions or return path.
+Selecting an ASD or BIN stages it through the exact cached fastboot window
+`0x87000000..0x87fe0000`, disables interrupts, copies the final handoff
+routine into the vendor fastboot-reserved top-of-RAM window, copies the
+selected payload through its cached KSEG0 destination, invokes the vendor ROM
+cache flush used by Unifrog fastboot, and jumps to `0x80001000`. The final
+handoff and its stack (`0x87fff000`) remain in the reserved high-RAM window,
+so copying and flushing the selected image cannot overwrite their executing
+instructions or return path.
 
 Before jumping, the handoff restores the stock loader's saved `$gp`, preserving
 the ambient vendor ABI for images which use ROM entry points before setting up
@@ -78,9 +79,16 @@ header-to-entry gap and starts execution at `0x80001000`. The direct fastboot
 path follows the vendor stage-1 behavior and does not recompute the container
 CRC. A raw BIN is copied directly to `0x80001000`. The handoff stub is
 position-independent and is copied into the vendor fastboot-reserved window
-(`0x07fe0000..0x08000000`) before it overwrites the running image. The staging
-window ends at `0x07e00000`, leaving both the retained recovery log and the
-fastboot area untouched while the complete file is read.
+(`0x87ff7000`, physical `0x07ff7000`) before it overwrites the running image.
+The complete fastboot chunk is available for large stock ASD files. The
+NuttX retained journal and handoff diagnostics therefore live separately at
+physical `0x06800000`, `0x06810000`, and `0x06820000`; a large image cannot
+overwrite the recovery evidence while it is being read.
+
+Before staging, the bootloader also saves the stock `$gp` and 588-byte FatFs
+object at physical `0x06824000`. The handoff restores them after the selected
+image has been copied out of the staging window. This matters for stock ASD
+images, whose early code can still use the vendor filesystem ABI.
 
 This follows the MuFrog/Unifrog family loader contract. Every regular file is
 launchable from the explorer; `.asd` selects the LCFG payload contract and
@@ -137,8 +145,10 @@ normal long filenames and treats every regular file as a possible boot image.
 If the screen stays blank, power-cycle quickly and inspect the recovered
 `log.txt`; the retained journal records `bootloader-explorer-start`,
 `bootloader-image-open`, `bootloader-image-size`, `bootloader-asd-prefix`, and
-`bootloader-image-ready` markers. The ASD staging step creates a 262,144-byte
-`log.txt`; copy it to
+`bootloader-image-ready` markers. It also records
+`bootloader-vendor-state-saved` and, on a failed read,
+`bootloader-vendor-state-restored`. The ASD
+staging step creates a 262,144-byte `log.txt`; copy it to
 the SD root unchanged when using retained-log recovery.
 
 ## HCRTOS boundary

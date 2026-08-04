@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 
 /*
- * This routine is copied to uncached high RAM before it overwrites the
+ * This routine is copied to cached high RAM before it overwrites the
  * running NuttX image.  It has no globals or position-dependent branches;
  * its only call is the fixed vendor ROM cache routine used by family
  * fastboot implementations.
  *
- * a0: source address in high uncached RAM
+ * a0: source address in the high cached fastboot stage (0x87000000)
  * a1: number of bytes to copy
  * a2: physical cached destination (0x80000200 for ASD, 0x80001000 for BIN)
  * a3: stock-loader $gp preserved for the ambient vendor ABI
@@ -21,20 +21,19 @@
 	.globl sf2000_boot_handoff_end
 	.ent sf2000_boot_handoff_start
 sf2000_boot_handoff_start:
-	li	$t6, 0xa7a10000
+	li	$t6, 0xa6820000
 	sw	$zero, 0x6c($t6)
 	li	$t7, 0x42544844	/* BTHD */
 	sw	$t7, 0x40($t6)
 	sw	$a1, 0x44($t6)
 	sw	$a2, 0x48($t6)
 	sw	$a3, 0x58($t6)
-	/* Memory-ownership facts consumed by the QEMU handoff oracle.  The
-	 * source is a KSEG1 pointer; the other two values are KSEG1 pointers to
-	 * the reserved handoff window and the end of the staging window. */
+	/* Memory-ownership facts consumed by the QEMU handoff oracle.  These are
+	 * the cached virtual addresses used by the vendor fastboot stage. */
 	sw	$a0, 0x70($t6)
-	li	$t7, 0xa7ff7000
+	li	$t7, 0x87ff7000
 	sw	$t7, 0x74($t6)
-	li	$t7, 0xa7e00000
+	li	$t7, 0x87fe0000
 	sw	$t7, 0x78($t6)
 	move	$s0, $a0
 	move	$s1, $a1
@@ -44,10 +43,9 @@ sf2000_boot_handoff_start:
 	move	$t0, $a0
 	move	$t2, $a2
 
-	/* The source is already a KSEG1 pointer.  Write the destination through
-	 * KSEG0, exactly like Unifrog fastboot stage-1: every target byte then
-	 * replaces any old NuttX cache data before the vendor cache routine writes
-	 * the new image back and invalidates its aliases. */
+	/* The source is already the cached fastboot stage.  Copy to KSEG0 exactly
+	 * like Unifrog fastboot stage-1; the vendor cache routine then writes the
+	 * selected image back and makes its aliases visible. */
 	srl	$t1, $a1, 2
 	1:
 	beq	$t1, $zero, 2f
@@ -90,10 +88,31 @@ sf2000_boot_handoff_start:
 	lw	$t7, 4($t1)
 	sw	$t7, 0x68($t6)
 
-	/* Run with a high stack and invoke the same ROM cache contract used by
-	 * Unifrog fastboot after its cached payload copy.  The handoff itself is
-	 * executing from uncached high RAM, so flushing the low destination cannot
-	 * overwrite the routine or its return path. */
+	/* The complete fastboot stage contains the stock GP and FatFs object.
+	 * Restore the exact pre-NuttX object only after the selected image has
+	 * been copied out of the stage; restoring it earlier would overwrite the
+	 * source bytes of a large ASD.  The backup is below the fastboot stage
+	 * and survives the copy. */
+	li	$t0, 0xa6824000
+	li	$t1, 0xa7f02000
+	li	$t2, 147
+	5:
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t1)
+	addiu	$t0, $t0, 4
+	addiu	$t1, $t1, 4
+	addiu	$t2, $t2, -1
+	bne	$t2, $zero, 5b
+	nop
+	li	$t0, 0xa7f01800
+	sw	$s3, 0($t0)
+	li	$t7, 0x56414249	/* VABI: vendor state restored */
+	sw	$t7, 0x7c($t6)
+
+	/* Run with the same high stack and invoke the same ROM cache contract used
+	 * by Unifrog fastboot after its cached payload copy.  The handoff itself
+	 * is above the destination and remains resident while the low image is
+	 * flushed. */
 	li	$sp, 0x87fff000
 	move	$a0, $s2
 	move	$a1, $s1
@@ -103,7 +122,7 @@ sf2000_boot_handoff_start:
 	nop
 
 	sync
-	li	$t6, 0xa7a10000
+	li	$t6, 0xa6820000
 	li	$t7, 0x52464c55	/* RFLU: ROM flush returned */
 	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
@@ -111,8 +130,11 @@ sf2000_boot_handoff_start:
 	move	$a0, $zero
 	move	$a1, $zero
 	move	$a2, $zero
-	li	$t0, 0xa7f01800
-	lw	$gp, 0($t0)
+	/* The vendor GP was captured before staging because its retained address
+	 * is inside the full fastboot chunk.  Keep that captured value live for
+	 * the incoming image and restore the vendor copy above instead of reading
+	 * image bytes from 0xa7f01800 after staging. */
+	move	$gp, $s3
 	move	$a3, $zero
 	li	$t7, 0x4a554d50	/* JUMP */
 	sw	$t7, 0x54($t6)

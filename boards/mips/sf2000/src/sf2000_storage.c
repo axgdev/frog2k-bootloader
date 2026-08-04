@@ -87,8 +87,73 @@ static sf2000_u8 g_storage_cache_data[SF2000_STORAGE_SECTOR_CACHE_COUNT]
   [SF2000_STORAGE_SECTOR] __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static sf2000_u32 g_storage_cache_age;
 
+/* The stock FatFs object lives in the same high-RAM window used by fastboot
+ * for large staged images.  Keep a private metadata snapshot in NuttX RAM so
+ * the image destination can never turn a later FAT lookup into a lookup
+ * through partially overwritten vendor state.  The manual reader does not
+ * use the vendor work-buffer pointers, so those are deliberately cleared in
+ * the snapshot. */
+static struct sf2000_fatfs g_storage_fs_snapshot;
+static sf2000_u8 g_storage_fs_snapshot_valid;
+
 _Static_assert(__alignof__(g_storage_cache_data) >= SF2000_STORAGE_SECTOR,
                "vendor disk_read cache is not sector aligned");
+
+static void sf2000_storage_cache_reset(void)
+{
+  unsigned int i;
+
+  for (i = 0; i < SF2000_STORAGE_SECTOR_CACHE_COUNT; i++)
+    {
+      g_storage_sector_cache[i].valid = 0u;
+      g_storage_sector_cache[i].age = 0u;
+    }
+  g_storage_cache_age = 0u;
+}
+
+static int sf2000_storage_snapshot_fs(
+  const struct sf2000_fatfs **snapshot)
+{
+  const struct sf2000_fatfs *vendor =
+    (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
+  int identity_changed;
+
+  if (snapshot == NULL || vendor->fs_type < 2u || vendor->fs_type > 3u ||
+      vendor->csize == 0u || vendor->n_fatent < 3u ||
+      vendor->database == 0u || vendor->fatbase == 0u)
+    {
+      g_storage_fs_snapshot_valid = 0u;
+      sf2000_storage_cache_reset();
+      return -1;
+    }
+
+  identity_changed = !g_storage_fs_snapshot_valid ||
+    g_storage_fs_snapshot.fs_type != vendor->fs_type ||
+    g_storage_fs_snapshot.pdrv != vendor->pdrv ||
+    g_storage_fs_snapshot.id != vendor->id ||
+    g_storage_fs_snapshot.csize != vendor->csize ||
+    g_storage_fs_snapshot.n_fatent != vendor->n_fatent ||
+    g_storage_fs_snapshot.volbase != vendor->volbase ||
+    g_storage_fs_snapshot.fatbase != vendor->fatbase ||
+    g_storage_fs_snapshot.dirbase != vendor->dirbase ||
+    g_storage_fs_snapshot.database != vendor->database;
+  if (identity_changed)
+    {
+      sf2000_storage_cache_reset();
+    }
+
+  memcpy(&g_storage_fs_snapshot, vendor, sizeof(g_storage_fs_snapshot));
+  g_storage_fs_snapshot.lfnbuf = NULL;
+  g_storage_fs_snapshot.dirbuf = NULL;
+  g_storage_fs_snapshot.winsect = 0xffffffffu;
+  memset(g_storage_fs_snapshot.win, 0, sizeof(g_storage_fs_snapshot.win));
+  g_storage_fs_snapshot_valid = 1u;
+  *snapshot = &g_storage_fs_snapshot;
+  sf2000_retained_mark("nuttx-storage-fatfs-snapshot",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (sf2000_u32)(uintptr_t)&g_storage_fs_snapshot);
+  return 0;
+}
 
 static sf2000_u32 sf2000_path_hash(const char *path)
 {
@@ -383,6 +448,10 @@ static int sf2000_storage_read_sector(const struct sf2000_fatfs *fs,
   sf2000_watchdog_storage_end(sector, result);
   if (result != 0)
     {
+      /* The controller recovery path may have changed the card/volume view.
+       * Never let a subsequent directory traversal reuse sectors fetched
+       * before the failed transaction. */
+      sf2000_storage_cache_reset();
       return result;
     }
 
@@ -1094,6 +1163,10 @@ static int sf2000_storage_read_file_sectors(const struct sf2000_fatfs *fs,
   result = sf2000_sdio_read(fs->pdrv, sf2000_storage_file_buffer,
                             sector, count);
   sf2000_watchdog_storage_end(sector, result);
+  if (result != 0)
+    {
+      sf2000_storage_cache_reset();
+    }
   return result;
 }
 
@@ -1151,7 +1224,12 @@ static int sf2000_storage_read_file_manual(const char *path,
                        sf2000_path_hash(fat_path));
   sf2000_retained_mark("nuttx-storage-fatfs",
                        SF2000_RETAINED_KIND_BOOT, SF2000_VENDOR_FATFS_ADDR);
-  fs = (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
+  if (sf2000_storage_snapshot_fs(&fs) != 0)
+    {
+      sf2000_retained_mark("nuttx-storage-fatfs-invalid",
+                           SF2000_RETAINED_KIND_BOOT, 0u);
+      return -1;
+    }
   sf2000_retained_mark("nuttx-storage-mount-type",
                        SF2000_RETAINED_KIND_BOOT, fs->fs_type);
   sf2000_retained_mark("nuttx-storage-mount-pdrv",
@@ -1319,8 +1397,7 @@ int sf2000_storage_list_directory(const char *path,
   return -1;
 #else
   {
-    const struct sf2000_fatfs *fs =
-      (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
+    const struct sf2000_fatfs *fs;
     sf2000_u32 directory;
     int root_directory;
     int result;
@@ -1331,6 +1408,15 @@ int sf2000_storage_list_directory(const char *path,
 #endif
 
     sf2000_mark_path("ld", path);
+
+    if (sf2000_storage_snapshot_fs(&fs) != 0)
+      {
+        sf2000_retained_mark("nuttx-storage-fatfs-invalid",
+                             SF2000_RETAINED_KIND_BOOT, 0u);
+        sf2000_retained_mark("nuttx-explorer-directory",
+                             SF2000_RETAINED_KIND_BOOT, 0u);
+        return -1;
+      }
 
     sf2000_retained_mark("nuttx-storage-mount-reuse",
                          SF2000_RETAINED_KIND_BOOT, 1u);

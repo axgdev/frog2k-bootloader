@@ -29,7 +29,7 @@
 __start:
   /* Leave a probe even if the first C instruction faults.  The existing
    * bootloader dumps this retained word block after a quick powercycle. */
-  li t4, 0xa7a10000
+  li t4, 0xa6810000
   li t5, 0x4e555458
   sw t5, 0(t4)
   li t5, 1

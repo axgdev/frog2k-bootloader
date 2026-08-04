@@ -34,23 +34,29 @@
 #define SF2000_BOOT_REPEAT_INTERVAL_TICKS (40u / \
                                            SF2000_BOOT_INPUT_INTERVAL_MS)
 
-/* Keep the staged image below the vendor recovery-log reservation.  The
- * retained log occupies 0x07e00000..0x07fe0000 and the vendor fastboot area
- * occupies 0x07fe0000..0x08000000; using either area as a file buffer can
- * corrupt the recovery record or the handoff stub while a large ASD is read.
- * These addresses mirror MuFrog's documented 128 MiB memory map. */
+/* These are the exact virtual addresses used by MuFrog/Unifrog fastboot.
+ * The physical range is 0x07000000..0x07fe0000; the KSEG0 aliases are
+ * intentional because the vendor loader reads the staged file there and
+ * enters its high-RAM stage through the cached alias. */
 #define SF2000_BOOT_STAGE_PHYS 0x07000000u
-#define SF2000_BOOT_STAGE_END_PHYS 0x07e00000u
-#define SF2000_BOOT_HANDOFF_PHYS 0x07ff7000u
+#define SF2000_BOOT_STAGE_END_PHYS 0x07fe0000u
+#define SF2000_BOOT_STAGE_ADDR 0x87000000u
+#define SF2000_BOOT_STAGE_END_ADDR 0x87fe0000u
+#define SF2000_BOOT_HANDOFF_ADDR 0x87ff7000u
+#define SF2000_BOOT_HANDOFF_PHYS \
+  (SF2000_BOOT_HANDOFF_ADDR & 0x1fffffffu)
 #define SF2000_BOOT_STAGE_BYTES \
   (SF2000_BOOT_STAGE_END_PHYS - SF2000_BOOT_STAGE_PHYS)
-#define SF2000_BOOT_RECOVERY_PHYS 0x07e00000u
 #define SF2000_BOOT_FASTBOOT_PHYS 0x07fe0000u
 #define SF2000_BOOT_ASD_HEADER 0x200u
 #define SF2000_BOOT_ASD_ENTRY_OFFSET 0xe00u
 #define SF2000_BOOT_ASD_DEST 0x80000200u
 #define SF2000_BOOT_BIN_DEST 0x80001000u
 #define SF2000_BOOT_VENDOR_GP_ADDR 0xa7f01800u
+#define SF2000_BOOT_VENDOR_FATFS_ADDR 0xa7f02000u
+#define SF2000_BOOT_VENDOR_FATFS_BACKUP_ADDR 0xa6824000u
+#define SF2000_BOOT_VENDOR_FATFS_BYTES 588u
+#define SF2000_BOOT_CACHE_FLUSH_ADDR 0x810032f4u
 
 #define SF2000_BOOT_KEY(id) (1u << (id))
 #define SF2000_BOOT_DIRECTION_MASK \
@@ -59,12 +65,23 @@
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_L) | \
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_R))
 
-_Static_assert(SF2000_BOOT_STAGE_END_PHYS <= SF2000_BOOT_RECOVERY_PHYS,
-               "boot image staging overlaps retained recovery memory");
+_Static_assert((SF2000_BOOT_STAGE_ADDR & 0x1fffffffu) ==
+               SF2000_BOOT_STAGE_PHYS,
+               "boot stage virtual and physical addresses disagree");
+_Static_assert((SF2000_BOOT_STAGE_END_ADDR & 0x1fffffffu) ==
+               SF2000_BOOT_STAGE_END_PHYS,
+               "boot stage end virtual and physical addresses disagree");
+_Static_assert(SF2000_BOOT_STAGE_END_PHYS == SF2000_BOOT_FASTBOOT_PHYS,
+               "boot stage must end at the vendor fastboot chunk");
+_Static_assert(SF2000_BOOT_HANDOFF_ADDR == 0x87ff7000u,
+               "boot handoff must match vendor fastboot stage address");
 _Static_assert(SF2000_BOOT_HANDOFF_PHYS >= SF2000_BOOT_FASTBOOT_PHYS,
                "boot handoff is outside vendor fastboot memory");
 _Static_assert(SF2000_BOOT_HANDOFF_PHYS + 0x1000u <= 0x08000000u,
                "boot handoff exceeds physical RAM");
+_Static_assert((SF2000_BOOT_VENDOR_FATFS_BACKUP_ADDR & 0x1fffffffu) <
+               SF2000_BOOT_STAGE_PHYS,
+               "vendor state backup overlaps fastboot staging");
 
 extern const uint8_t sf2000_boot_handoff_start[];
 extern const uint8_t sf2000_boot_handoff_end[];
@@ -573,10 +590,32 @@ static void sf2000_boot_disable_interrupts(void)
 typedef void (*sf2000_boot_handoff_fn)(const uint8_t *source,
                                        uint32_t size, uint32_t destination,
                                        uint32_t vendor_gp);
+typedef void (*sf2000_boot_cache_flush_fn)(void *address,
+                                           unsigned long size);
+
+static void sf2000_boot_save_vendor_state(void)
+{
+  memcpy((void *)(uintptr_t)SF2000_BOOT_VENDOR_FATFS_BACKUP_ADDR,
+         (const void *)(uintptr_t)SF2000_BOOT_VENDOR_FATFS_ADDR,
+         SF2000_BOOT_VENDOR_FATFS_BYTES);
+  sf2000_retained_mark("bootloader-vendor-state-saved",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_BOOT_VENDOR_FATFS_BACKUP_ADDR);
+}
+
+static void sf2000_boot_restore_vendor_state(uint32_t vendor_gp)
+{
+  memcpy((void *)(uintptr_t)SF2000_BOOT_VENDOR_FATFS_ADDR,
+         (const void *)(uintptr_t)SF2000_BOOT_VENDOR_FATFS_BACKUP_ADDR,
+         SF2000_BOOT_VENDOR_FATFS_BYTES);
+  *(volatile uint32_t *)(uintptr_t)SF2000_BOOT_VENDOR_GP_ADDR = vendor_gp;
+  sf2000_retained_mark("bootloader-vendor-state-restored",
+                       SF2000_RETAINED_KIND_BOOT, vendor_gp);
+}
 
 static int sf2000_boot_image(const char *path, int is_asd)
 {
-  uint8_t *stage = (uint8_t *)SF2000_KSEG1(SF2000_BOOT_STAGE_PHYS);
+  uint8_t *stage = (uint8_t *)(uintptr_t)SF2000_BOOT_STAGE_ADDR;
   size_t file_size = 0u;
   size_t payload_size;
   const uint8_t *source;
@@ -586,12 +625,30 @@ static int sf2000_boot_image(const char *path, int is_asd)
                                  sf2000_boot_handoff_start);
   sf2000_boot_handoff_fn handoff;
 
+  /* This word lives in the vendor's retained high-RAM ABI area, which is
+   * inside the full fastboot staging window.  Capture it before the first
+   * sector is copied; reading it after a large image has been staged would
+   * return image data instead of the stock loader's $gp. */
+  vendor_gp = *(volatile const uint32_t *)(uintptr_t)
+    SF2000_BOOT_VENDOR_GP_ADDR;
+  if ((vendor_gp & 0xe0000000u) != 0x80000000u)
+    {
+      strcpy(g_boot_status, "Vendor boot ABI unavailable");
+      sf2000_retained_mark("bootloader-vendor-gp-invalid",
+                           SF2000_RETAINED_KIND_BOOT, vendor_gp);
+      return -1;
+    }
+  sf2000_retained_mark("bootloader-vendor-gp",
+                       SF2000_RETAINED_KIND_BOOT, vendor_gp);
+  sf2000_boot_save_vendor_state();
+
   sf2000_retained_mark("bootloader-image-open", SF2000_RETAINED_KIND_BOOT,
                        is_asd ? 1u : 2u);
   if (sf2000_storage_read_file(path, stage, SF2000_BOOT_STAGE_BYTES,
                                &file_size) != 0 || file_size == 0u)
     {
       strcpy(g_boot_status, "Image read failed");
+      sf2000_boot_restore_vendor_state(vendor_gp);
       sf2000_retained_mark("bootloader-image-read-fail",
                            SF2000_RETAINED_KIND_BOOT, 0u);
       return -1;
@@ -619,6 +676,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
       if (file_size <= SF2000_BOOT_ASD_HEADER)
         {
           strcpy(g_boot_status, "ASD is too small");
+          sf2000_boot_restore_vendor_state(vendor_gp);
           sf2000_retained_mark("bootloader-asd-too-small",
                                SF2000_RETAINED_KIND_BOOT,
                                (uint32_t)file_size);
@@ -643,33 +701,27 @@ static int sf2000_boot_image(const char *path, int is_asd)
       (is_asd && payload_size <= SF2000_BOOT_ASD_ENTRY_OFFSET))
     {
       strcpy(g_boot_status, "Image is too small or too large");
+      sf2000_boot_restore_vendor_state(vendor_gp);
       return -1;
     }
   if (handoff_size == 0u || handoff_size > 0x1000u)
     {
       strcpy(g_boot_status, "Handoff unavailable");
+      sf2000_boot_restore_vendor_state(vendor_gp);
       return -1;
     }
 
-  /* The stock loader's ROM FatFs entry points are PIC and require the
-   * vendor $gp.  The outer NuttX loader captures it before replacing the
-   * stock image.  Restore it for the selected loader just as Unifrog keeps
-   * the vendor ABI live through its stage-1 jump. */
-  vendor_gp = *(volatile const uint32_t *)(uintptr_t)
-    SF2000_BOOT_VENDOR_GP_ADDR;
-  if ((vendor_gp & 0xe0000000u) != 0x80000000u)
-    {
-      strcpy(g_boot_status, "Vendor boot ABI unavailable");
-      sf2000_retained_mark("bootloader-vendor-gp-invalid",
-                           SF2000_RETAINED_KIND_BOOT, vendor_gp);
-      return -1;
-    }
-  sf2000_retained_mark("bootloader-vendor-gp",
-                       SF2000_RETAINED_KIND_BOOT, vendor_gp);
-
-  memcpy((void *)SF2000_KSEG1(SF2000_BOOT_HANDOFF_PHYS),
+  memcpy((void *)(uintptr_t)SF2000_BOOT_HANDOFF_ADDR,
          sf2000_boot_handoff_start, handoff_size);
+  /* KSEG0 handoff code is the fastboot contract.  Write it back before
+   * entering it, just as unifrog_boot.c does for stage1. */
+  ((sf2000_boot_cache_flush_fn)(uintptr_t)SF2000_BOOT_CACHE_FLUSH_ADDR)(
+    (void *)(uintptr_t)SF2000_BOOT_HANDOFF_ADDR,
+    (unsigned long)handoff_size);
   __asm__ volatile("sync" : : : "memory");
+  sf2000_retained_mark("bootloader-handoff-flushed",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_BOOT_HANDOFF_ADDR);
   sf2000_retained_mark("bootloader-image-ready",
                        SF2000_RETAINED_KIND_BOOT, (uint32_t)payload_size);
   sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
@@ -678,7 +730,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_watchdog_stop();
   sf2000_boot_disable_interrupts();
   handoff = (sf2000_boot_handoff_fn)(uintptr_t)
-    SF2000_KSEG1(SF2000_BOOT_HANDOFF_PHYS);
+    SF2000_BOOT_HANDOFF_ADDR;
   handoff(source, (uint32_t)payload_size, destination, vendor_gp);
   for (;;)
     ;
