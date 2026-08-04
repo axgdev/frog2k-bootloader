@@ -87,6 +87,14 @@ static sf2000_u8 g_storage_cache_data[SF2000_STORAGE_SECTOR_CACHE_COUNT]
   [SF2000_STORAGE_SECTOR] __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static sf2000_u32 g_storage_cache_age;
 
+/* FAT32 keeps two copies of the allocation table on the cards used by the
+ * stock firmware.  Keep a second sector buffer available so a failed or
+ * visibly invalid entry in copy one can be checked against copy two without
+ * using the caller's stack.  This is also used for the one FAT16 entry that
+ * can straddle a sector boundary. */
+static sf2000_u8 g_storage_fat_retry_sector[SF2000_STORAGE_SECTOR]
+  __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+
 /* The stock FatFs object lives in the same high-RAM window used by fastboot
  * for large staged images.  Keep a private metadata snapshot in NuttX RAM so
  * the image destination can never turn a later FAT lookup into a lookup
@@ -857,11 +865,20 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
                                    sf2000_u32 cluster, sf2000_u32 *next,
                                    sf2000_u8 *fat_sector)
 {
-  static sf2000_u32 trace_count;
   sf2000_u32 offset;
   sf2000_u32 sector;
   sf2000_u32 entry_offset;
+  sf2000_u32 entry_bytes;
   sf2000_u32 value;
+  sf2000_u32 alternate_sector;
+  int primary_result;
+  int alternate_result;
+  int primary_eoc = 0;
+
+  /* Return codes are intentionally kept non-zero for the existing callers,
+   * but retain their class in the journal: 1 is an ordinary FAT end marker,
+   * -1 is an invalid entry, -2 is an unrepresentable entry boundary, and -3
+   * is a sector transaction failure. */
 
   if (cluster < 2u || cluster >= fs->n_fatent || fs->fs_type < 2u ||
       fs->fs_type > 3u)
@@ -870,23 +887,48 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
                            SF2000_RETAINED_KIND_BOOT, cluster);
       sf2000_retained_mark("nuttx-fat-nent",
                            SF2000_RETAINED_KIND_BOOT, fs->n_fatent);
+      sf2000_retained_mark("nuttx-fat-next-error",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
       return -1;
     }
-  offset = cluster * (fs->fs_type == 3u ? 4u : 2u);
+  entry_bytes = fs->fs_type == 3u ? 4u : 2u;
+  offset = cluster * entry_bytes;
   sector = fs->fatbase + offset / SF2000_STORAGE_SECTOR;
   entry_offset = offset % SF2000_STORAGE_SECTOR;
-  if (entry_offset + (fs->fs_type == 3u ? 4u : 2u) >
-      SF2000_STORAGE_SECTOR ||
-      sf2000_storage_read_sector(fs, sector, fat_sector) != 0)
+
+  /* FAT32 entries are naturally aligned and cannot straddle a 512-byte
+   * sector.  FAT16 entries can straddle at offset 511; handle that legal
+   * layout instead of rejecting an otherwise valid card. */
+  if (entry_offset + entry_bytes <= SF2000_STORAGE_SECTOR)
     {
-      sf2000_retained_mark("nuttx-fat-read-fail",
-                           SF2000_RETAINED_KIND_BOOT, sector);
-      return -1;
+      primary_result = sf2000_storage_read_sector(fs, sector, fat_sector);
+      if (primary_result == 0)
+        {
+          value = fs->fs_type == 3u ?
+            sf2000_storage_le32(fat_sector + entry_offset) & 0x0fffffffu :
+            sf2000_storage_le16(fat_sector + entry_offset);
+        }
     }
-  value = fs->fs_type == 3u ?
-    sf2000_storage_le32(fat_sector + entry_offset) & 0x0fffffffu :
-    sf2000_storage_le16(fat_sector + entry_offset);
-  if (trace_count < 32u || value < 2u || value >= fs->n_fatent)
+  else if (entry_bytes == 2u && entry_offset == SF2000_STORAGE_SECTOR - 1u)
+    {
+      primary_result = sf2000_storage_read_sector(fs, sector, fat_sector);
+      if (primary_result == 0)
+        {
+          primary_result = sf2000_storage_read_sector(
+            fs, sector + 1u, g_storage_fat_retry_sector);
+          if (primary_result == 0)
+            {
+              value = (sf2000_u32)fat_sector[SF2000_STORAGE_SECTOR - 1u] |
+                ((sf2000_u32)g_storage_fat_retry_sector[0] << 8);
+            }
+        }
+    }
+  else
+    {
+      primary_result = -2;
+    }
+
+  if (primary_result == 0)
     {
       sf2000_retained_mark("nuttx-fat-cluster",
                            SF2000_RETAINED_KIND_BOOT, cluster);
@@ -894,22 +936,123 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
                            SF2000_RETAINED_KIND_BOOT, sector);
       sf2000_retained_mark("nuttx-fat-raw",
                            SF2000_RETAINED_KIND_BOOT, value);
-      trace_count++;
     }
-  if (value >= (fs->fs_type == 3u ? 0x0ffffff8u : 0xfff8u))
+
+  if (primary_result == 0 &&
+      value >= (fs->fs_type == 3u ? 0x0ffffff8u : 0xfff8u))
     {
+      /* An EOC before the file-size-derived cluster count is complete is a
+       * short chain, but check the mirrored FAT first: a transient read of
+       * an all-ones word must not turn a valid image into a false failure. */
+      primary_eoc = 1;
+      sf2000_retained_mark("nuttx-fat-primary-eoc",
+                           SF2000_RETAINED_KIND_BOOT, value);
+    }
+
+  if (primary_result == 0 && !primary_eoc && value >= 2u &&
+      value < fs->n_fatent)
+    {
+      *next = value;
+      return 0;
+    }
+
+  /* A single bad FAT sector must not make every bootable image look
+   * unreadable.  Read the corresponding sector from the second FAT copy
+   * whenever the first read failed or decoded to an impossible cluster.
+   * This also catches a transient DMA/cache corruption that QEMU's ideal
+   * memory model cannot expose. */
+  alternate_sector = sector;
+  if (fs->n_fats > 1u && fs->fsize != 0u &&
+      alternate_sector <= 0xffffffffu - fs->fsize)
+    {
+      alternate_sector += fs->fsize;
+      alternate_result = sf2000_storage_read_sector(
+        fs, alternate_sector, g_storage_fat_retry_sector);
+      if (alternate_result == 0 && entry_offset + entry_bytes >
+          SF2000_STORAGE_SECTOR && entry_bytes == 2u &&
+          entry_offset == SF2000_STORAGE_SECTOR - 1u)
+        {
+          /* Reuse the caller's primary buffer for the following sector; the
+           * alternate current sector remains in g_storage_fat_retry_sector. */
+          alternate_result = sf2000_storage_read_sector(
+            fs, alternate_sector + 1u, fat_sector);
+          if (alternate_result == 0)
+            {
+              value =
+                (sf2000_u32)g_storage_fat_retry_sector[
+                  SF2000_STORAGE_SECTOR - 1u] |
+                ((sf2000_u32)fat_sector[0] << 8);
+            }
+        }
+      else if (alternate_result == 0 && entry_offset + entry_bytes <=
+               SF2000_STORAGE_SECTOR)
+        {
+          value = fs->fs_type == 3u ?
+            sf2000_storage_le32(g_storage_fat_retry_sector + entry_offset) &
+              0x0fffffffu :
+            sf2000_storage_le16(g_storage_fat_retry_sector + entry_offset);
+        }
+      if (alternate_result == 0)
+        {
+          sf2000_retained_mark("nuttx-fat-alt-raw",
+                               SF2000_RETAINED_KIND_BOOT, value);
+          if (value >= (fs->fs_type == 3u ? 0x0ffffff8u : 0xfff8u))
+            return 1;
+          if (value >= 2u && value < fs->n_fatent)
+            {
+              *next = value;
+              sf2000_retained_mark("nuttx-fat-alt-used",
+                                   SF2000_RETAINED_KIND_BOOT,
+                                   alternate_sector);
+              return 0;
+            }
+        }
+      sf2000_retained_mark("nuttx-fat-alt-read",
+                           SF2000_RETAINED_KIND_BOOT,
+                           alternate_result == 0 ? value : alternate_sector);
+    }
+
+  if (primary_eoc)
+    {
+      sf2000_retained_mark("nuttx-fat-next-cluster",
+                           SF2000_RETAINED_KIND_BOOT, cluster);
+      sf2000_retained_mark("nuttx-fat-next-sector",
+                           SF2000_RETAINED_KIND_BOOT, sector);
+      sf2000_retained_mark("nuttx-fat-next-offset",
+                           SF2000_RETAINED_KIND_BOOT, entry_offset);
+      sf2000_retained_mark("nuttx-fat-next-raw",
+                           SF2000_RETAINED_KIND_BOOT, value);
+      sf2000_retained_mark("nuttx-fat-next-error",
+                           SF2000_RETAINED_KIND_BOOT, 5u);
       return 1;
     }
-  if (value < 2u || value >= fs->n_fatent)
+
+  sf2000_retained_mark("nuttx-fat-next-cluster",
+                       SF2000_RETAINED_KIND_BOOT, cluster);
+  sf2000_retained_mark("nuttx-fat-next-sector",
+                       SF2000_RETAINED_KIND_BOOT, sector);
+  sf2000_retained_mark("nuttx-fat-next-offset",
+                       SF2000_RETAINED_KIND_BOOT, entry_offset);
+  sf2000_retained_mark("nuttx-fat-next-raw",
+                       SF2000_RETAINED_KIND_BOOT,
+                       primary_result == 0 ? value : 0xffffffffu);
+  sf2000_retained_mark("nuttx-fat-next-error",
+                       SF2000_RETAINED_KIND_BOOT,
+                       primary_result != 0 && primary_result != -2 ? 3u :
+                       primary_result == -2 ? 2u : 4u);
+  if (primary_result != 0)
+    {
+      sf2000_retained_mark("nuttx-fat-read-fail",
+                           SF2000_RETAINED_KIND_BOOT, sector);
+    }
+  else
     {
       sf2000_retained_mark("nuttx-fat-invalid-raw",
                            SF2000_RETAINED_KIND_BOOT, value);
       sf2000_retained_mark("nuttx-fat-nent",
                            SF2000_RETAINED_KIND_BOOT, fs->n_fatent);
-      return -1;
     }
-  *next = value;
-  return 0;
+  return primary_result == -2 ? -2 : primary_result == 0 ? -1 : -3;
 }
 
 static int sf2000_storage_scan_directory_sector(
@@ -1608,7 +1751,6 @@ static int sf2000_storage_read_file_manual(const char *path,
   sf2000_u32 cluster_index;
   sf2000_u32 remaining;
   size_t total = 0u;
-  static sf2000_u32 chain_trace_count;
   static sf2000_u8 fat_sector[SF2000_STORAGE_SECTOR]
     __attribute__((aligned(SF2000_STORAGE_SECTOR)));
   int result;
@@ -1621,6 +1763,8 @@ static int sf2000_storage_read_file_manual(const char *path,
     {
       sf2000_retained_mark("nuttx-storage-invalid",
                            SF2000_RETAINED_KIND_BOOT, 0u);
+      sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
       return -1;
     }
 
@@ -1639,6 +1783,8 @@ static int sf2000_storage_read_file_manual(const char *path,
     {
       sf2000_retained_mark("nuttx-storage-fatfs-invalid",
                            SF2000_RETAINED_KIND_BOOT, 0u);
+      sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                           SF2000_RETAINED_KIND_BOOT, 2u);
       return -1;
     }
   sf2000_retained_mark("nuttx-storage-mount-type",
@@ -1677,6 +1823,8 @@ static int sf2000_storage_read_file_manual(const char *path,
     {
       sf2000_retained_mark("nuttx-storage-open",
                            SF2000_RETAINED_KIND_BOOT, 1u);
+      sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                           SF2000_RETAINED_KIND_BOOT, 3u);
       return -1;
     }
   sf2000_retained_mark("nuttx-storage-manual-size",
@@ -1685,6 +1833,8 @@ static int sf2000_storage_read_file_manual(const char *path,
     {
       sf2000_retained_mark("nuttx-storage-too-large",
                            SF2000_RETAINED_KIND_BOOT, file_size);
+      sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                           SF2000_RETAINED_KIND_BOOT, 4u);
       return -1;
     }
   if (file_size == 0u)
@@ -1697,6 +1847,8 @@ static int sf2000_storage_read_file_manual(const char *path,
     {
       sf2000_retained_mark("nuttx-storage-manual-chain",
                            SF2000_RETAINED_KIND_BOOT, cluster);
+      sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                           SF2000_RETAINED_KIND_BOOT, 5u);
       return -1;
     }
 
@@ -1721,6 +1873,10 @@ static int sf2000_storage_read_file_manual(const char *path,
 
       if (cluster < 2u || cluster >= fs->n_fatent)
         {
+          sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                               SF2000_RETAINED_KIND_BOOT, 5u);
+          sf2000_retained_mark("nuttx-storage-manual-error-detail",
+                               SF2000_RETAINED_KIND_BOOT, cluster);
           return -1;
         }
       for (sector_offset = 0u; sectors_remaining != 0u; )
@@ -1737,6 +1893,11 @@ static int sf2000_storage_read_file_manual(const char *path,
                                                sector_count) != 0)
             {
               sf2000_retained_mark("nuttx-storage-manual-read",
+                                   SF2000_RETAINED_KIND_BOOT,
+                                   (sf2000_u32)sector);
+              sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                                   SF2000_RETAINED_KIND_BOOT, 6u);
+              sf2000_retained_mark("nuttx-storage-manual-error-detail",
                                    SF2000_RETAINED_KIND_BOOT,
                                    (sf2000_u32)sector);
               return -1;
@@ -1756,12 +1917,15 @@ static int sf2000_storage_read_file_manual(const char *path,
         {
           break;
         }
-      if (chain_trace_count < 32u)
-        {
-          sf2000_retained_mark("nuttx-storage-manual-cluster",
-                               SF2000_RETAINED_KIND_BOOT, cluster);
-          chain_trace_count++;
-        }
+      /* Keep the final chain position durable.  The old first-32-only trace
+       * was invariably evicted by a large ASD read, leaving only the vague
+       * "Image read failed" message after a power-cycle. */
+      sf2000_retained_mark("nuttx-storage-manual-index",
+                           SF2000_RETAINED_KIND_BOOT, cluster_index);
+      sf2000_retained_mark("nuttx-storage-manual-cluster",
+                           SF2000_RETAINED_KIND_BOOT, cluster);
+      sf2000_retained_mark("nuttx-storage-manual-remaining",
+                           SF2000_RETAINED_KIND_BOOT, remaining);
       result = sf2000_storage_fat_next(fs, cluster, &cluster, fat_sector);
       if (result != 0)
         {
@@ -1770,12 +1934,21 @@ static int sf2000_storage_read_file_manual(const char *path,
           sf2000_retained_mark("nuttx-storage-manual-next",
                                SF2000_RETAINED_KIND_BOOT,
                                (sf2000_u32)result);
+          sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                               SF2000_RETAINED_KIND_BOOT,
+                               result == 1 ? 8u : 7u);
+          sf2000_retained_mark("nuttx-storage-manual-error-detail",
+                               SF2000_RETAINED_KIND_BOOT, cluster);
           return -1;
         }
     }
   if (remaining != 0u)
     {
       sf2000_retained_mark("nuttx-storage-manual-short",
+                           SF2000_RETAINED_KIND_BOOT, remaining);
+      sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                           SF2000_RETAINED_KIND_BOOT, 8u);
+      sf2000_retained_mark("nuttx-storage-manual-error-detail",
                            SF2000_RETAINED_KIND_BOOT, remaining);
       return -1;
     }

@@ -652,6 +652,11 @@ static int sf2000_boot_image(const char *path, int is_asd)
     {
       strcpy(g_boot_status, "Image read failed");
       sf2000_boot_restore_vendor_state(vendor_gp);
+      /* The storage reader records the precise mount/FAT/SDIO failure in the
+       * retained journal.  Keep a separate boot-level boundary marker so a
+       * log can distinguish a file-read failure from an ASD handoff failure. */
+      sf2000_retained_mark("bootloader-image-read-stage",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
       sf2000_retained_mark("bootloader-image-read-fail",
                            SF2000_RETAINED_KIND_BOOT, 0u);
       return -1;
