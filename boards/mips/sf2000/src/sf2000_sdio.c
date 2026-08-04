@@ -232,6 +232,13 @@ static uint8_t sf2000_sdio_native_command_control(
       else
         value |= 0x10u;
     }
+
+  /* The vendor host uses its encoded bus-width byte as an HC15xx command
+   * mode input too: encoded width 2 (4-bit SD) contributes bit 7 to every
+   * command-control value.  Omitting it after ACMD6 still produces a command
+   * terminal interrupt, but card-to-memory DMA does not update RAM. */
+  if (g_sf2000_sdio_native.bus_width == 4u)
+    value |= 0x80u;
   return value;
 }
 
@@ -562,7 +569,9 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   uint32_t argument = sector;
   uint32_t length = count * SF2000_SDIO_NATIVE_SECTOR;
   uint8_t opcode = count == 1u ? 17u : 18u;
-  uint8_t command_control = 0x18u;
+  uint8_t command_control =
+    sf2000_sdio_native_command_control(SF2000_SDIO_NATIVE_ADTC,
+                                       SF2000_SDIO_NATIVE_R1, 1);
   uint8_t command_index = 0x40u | opcode;
   uint8_t status = 0u;
   uint32_t response = 0u;
