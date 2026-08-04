@@ -414,9 +414,9 @@ qemu-stock-chain-smoke: FORCE
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
 	if grep -q 'value=0x00800010 name=nuttx-sdio-cache-fixed' \
 		$(QEMU_STOCK_CHAIN_LOG); then :; \
-	elif grep -q 'name=native-sdio-dma' $(QEMU_STOCK_CHAIN_LOG); then :; \
+	elif grep -Eq 'name=native-sdio-sample[01]' $(QEMU_STOCK_CHAIN_LOG); then :; \
 	else \
-		echo 'missing SDIO cache/DMA ownership marker' >&2; exit 1; \
+		echo 'missing SDIO cache/DMA completion marker' >&2; exit 1; \
 	fi
 	grep -Eq 'value=0x[0-9a-f]*[02468ace]00 name=nuttx-storage-sector-buffer' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000008 name=nuttx-storage-test-stress' $(QEMU_STOCK_CHAIN_LOG)
