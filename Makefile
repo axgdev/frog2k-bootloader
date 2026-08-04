@@ -562,9 +562,11 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'boot handoff target entry reached marker=LINX' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
@@ -592,9 +594,11 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'boot handoff target entry reached marker=LINX' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
-	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32

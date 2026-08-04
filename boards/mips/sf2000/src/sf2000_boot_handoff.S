@@ -16,6 +16,9 @@
 	.set noat
 	.set mips32
 
+	.equ SF2000_BOOT_EXCEPTION_OFFSET, sf2000_boot_exception_vector - sf2000_boot_handoff_start
+	.equ SF2000_BOOT_EXCEPTION_BYTES, sf2000_boot_exception_end - sf2000_boot_exception_vector
+
 	.section .text.boot_handoff, "ax"
 	.globl sf2000_boot_handoff_start
 	.globl sf2000_boot_handoff_end
@@ -127,6 +130,59 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
 	sw	$t7, 0x50($t6)
+	/* Retain the CPU state inherited from NuttX.  The target entry must not
+	 * inherit a half-serviced exception or an enabled interrupt source. */
+	mfc0	$t7, $12
+	sw	$t7, 0x88($t6)
+	mfc0	$t7, $13
+	sw	$t7, 0x8c($t6)
+	mfc0	$t7, $14
+	sw	$t7, 0x90($t6)
+	mfc0	$t7, $8
+	sw	$t7, 0x94($t6)
+	mtc0	$zero, $12
+	nop
+	nop
+	nop
+	li	$t7, 0x53544154	/* STAT: target status is deterministic */
+	sw	$t7, 0x98($t6)
+
+	/* A fault before the incoming image reaches its C entry must survive a
+	 * quick powercycle.  NuttX normally installs its vector window at the
+	 * ROM-selected EBase (0x81002000), while a clean boot can use 0x80000000.
+	 * Install the same minimal retained handler at both general-exception
+	 * locations through KSEG1, then invalidate their cached instruction lines.
+	 * The handler uses only k0/k1 and never calls into the image being replaced. */
+	li	$t0, 0x80000180
+	cache	0x11, 0($t0)
+	li	$t0, 0x81002180
+	cache	0x11, 0($t0)
+	li	$t0, 0x87ff7000
+	addiu	$t0, $t0, SF2000_BOOT_EXCEPTION_OFFSET
+	li	$t1, SF2000_BOOT_EXCEPTION_BYTES
+	li	$t2, 0xa1000180
+	li	$t3, 0xa1002180
+	6:
+	beq	$t1, $zero, 7f
+	nop
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t2)
+	sw	$t7, 0($t3)
+	addiu	$t0, $t0, 4
+	addiu	$t2, $t2, 4
+	addiu	$t3, $t3, 4
+	b	6b
+	addiu	$t1, $t1, -4
+	7:
+	sync
+	li	$t0, 0x80000180
+	cache	0x10, 0($t0)
+	li	$t0, 0x81002180
+	cache	0x10, 0($t0)
+	sync
+	li	$t6, 0xa6820000
+	li	$t7, 0x56454354	/* VECT: retained exception vectors installed */
+	sw	$t7, 0x9c($t6)
 	/* The ROM routine is a data-cache writeback helper.  A resident NuttX
 	 * image has already executed from the low KSEG0 addresses which the
 	 * selected image is about to reuse, so a D-cache flush alone is not a
@@ -160,10 +216,37 @@ sf2000_boot_handoff_start:
 	 * image bytes from 0xa7f01800 after staging. */
 	move	$gp, $s3
 	move	$a3, $zero
-	li	$t7, 0x4a554d50	/* JUMP */
+	li	$t7, 0x5052454a	/* PREJ: the next instruction transfers control */
+	sw	$t7, 0xa0($t6)
+	li	$t7, 0x4a554d50	/* JUMP: retained for compatibility */
 	sw	$t7, 0x54($t6)
 	li	$t9, 0x80001000
 	jr	$t9
 	nop
-	sf2000_boot_handoff_end:
+sf2000_boot_handoff_end:
 	.end sf2000_boot_handoff_start
+
+	/* This code is copied to both general-exception vector locations above.
+	 * It intentionally does not use the stack, GP, or any image-owned symbol. */
+	.align	2
+	.ent sf2000_boot_exception_vector
+sf2000_boot_exception_vector:
+	li	$k0, 0xa6820000
+	li	$k1, 0x45584350	/* EXCP */
+	sw	$k1, 0xa4($k0)
+	mfc0	$k1, $13
+	sw	$k1, 0xa8($k0)
+	mfc0	$k1, $14
+	sw	$k1, 0xac($k0)
+	mfc0	$k1, $8
+	sw	$k1, 0xb0($k0)
+	mfc0	$k1, $12
+	sw	$k1, 0xb4($k0)
+	sw	$sp, 0xb8($k0)
+	sw	$ra, 0xbc($k0)
+	sync
+8:
+	b	8b
+	nop
+	.end	sf2000_boot_exception_vector
+	sf2000_boot_exception_end:

@@ -80,6 +80,16 @@ This boundary is required when NuttX and the selected image reuse the same low
 KSEG0 entry addresses; QEMU and retained diagnostics report `ICBG` and `ICOK`
 around the sweep.
 
+The handoff also records the inherited CP0 status, Cause, EPC, and BadVAddr,
+then starts the incoming image with interrupts and exception-level state
+cleared.  Before the jump it installs a small MIPS32 retained exception vector
+at both `0x80000180` and the ROM-selected `0x81002180`.  If the target faults
+before it can initialize its own vectors, the handler records `EXCP`, Cause,
+EPC, BadVAddr, Status, SP, and RA in the retained diagnostic block.  The Linux
+loader writes `LINX` at `0xa68200c0` as its first instruction-side effect; this
+is intentionally separate from the older `JUMP` marker, which only means that
+the handoff was about to transfer control.
+
 For an ASD, the 0x200-byte LCFG header is skipped during staging and the
 payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
 header-to-entry gap and starts execution at `0x80001000`. The direct fastboot
