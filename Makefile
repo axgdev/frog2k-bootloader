@@ -224,12 +224,12 @@ sdcard-config:
 sdcard-boot-config:
 	@mkdir -p $(BIOS_DIR)
 	@if test -f $(SDCARD_BOOT_CONFIG); then :; else \
-		{ printf '%s\n' '0' 'explore'; } >$(SDCARD_BOOT_CONFIG); \
+		{ printf '%s\n' '0'; } >$(SDCARD_BOOT_CONFIG); \
 	fi
 
 check: asd sdcard-log sdcard-config sdcard-boot-config
 	@test "$$(sed -n '1p' $(SDCARD_BOOT_CONFIG))" = 0
-	@test "$$(sed -n '2p' $(SDCARD_BOOT_CONFIG))" = explore
+	@test "$$(wc -l <$(SDCARD_BOOT_CONFIG))" -ge 1
 	$(MAKE) -C $(FRONTEND_DIR) -j$(JOBS) check
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \

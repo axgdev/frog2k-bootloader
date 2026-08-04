@@ -344,21 +344,41 @@ static int sf2000_boot_option_path(char *destination, size_t capacity,
                                    const char *option)
 {
   static const char root[] = "/media/mmcblk0/";
-  static const char root_without_slash[] = "/media/mmcblk0";
-  size_t root_length = sizeof(root) - 1u;
+  static const char *const explicit_roots[] =
+    {
+      "/media/mmcblk0",
+      "/media/mmcblk0p1",
+      "/media/mmcblk0p2",
+      "/mnt/sd"
+    };
+  size_t i;
   int written;
 
   if (destination == NULL || option == NULL || option[0] == '\0')
     return -1;
-  if (strcmp(option, root_without_slash) == 0)
+
+  /* Preserve a fully-qualified OS mount path.  This is useful when a card
+   * exposes multiple partitions; the normal spelling remains relative to
+   * the primary card root. */
+  for (i = 0u; i < sizeof(explicit_roots) / sizeof(explicit_roots[0]); i++)
     {
-      written = snprintf(destination, capacity, "%s", root);
+      size_t length = strlen(explicit_roots[i]);
+
+      if (strcmp(option, explicit_roots[i]) == 0)
+        {
+          written = snprintf(destination, capacity, "%s/",
+                             explicit_roots[i]);
+          return written >= 0 && (size_t)written < capacity ? 0 : -1;
+        }
+      if (strncmp(option, explicit_roots[i], length) == 0 &&
+          option[length] == '/')
+        {
+          written = snprintf(destination, capacity, "%s", option);
+          return written >= 0 && (size_t)written < capacity ? 0 : -1;
+        }
     }
-  else if (strncmp(option, root, root_length) == 0)
-    {
-      written = snprintf(destination, capacity, "%s", option);
-    }
-  else if (option[0] == '/')
+
+  if (option[0] == '/')
     {
       written = snprintf(destination, capacity, "%s%s", root, option + 1u);
     }
@@ -649,11 +669,13 @@ static int sf2000_boot_image(const char *path, int is_asd)
       if (sf2000_storage_install_stock_asd(stage, file_size) != 0)
         {
           strcpy(g_boot_status, "Cannot install stock ASD");
+          sf2000_retained_raw_mark(0x69u, (uint32_t)file_size);
           sf2000_retained_mark("bootloader-stock-asd-install-fail",
                                SF2000_RETAINED_KIND_BOOT,
                                (uint32_t)file_size);
           return -1;
         }
+      sf2000_retained_raw_mark(0x6au, (uint32_t)file_size);
       sf2000_boot_stock_reset();
     }
 
@@ -662,6 +684,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
   __asm__ volatile("sync" : : : "memory");
   sf2000_retained_mark("bootloader-image-ready",
                        SF2000_RETAINED_KIND_BOOT, (uint32_t)payload_size);
+  sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
   printf("sf2000-bootloader: handoff %s bytes=%u dest=0x%08x\n",
          path, (unsigned int)payload_size, (unsigned int)destination);
   sf2000_boot_disable_interrupts();
