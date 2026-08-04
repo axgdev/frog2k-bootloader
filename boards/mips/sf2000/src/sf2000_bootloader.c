@@ -244,13 +244,16 @@ static void sf2000_boot_draw_countdown(
   uint16_t header = sf2000_frontend_rgb565(24u, 75u, 116u);
   uint16_t text = sf2000_frontend_rgb565(235u, 240u, 244u);
   uint16_t selected_text = sf2000_frontend_rgb565(255u, 255u, 255u);
-  char message[SF2000_BOOT_PATH_MAX + 32u];
+  /* The boot task stack is shared with nested storage and graphics calls.
+   * The display is only 320 pixels wide, so retaining a full path here has
+   * no visual benefit and needlessly increases the first-frame stack use. */
+  char message[96];
 
   sf2000_nuttx_frontend_clear(frontend, background);
   sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, 11u, header);
   sf2000_nuttx_frontend_draw_text(frontend, 6u, 2u, "BOOT OPTIONS",
                                   selected_text, header, 314u);
-  snprintf(message, sizeof(message), "Booting %.285s", option);
+  snprintf(message, sizeof(message), "Booting %.78s", option);
   sf2000_nuttx_frontend_draw_text(frontend, 13u, 70u, message, text,
                                   background, 314u);
   snprintf(message, sizeof(message), "in %u seconds", seconds);
@@ -891,6 +894,17 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   have_config = sf2000_boot_config_load(&config_delay) == 0;
   if (have_config)
     {
+      /* Native SDIO access can leave the GE queue in a stale state on the
+       * physical HC15xx even though storage completed successfully.  Reset
+       * the small GE context after config reads and before the first visible
+       * countdown/menu frame; this is harmless on QEMU and makes display
+       * ownership explicit at the storage-to-UI boundary. */
+      if (sf2000_ge_initialize() == 0)
+        sf2000_retained_mark("bootloader-ge-reinit",
+                             SF2000_RETAINED_KIND_BOOT, 1u);
+      else
+        sf2000_retained_mark("bootloader-ge-reinit-fail",
+                             SF2000_RETAINED_KIND_BOOT, 1u);
       if (!g_boot_options[0].explore &&
           sf2000_boot_countdown(frontend, input, config_delay,
                                 g_boot_options[0].text) == 0)

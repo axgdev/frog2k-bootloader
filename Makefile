@@ -496,6 +496,10 @@ qemu-boot-config-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'value=0x00000002 name=bootloader-config-options' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'name=bootloader-ge-reinit' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'name=nuttx-ge-frame' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'name=bootloader-config-interrupted' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'value=0x00000001 name=bootloader-config-explore' \
@@ -515,6 +519,9 @@ qemu-boot-config-smoke: FORCE
 	! grep -q 'name=bootloader-stock-asd' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.console
+	! grep -q 'GE invalid unmarked ring rewind' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.console
 

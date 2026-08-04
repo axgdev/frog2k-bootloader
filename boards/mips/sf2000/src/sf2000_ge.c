@@ -15,6 +15,8 @@
 #define SF2000_GE_WAIT_MS 100u
 #define SF2000_GE_SW_ACCESS (1u << 31)
 #define SF2000_GE_IRQ_ENABLE (1u << 17)
+#define SF2000_GE_RESET_REG SF2000_AUDIO_SYS_APLL_RESET
+#define SF2000_GE_RESET_BIT (1u << 4)
 
 static uint32_t g_ge_next;
 static unsigned int g_ge_frames;
@@ -56,6 +58,7 @@ static int sf2000_ge_wait(void)
 int sf2000_ge_initialize(void)
 {
   volatile uint32_t *context = sf2000_ge_context();
+  uint32_t reset;
   uint32_t control;
 
   /* The GE clock gate is active-low.  This is the same operation as the
@@ -63,12 +66,26 @@ int sf2000_ge_initialize(void)
    * the HCRTOS GE driver having probed first. */
   SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &= ~(1u << SF2000_GE_CLOCK_BIT);
 
+  /* The queue lives in retained RAM, while the GE consumer registers and
+   * its in-flight state survive the storage phase on some HC15xx boots.  A
+   * context memset alone therefore leaves HQ_FIRST pointing at the old
+   * tail.  Match the vendor/Linux reset sequence before publishing the new
+   * queue context. */
+  reset = SF2000_REG32(SF2000_GE_RESET_REG);
+  SF2000_REG32(SF2000_GE_RESET_REG) = reset | SF2000_GE_RESET_BIT;
+  up_udelay(10u);
+  SF2000_REG32(SF2000_GE_RESET_REG) = reset & ~SF2000_GE_RESET_BIT;
+
   memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
   context[0] = SF2000_GE_QUEUE_MIN;
   context[1] = SF2000_GE_QUEUE_MAX;
   context[5] = SF2000_GE_QUEUE_MAX;
   context[6] = SF2000_GE_QUEUE_MIN;
   g_ge_next = SF2000_GE_QUEUE_MIN;
+
+  SF2000_REG32(SF2000_GE_HQ_FIRST) = SF2000_GE_QUEUE_MIN;
+  SF2000_REG32(SF2000_GE_HQ_LAST) = SF2000_GE_QUEUE_MIN;
+  SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
 
   control = SF2000_REG32(SF2000_GE_CTRL);
   SF2000_REG32(SF2000_GE_CTRL) = control | SF2000_GE_SW_ACCESS |
