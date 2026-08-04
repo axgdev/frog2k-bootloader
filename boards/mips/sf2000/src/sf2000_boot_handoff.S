@@ -28,6 +28,14 @@ sf2000_boot_handoff_start:
 	sw	$a1, 0x44($t6)
 	sw	$a2, 0x48($t6)
 	sw	$a3, 0x58($t6)
+	/* Memory-ownership facts consumed by the QEMU handoff oracle.  The
+	 * source is a KSEG1 pointer; the other two values are KSEG1 pointers to
+	 * the reserved handoff window and the end of the staging window. */
+	sw	$a0, 0x70($t6)
+	li	$t7, 0xa7ff7000
+	sw	$t7, 0x74($t6)
+	li	$t7, 0xa7e00000
+	sw	$t7, 0x78($t6)
 	move	$s0, $a0
 	move	$s1, $a1
 	move	$s2, $a2

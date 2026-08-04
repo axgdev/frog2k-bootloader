@@ -34,13 +34,18 @@
 #define SF2000_BOOT_REPEAT_INTERVAL_TICKS (40u / \
                                            SF2000_BOOT_INPUT_INTERVAL_MS)
 
-/* MuFrog uses this high-RAM window for a staged boot image.  It is outside
- * NuttX's configured 15 MiB low-RAM allocator and leaves the handoff code in
- * the final 1 MiB of the window. */
+/* Keep the staged image below the vendor recovery-log reservation.  The
+ * retained log occupies 0x07e00000..0x07fe0000 and the vendor fastboot area
+ * occupies 0x07fe0000..0x08000000; using either area as a file buffer can
+ * corrupt the recovery record or the handoff stub while a large ASD is read.
+ * These addresses mirror MuFrog's documented 128 MiB memory map. */
 #define SF2000_BOOT_STAGE_PHYS 0x07000000u
-#define SF2000_BOOT_HANDOFF_PHYS 0x07f00000u
+#define SF2000_BOOT_STAGE_END_PHYS 0x07e00000u
+#define SF2000_BOOT_HANDOFF_PHYS 0x07ff7000u
 #define SF2000_BOOT_STAGE_BYTES \
-  (SF2000_BOOT_HANDOFF_PHYS - SF2000_BOOT_STAGE_PHYS)
+  (SF2000_BOOT_STAGE_END_PHYS - SF2000_BOOT_STAGE_PHYS)
+#define SF2000_BOOT_RECOVERY_PHYS 0x07e00000u
+#define SF2000_BOOT_FASTBOOT_PHYS 0x07fe0000u
 #define SF2000_BOOT_ASD_HEADER 0x200u
 #define SF2000_BOOT_ASD_ENTRY_OFFSET 0xe00u
 #define SF2000_BOOT_ASD_DEST 0x80000200u
@@ -53,6 +58,13 @@
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_DOWN) | \
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_L) | \
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_R))
+
+_Static_assert(SF2000_BOOT_STAGE_END_PHYS <= SF2000_BOOT_RECOVERY_PHYS,
+               "boot image staging overlaps retained recovery memory");
+_Static_assert(SF2000_BOOT_HANDOFF_PHYS >= SF2000_BOOT_FASTBOOT_PHYS,
+               "boot handoff is outside vendor fastboot memory");
+_Static_assert(SF2000_BOOT_HANDOFF_PHYS + 0x1000u <= 0x08000000u,
+               "boot handoff exceeds physical RAM");
 
 extern const uint8_t sf2000_boot_handoff_start[];
 extern const uint8_t sf2000_boot_handoff_end[];
@@ -537,6 +549,12 @@ static int sf2000_boot_is_file(const struct sf2000_storage_entry *entry)
   return entry != NULL && !entry->directory;
 }
 
+static uint32_t sf2000_boot_le32(const uint8_t *data)
+{
+  return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+         ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
 static void sf2000_boot_disable_interrupts(void)
 {
   uint32_t status;
@@ -569,7 +587,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_boot_handoff_fn handoff;
 
   sf2000_retained_mark("bootloader-image-open", SF2000_RETAINED_KIND_BOOT,
-                       sf2000_boot_ends_with_ci(path, ".asd") ? 1u : 2u);
+                       is_asd ? 1u : 2u);
   if (sf2000_storage_read_file(path, stage, SF2000_BOOT_STAGE_BYTES,
                                &file_size) != 0 || file_size == 0u)
     {
@@ -579,15 +597,31 @@ static int sf2000_boot_image(const char *path, int is_asd)
       return -1;
     }
 
+  sf2000_retained_mark("bootloader-image-size", SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)file_size);
+  sf2000_retained_raw_mark(0x67u, (uint32_t)file_size);
+
   source = stage;
   payload_size = file_size;
   destination = SF2000_BOOT_BIN_DEST;
   if (is_asd)
     {
-      if (file_size <= SF2000_BOOT_ASD_HEADER ||
-          memcmp(stage, "LCFG", 4u) != 0)
+      uint32_t prefix = file_size >= 4u ? sf2000_boot_le32(stage) : 0u;
+
+      /* Match the vendor fastboot contract exactly.  It identifies the
+       * container by the selected .asd filename, skips the fixed 0x200-byte
+       * prefix, and lets the payload decide whether it can boot.  A local
+       * magic check is not part of that ABI and caused valid vendor ASD files
+       * to be rejected before the handoff was attempted. */
+      sf2000_retained_mark("bootloader-asd-prefix",
+                           SF2000_RETAINED_KIND_BOOT, prefix);
+      sf2000_retained_raw_mark(0x68u, prefix);
+      if (file_size <= SF2000_BOOT_ASD_HEADER)
         {
-          strcpy(g_boot_status, "Invalid ASD header");
+          strcpy(g_boot_status, "ASD is too small");
+          sf2000_retained_mark("bootloader-asd-too-small",
+                               SF2000_RETAINED_KIND_BOOT,
+                               (uint32_t)file_size);
           return -1;
         }
       payload_size = file_size - SF2000_BOOT_ASD_HEADER;

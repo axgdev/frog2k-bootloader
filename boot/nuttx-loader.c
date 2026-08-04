@@ -416,7 +416,11 @@ static void bootlog_dump_raw_diag(void)
 
 	bootlog_puts("raw diag addr=");
 	bootlog_hex(RAW_DIAG_ADDR);
-	for (i = 0; i < 96; i++) {
+	/* The direct-boot stub records its source and reserved handoff ranges in
+	 * the extended portion of this diagnostic block.  Keep those fields in the
+	 * retained power-cycle log; the QEMU ownership oracle checks the same
+	 * values. */
+	for (i = 0; i < 128; i++) {
 		bootlog_puts(" w");
 		bootlog_hex(i);
 		bootlog_puts("=");

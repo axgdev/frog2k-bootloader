@@ -57,12 +57,13 @@ it is then interpreted as relative to the card root, while the explicit
 
 ## Direct boot contract
 
-Selecting an ASD or BIN stages it in uncached high RAM, disables interrupts,
-copies the final handoff routine to uncached high RAM, copies the selected
-payload through its cached KSEG0 destination, invokes the vendor ROM cache
-flush used by Unifrog fastboot, and jumps to `0x80001000`. The final handoff
-and its stack both remain in high RAM, so copying and flushing the selected
-image cannot overwrite its executing instructions or return path.
+Selecting an ASD or BIN stages it in uncached high RAM below the retained-log
+reservation, disables interrupts, copies the final handoff routine into the
+vendor fastboot-reserved top-of-RAM window, copies the selected payload through
+its cached KSEG0 destination, invokes the vendor ROM cache flush used by
+Unifrog fastboot, and jumps to `0x80001000`. The final handoff and its stack
+both remain in the reserved high-RAM window, so copying and flushing the
+selected image cannot overwrite its executing instructions or return path.
 
 Before jumping, the handoff restores the stock loader's saved `$gp`, preserving
 the ambient vendor ABI for images which use ROM entry points before setting up
@@ -76,8 +77,10 @@ payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
 header-to-entry gap and starts execution at `0x80001000`. The direct fastboot
 path follows the vendor stage-1 behavior and does not recompute the container
 CRC. A raw BIN is copied directly to `0x80001000`. The handoff stub is
-position-independent and is copied above the NuttX allocator before it
-overwrites the running image.
+position-independent and is copied into the vendor fastboot-reserved window
+(`0x07fe0000..0x08000000`) before it overwrites the running image. The staging
+window ends at `0x07e00000`, leaving both the retained recovery log and the
+fastboot area untouched while the complete file is read.
 
 This follows the MuFrog/Unifrog family loader contract. Every regular file is
 launchable from the explorer; `.asd` selects the LCFG payload contract and
@@ -106,9 +109,12 @@ FAT32 chain and the raw-sector VFAT reader, including long names.
 configured menu, automatic `explore` entry, and long-name browser fallback.
 
 QEMU's stock-storage chain exercises file selection through the same raw FAT32
-reader used on hardware. Physical testing remains necessary to confirm cache
-behavior. The build and `make elf-audit` validate the ASD container, MIPS32
-entry point, and absence of MIPS32r2-only instructions.
+reader used on hardware. The boot-handoff oracle also checks the staged source
+range and the reserved high-RAM handoff window, in addition to comparing the
+copied entry words after the vendor cache-flush call. Physical testing remains
+necessary to confirm cache behavior. The build and `make elf-audit` validate
+the ASD container, MIPS32 entry point, and absence of MIPS32r2-only
+instructions.
 
 ## Physical test
 
@@ -130,8 +136,9 @@ normal long filenames and treats every regular file as a possible boot image.
 
 If the screen stays blank, power-cycle quickly and inspect the recovered
 `log.txt`; the retained journal records `bootloader-explorer-start`,
-`bootloader-image-open`, `bootloader-image-ready`, and image validation
-failures. The ASD staging step creates a 262,144-byte `log.txt`; copy it to
+`bootloader-image-open`, `bootloader-image-size`, `bootloader-asd-prefix`, and
+`bootloader-image-ready` markers. The ASD staging step creates a 262,144-byte
+`log.txt`; copy it to
 the SD root unchanged when using retained-log recovery.
 
 ## HCRTOS boundary

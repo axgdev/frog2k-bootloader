@@ -465,7 +465,7 @@ qemu-linux-handoff-smoke: FORCE
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
 		testdata/qemu-linux-boot.cfg ::bios/boot.cfg
-	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(LINUX_ASD) ::linux.asd
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(LINUX_ASD) ::bios/linux.asd
 	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -475,7 +475,7 @@ qemu-linux-handoff-smoke: FORCE
 		test $$? -eq 124
 	grep -q 'name=bootloader-asd-direct' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -qi 'handoff /media/mmcblk0/linux.asd' \
+	grep -qi 'handoff /media/mmcblk0/bios/linux.asd' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
@@ -485,7 +485,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	! grep -Eq 'boot handoff entry mismatch|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
@@ -511,7 +511,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
-	! grep -Eq 'boot handoff entry mismatch|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
@@ -531,7 +531,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'sf2000: pc-landmark create_main_task' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
-	! grep -Eq 'boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
 
