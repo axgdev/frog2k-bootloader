@@ -79,6 +79,7 @@ QEMU_STOCK_BACKEND ?= 1
 QEMU_STOCK_SDIO_STRICT_NATIVE ?= 1
 QEMU_STOCK_SDIO_TERMINAL_STATUS ?= e8
 QEMU_STOCK_SDIO_CMD8_LEGACY ?= 0
+QEMU_STOCK_SDIO_CMD8_MALFORMED ?= 0
 QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
 LINUX_ASD ?= /root/sf2000_linux/build/sdcard/firmware/linux.asd
 LINUX_BIN ?= /root/sf2000_linux/build/sdcard/firmware/unifrog.bin
@@ -89,6 +90,7 @@ STOCK_ASD ?= /root/host-frogdev/universal/orig_firmware/bisrv_08_03.asd
 	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
 	qemu-stock-chain-smoke qemu-stock-chain-smoke-fat16 \
 	qemu-stock-chain-legacy-smoke \
+	qemu-stock-chain-malformed-cmd8-smoke \
 	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
 	qemu-linux-handoff-smoke clean
 .PHONY: FORCE
@@ -391,6 +393,7 @@ qemu-stock-chain-smoke: FORCE
 	SF2000_SDIO_STRICT_NATIVE=$(QEMU_STOCK_SDIO_STRICT_NATIVE) \
 	SF2000_SDIO_TERMINAL_STATUS=$(QEMU_STOCK_SDIO_TERMINAL_STATUS) \
 	SF2000_SDIO_CMD8_LEGACY=$(QEMU_STOCK_SDIO_CMD8_LEGACY) \
+	SF2000_SDIO_CMD8_MALFORMED=$(QEMU_STOCK_SDIO_CMD8_MALFORMED) \
 		timeout 25s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -441,6 +444,12 @@ qemu-stock-chain-smoke: FORCE
 
 qemu-stock-chain-legacy-smoke: FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_CMD8_LEGACY=1
+	grep -q 'name=native-sdio-cmd8-legacy' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
+		$(QEMU_STOCK_CHAIN_LOG)
+
+qemu-stock-chain-malformed-cmd8-smoke: FORCE
+	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_CMD8_MALFORMED=1
 	grep -q 'name=native-sdio-cmd8-legacy' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)

@@ -50,7 +50,7 @@
 #define SF2000_SDIO_NATIVE_INPUT_CLOCK 198000000u
 #define SF2000_SDIO_NATIVE_MAX_CLOCK   25000000u
 #define SF2000_SDIO_NATIVE_INIT_CLOCK  400000u
-#define SF2000_SDIO_NATIVE_TIMEOUT     200000u
+#define SF2000_SDIO_NATIVE_TIMEOUT     20000u /* 200 ms at 10 us/poll */
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
 #define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
 #define SF2000_SDIO_NATIVE_DMA_START   0x01u
@@ -361,6 +361,16 @@ static int sf2000_sdio_native_command(
   sf2000_sdio_native_clear_pending();
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
+  if (g_sf2000_sdio_native_commands < 24u)
+    {
+      /* Keep a breadcrumb before the start bit is written.  If the HC15xx
+       * wedges during a command, the storage watchdog can preserve this
+       * marker even when the completion-side journal entry is never made. */
+      sf2000_sdio_native_mark(
+        "native-sdio-submit",
+        (uint32_t)opcode | ((uint32_t)command_control << 8));
+      sf2000_sdio_native_mark("native-sdio-arg", argument);
+    }
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   result = sf2000_sdio_native_wait(opcode, command_control, response,
@@ -416,22 +426,16 @@ static int sf2000_sdio_native_card_init(void)
       if (result != 0)
         return result;
     }
-  else if ((response & 0xffu) != 0xaau)
+  else if ((response & 0xfffu) != 0x1aau)
     {
       /* CMD8 is not implemented by SD v1.x cards.  They commonly complete
        * the command with an R1 illegal-command response instead of timing
-       * out.  Use the explicit illegal-command bit for the legacy argument;
-       * for any other malformed response, keep HCS enabled while ACMD41
-       * probes the card.  That latter path is important when a controller
-       * returns a framing-corrupted R7: a modern card can still identify
-       * itself through the OCR exchange. */
-      if ((response & 0x00400000u) != 0u)
-        {
-          legacy = 1;
-          sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
-        }
-      else
-        sf2000_sdio_native_mark("native-sdio-cmd8-invalid", response);
+       * out.  A controller can also return a completed but malformed R7;
+       * that is not proof that the card accepted SD-v2 signaling.  Use the
+       * SD-v1-safe OCR argument for every response other than the exact
+       * 0x1aa discriminator, rather than wedging HC15xx on an HCS probe. */
+      legacy = 1;
+      sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
     }
 
   for (attempt = 0u; attempt < 100u; attempt++)
