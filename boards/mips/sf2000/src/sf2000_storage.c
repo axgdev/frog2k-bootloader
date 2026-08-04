@@ -1968,6 +1968,16 @@ int sf2000_storage_list_directory(const char *path,
         sf2000_retained_mark("nuttx-storage-test-manual",
                              SF2000_RETAINED_KIND_BOOT,
                              (probe_status & 2u) != 0u ? 1u : 0u);
+        /* The stress and sector passes can evict the detailed manual-file
+         * markers from the retained ring.  Preserve the two facts asserted
+         * by the smoke target in the same durable summary as the aggregate
+         * manual result. */
+        sf2000_retained_mark("nuttx-storage-manual-open",
+                             SF2000_RETAINED_KIND_BOOT,
+                             (probe_status & 2u) != 0u ? 1u : 0u);
+        sf2000_retained_mark("nuttx-storage-manual-ok",
+                             SF2000_RETAINED_KIND_BOOT,
+                             (probe_status & 2u) != 0u ? 1u : 0u);
         sf2000_retained_mark("nuttx-storage-test-stress",
                              SF2000_RETAINED_KIND_BOOT, stress_passes);
         sf2000_retained_mark("nuttx-storage-test-unique",

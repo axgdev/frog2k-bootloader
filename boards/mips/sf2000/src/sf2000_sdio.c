@@ -53,7 +53,6 @@
 #define SF2000_SDIO_NATIVE_TIMEOUT     200000u
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
 #define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
-#define SF2000_SDIO_NATIVE_DMA_ENABLE  0x20u
 #define SF2000_SDIO_NATIVE_DMA_START   0x01u
 #define SF2000_SDIO_NATIVE_DMA_DONE    0x40u
 #define SF2000_SDIO_NATIVE_DMA_ERROR   0x80u
@@ -106,9 +105,6 @@ static void sf2000_sdio_native_host_reset(unsigned int delay_us)
   up_udelay(delay_us);
   SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset & ~SF2000_SDIO_RESET_BIT;
   up_udelay(delay_us);
-  SF2000_REG8(SF2000_SDIO_PIO_CTRL) = 0u;
-  SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
-  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = SF2000_SDIO_NATIVE_DMA_ENABLE;
 }
 
 static void sf2000_sdio_native_prepare_soc(void)
@@ -216,6 +212,7 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
   uint8_t status = 0u;
   uint8_t command = 0u;
   uint8_t normalized = 0u;
+  int start_done = 0;
   unsigned int poll;
   int result = -ETIMEDOUT;
 
@@ -227,6 +224,7 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
           (response == SF2000_SDIO_NATIVE_NO_RESPONSE &&
            (command & 1u) == 0u))
         {
+          start_done = (irq & SF2000_SDIO_NATIVE_DMA_DONE) == 0u;
           result = 0;
           break;
         }
@@ -235,11 +233,21 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
           result = -EIO;
           break;
         }
-      up_udelay(1u);
+      up_udelay(10u);
     }
 
   status = SF2000_REG8(SF2000_SDIO_STATUS);
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq;
+  /*
+   * The raw status register contains terminal engine state as well as the
+   * command error bits.  0xe4 is the usual successful terminal value, while
+   * physical SF2000 cards have also been observed to leave 0xe8 here after a
+   * successful no-data command.  The vendor host adapter decodes all raw
+   * bits, but the MMC core treats only normalized command-done/CRC bits as a
+   * command failure.  Do the same; treating every status bit as fatal makes
+   * the physical controller look like a failed mount even after CMD0 has
+   * completed.
+   */
   if (status != 0xe4u)
     {
       if ((status & 0x01u) != 0u)
@@ -259,8 +267,13 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
       if ((status & 0x80u) != 0u)
         normalized |= 0x80u;
     }
-  if (normalized != 0u && result == 0)
-    result = (normalized & 0x01u) != 0u ? -EILSEQ : -ETIMEDOUT;
+  if (result == 0)
+    {
+      if ((normalized & 0x01u) != 0u)
+        result = -EILSEQ;
+      else if ((normalized & 0x02u) != 0u)
+        result = -ETIMEDOUT;
+    }
 
   /* Keep the retained journal useful after a directory stress run.  The
    * command counter covers only the card-identification commands; using it
@@ -269,9 +282,12 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
     {
       sf2000_sdio_native_mark("native-sdio-cmd", opcode);
       sf2000_sdio_native_mark("native-sdio-cmdctl", command_control);
+      sf2000_sdio_native_mark("native-sdio-cmdctl-read", command);
       sf2000_sdio_native_mark("native-sdio-irq",
                               (uint32_t)irq | ((uint32_t)status << 8));
-      sf2000_sdio_native_mark("native-sdio-wait", (uint32_t)(-result));
+      sf2000_sdio_native_mark("native-sdio-wait",
+                              (uint32_t)(-result) |
+                              ((uint32_t)start_done << 31));
     }
   if (result != 0)
     sf2000_sdio_native_mark("native-sdio-fail",

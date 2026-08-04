@@ -76,6 +76,8 @@ QEMU_STOCK_FS ?= fat32
 QEMU_STOCK_STALL_LBA ?= 6688
 QEMU_STOCK_STALL_LBA_HEX ?= 0x1a20
 QEMU_STOCK_BACKEND ?= 1
+QEMU_STOCK_SDIO_STRICT_NATIVE ?= 1
+QEMU_STOCK_SDIO_TERMINAL_STATUS ?= e8
 QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
 LINUX_ASD ?= /root/sf2000_linux/build/sdcard/firmware/linux.asd
 LINUX_BIN ?= /root/sf2000_linux/build/sdcard/firmware/unifrog.bin
@@ -384,6 +386,8 @@ qemu-stock-chain-smoke: FORCE
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::A7800/Double Dragon (USA).bin'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
 	SF2000_SDIO_STALL_ONCE_LBA=$(QEMU_STOCK_STALL_LBA_HEX) \
+	SF2000_SDIO_STRICT_NATIVE=$(QEMU_STOCK_SDIO_STRICT_NATIVE) \
+	SF2000_SDIO_TERMINAL_STATUS=$(QEMU_STOCK_SDIO_TERMINAL_STATUS) \
 		timeout 25s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -425,6 +429,8 @@ qemu-stock-chain-smoke: FORCE
 	! grep -q 'name=nuttx-storage-mount-call' $(QEMU_STOCK_CHAIN_LOG)
 	! grep -q 'name=nuttx-storage-open-call' $(QEMU_STOCK_CHAIN_LOG)
 	! grep -q 'name=nuttx-storage-qemu' $(QEMU_STOCK_CHAIN_LOG)
+	! grep -q 'SDIO native contract violation' \
+		$(QEMU_STOCK_CHAIN_LOG) $(QEMU_STOCK_CHAIN_CONSOLE)
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
 		$(QEMU_STOCK_CHAIN_LOG) $(QEMU_STOCK_CHAIN_CONSOLE)
 
