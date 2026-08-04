@@ -57,15 +57,17 @@ it is then interpreted as relative to the card root, while the explicit
 
 ## Direct boot contract
 
-Selecting an ASD or BIN stages it in uncached high RAM, validates it, disables
-interrupts, performs the HC15xx primary-cache index writeback/invalidate
-sequence, and jumps to `0x80001000`.
+Selecting an ASD or BIN stages it in uncached high RAM, disables interrupts,
+performs the HC15xx primary-cache index writeback/invalidate sequence, and
+jumps to `0x80001000`.
 
 For an ASD, the 0x200-byte LCFG header is skipped during staging and the
 payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
-header-to-entry gap and starts execution at `0x80001000`. A raw BIN is copied
-directly to `0x80001000`. The handoff stub is position-independent and is
-copied above the NuttX allocator before it overwrites the running image.
+header-to-entry gap and starts execution at `0x80001000`. The direct fastboot
+path follows the vendor stage-1 behavior and does not recompute the container
+CRC. A raw BIN is copied directly to `0x80001000`. The handoff stub is
+position-independent and is copied above the NuttX allocator before it
+overwrites the running image.
 
 This follows the MuFrog/Unifrog family loader contract. Every regular file is
 launchable from the explorer; `.asd` selects the LCFG payload contract and
@@ -74,13 +76,10 @@ case). The selected image
 must initialize its own stack, GP, caches, hardware, and interrupt state, as
 the handoff intentionally does not retain NuttX runtime state.
 
-For `.asd`, the bootloader first validates the complete image, copies it into
-the existing stock `BIOS/bisrv.asd` file through the vendor-compatible
-sector-write bridge, and arms WDT0 to re-enter the stock loader. The existing
-file's cluster chain is extended when necessary, so the operation is not
-limited to images smaller than the bootloader ASD. A failed write leaves the
-current explorer running and records the failure in retained logs. Raw files
-with other extensions continue to use the in-place direct handoff.
+Both `.asd` and raw files use the in-place direct handoff, so a manually
+selected image boots immediately after it has been read; it does not wait for
+the configured automatic-boot countdown and does not rewrite the card or
+reboot through the stock loader.
 
 ## QEMU checks
 

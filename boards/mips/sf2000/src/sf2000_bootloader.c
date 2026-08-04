@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <arch/chip/chip.h>
 #include <arch/chip/retained.h>
 
 #include "libretro_min.h"
@@ -46,7 +45,6 @@
 #define SF2000_BOOT_ASD_ENTRY_OFFSET 0xe00u
 #define SF2000_BOOT_ASD_DEST 0x80000200u
 #define SF2000_BOOT_BIN_DEST 0x80001000u
-#define SF2000_BOOT_STOCK_RESET_COUNT 0xfffff000u
 
 #define SF2000_BOOT_KEY(id) (1u << (id))
 #define SF2000_BOOT_DIRECTION_MASK \
@@ -538,28 +536,6 @@ static int sf2000_boot_is_file(const struct sf2000_storage_entry *entry)
   return entry != NULL && !entry->directory;
 }
 
-static uint32_t sf2000_boot_le32(const uint8_t *data)
-{
-  return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
-         ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
-}
-
-static uint32_t sf2000_boot_crc32_mpeg2(const uint8_t *data, size_t size)
-{
-  uint32_t crc = 0xffffffffu;
-  size_t i;
-  unsigned int bit;
-
-  for (i = 0; i < size; i++)
-    {
-      crc ^= (uint32_t)data[i] << 24;
-      for (bit = 0; bit < 8u; bit++)
-        crc = (crc & 0x80000000u) != 0u ?
-              (crc << 1) ^ 0x04c11db7u : crc << 1;
-    }
-  return crc;
-}
-
 static void sf2000_boot_disable_interrupts(void)
 {
   uint32_t status;
@@ -573,23 +549,6 @@ static void sf2000_boot_disable_interrupts(void)
     "nop\n\t"
     "nop"
     : "=&r"(status) : : "$8", "memory");
-}
-
-static void sf2000_boot_stock_reset(void)
-{
-  /* The vendor loader owns the reset entry point.  Arming WDT0 with the
-   * short restart count is the same reset mechanism used by the Linux port;
-   * unlike a software jump it re-enters the stock SF2000/GB300 loader. */
-  sf2000_boot_disable_interrupts();
-  sf2000_retained_mark("bootloader-stock-reboot",
-                       SF2000_RETAINED_KIND_BOOT,
-                       SF2000_BOOT_STOCK_RESET_COUNT);
-  SF2000_REG8(SF2000_WDT_CONF) = 0u;
-  SF2000_REG32(SF2000_WDT_COUNT) = SF2000_BOOT_STOCK_RESET_COUNT;
-  SF2000_REG8(SF2000_WDT_CONF) = SF2000_WDT_CONF_ENABLE;
-  for (;;)
-    {
-    }
 }
 
 typedef void (*sf2000_boot_handoff_fn)(const uint8_t *source,
@@ -622,9 +581,6 @@ static int sf2000_boot_image(const char *path, int is_asd)
   destination = SF2000_BOOT_BIN_DEST;
   if (is_asd)
     {
-      uint32_t expected_size;
-      uint32_t expected_crc;
-
       if (file_size <= SF2000_BOOT_ASD_HEADER ||
           memcmp(stage, "LCFG", 4u) != 0)
         {
@@ -632,20 +588,18 @@ static int sf2000_boot_image(const char *path, int is_asd)
           return -1;
         }
       payload_size = file_size - SF2000_BOOT_ASD_HEADER;
-      expected_size = sf2000_boot_le32(stage + 0x184u);
-      expected_crc = sf2000_boot_le32(stage + 0x18cu);
-      if (expected_size != payload_size ||
-          expected_crc != sf2000_boot_crc32_mpeg2(
-            stage + SF2000_BOOT_ASD_HEADER, payload_size))
-        {
-          strcpy(g_boot_status, "ASD CRC/size check failed");
-          sf2000_retained_mark("bootloader-asd-invalid",
-                               SF2000_RETAINED_KIND_BOOT,
-                               (uint32_t)payload_size);
-          return -1;
-        }
+      /* Match the vendor fastboot contract.  The LCFG fields at 0x184 and
+       * 0x18c describe the stock container, but the vendor's direct stage-1
+       * loader deliberately does not recompute that CRC.  It only skips the
+       * 0x200-byte header, stages the payload above the running image, copies
+       * it to 0x80000200, and enters the common 0x80001000 entry point.  A
+       * local CRC gate made valid fastboot images unbootable on physical
+       * cards and was not part of the family handoff ABI. */
       source += SF2000_BOOT_ASD_HEADER;
       destination = SF2000_BOOT_ASD_DEST;
+      sf2000_retained_mark("bootloader-asd-direct",
+                           SF2000_RETAINED_KIND_BOOT,
+                           (uint32_t)payload_size);
     }
 
   if (payload_size == 0u || payload_size > SF2000_BOOT_STAGE_BYTES ||
@@ -658,25 +612,6 @@ static int sf2000_boot_image(const char *path, int is_asd)
     {
       strcpy(g_boot_status, "Handoff unavailable");
       return -1;
-    }
-
-  if (is_asd)
-    {
-      /* The stock loader accepts only BIOS/bisrv.asd after reset.  Install
-       * the selected image into that fixed slot, then let the vendor loader
-       * validate and launch it.  This keeps ASD behavior distinct from raw
-       * direct-boot images and avoids losing an arbitrary path in reset. */
-      if (sf2000_storage_install_stock_asd(stage, file_size) != 0)
-        {
-          strcpy(g_boot_status, "Cannot install stock ASD");
-          sf2000_retained_raw_mark(0x69u, (uint32_t)file_size);
-          sf2000_retained_mark("bootloader-stock-asd-install-fail",
-                               SF2000_RETAINED_KIND_BOOT,
-                               (uint32_t)file_size);
-          return -1;
-        }
-      sf2000_retained_raw_mark(0x6au, (uint32_t)file_size);
-      sf2000_boot_stock_reset();
     }
 
   memcpy((void *)SF2000_KSEG1(SF2000_BOOT_HANDOFF_PHYS),
@@ -907,6 +842,9 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
           count != 0u)
         {
           selected = selected == 0u ? count - 1u : selected - 1u;
+          sf2000_retained_mark("bootloader-explorer-up",
+                               SF2000_RETAINED_KIND_BOOT,
+                               (uint32_t)selected);
           redraw = 1;
         }
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_DOWN)) != 0u &&
@@ -939,6 +877,10 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_A)) != 0u &&
           count != 0u && selected < count)
         {
+          sf2000_retained_mark("bootloader-explorer-selected",
+                               SF2000_RETAINED_KIND_BOOT,
+                               (uint32_t)selected |
+                               ((uint32_t)count << 16));
           if (g_boot_entries[selected].directory)
             {
               if (sf2000_boot_append(g_boot_entries[selected].name) == 0)

@@ -21,11 +21,6 @@ struct sf2000_storage_entry
 int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size);
 
-/* Replace the stock loader's fixed BIOS/bisrv.asd file with a validated ASD
- * image.  The caller owns the image buffer and must reset through the stock
- * loader after this returns successfully. */
-int sf2000_storage_install_stock_asd(const void *image, size_t size);
-
 /* Enumerate a directory using the volume's VFAT entries.  Names are returned
  * in their long-name form when present; the short entry is only used for a
  * genuinely short-name-only file.  The path must use the OS-facing mount

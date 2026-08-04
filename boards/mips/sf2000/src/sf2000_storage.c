@@ -3,7 +3,6 @@
 #include "sf2000_storage.h"
 #include "sf2000_sdio.h"
 
-#include <nuttx/cache.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -20,7 +19,6 @@
 #define SF2000_STORAGE_LFN_MAX 255u
 #define SF2000_STORAGE_DIRECTORY_SCAN_SECTORS 2048u
 #define SF2000_STORAGE_SECTOR_CACHE_COUNT 128u
-#define SF2000_VENDOR_DISK_WRITE_ADDR 0x81020020u
 #define SF2000_STORAGE_ROOT "/media/mmcblk0/"
 #define SF2000_STORAGE_ROOT_P1 "/media/mmcblk0p1/"
 #define SF2000_STORAGE_ROOT_P2 "/media/mmcblk0p2/"
@@ -31,11 +29,6 @@ typedef unsigned char sf2000_u8;
 typedef unsigned short sf2000_u16;
 typedef unsigned int sf2000_u32;
 typedef unsigned long long sf2000_u64;
-
-typedef int (*sf2000_vendor_disk_write_fn)(sf2000_u8 drive,
-                                           const sf2000_u8 *buffer,
-                                           sf2000_u32 sector,
-                                           sf2000_u32 count);
 
 /* These are the vendor FatFs objects used by the bootloader.  They are an
  * ABI, not a HCRTOS dependency; keeping the definition local makes the rest
@@ -86,11 +79,8 @@ struct sf2000_sector_cache_entry
   sf2000_u8 valid;
 };
 
-/* The cache is shared by the read-only explorer path and the stock-ASD
- * installer.  It must live at file scope so a successful media write can
- * update an already cached FAT or directory sector.  Keeping stale copies
- * here makes the allocator repeatedly observe a cluster as free after it has
- * already been linked, which corrupts large ASD installations. */
+/* The cache is shared by the read-only explorer path and must live at file
+ * scope so repeated directory and file reads use one coherent media view. */
 static struct sf2000_sector_cache_entry
   g_storage_sector_cache[SF2000_STORAGE_SECTOR_CACHE_COUNT];
 static sf2000_u8 g_storage_cache_data[SF2000_STORAGE_SECTOR_CACHE_COUNT]
@@ -99,26 +89,6 @@ static sf2000_u32 g_storage_cache_age;
 
 _Static_assert(__alignof__(g_storage_cache_data) >= SF2000_STORAGE_SECTOR,
                "vendor disk_read cache is not sector aligned");
-
-static void sf2000_storage_cache_writeback(
-  const struct sf2000_fatfs *fs, sf2000_u32 sector,
-  const sf2000_u8 *buffer)
-{
-  unsigned int i;
-
-  for (i = 0; i < SF2000_STORAGE_SECTOR_CACHE_COUNT; i++)
-    {
-      struct sf2000_sector_cache_entry *entry =
-        &g_storage_sector_cache[i];
-
-      if (entry->valid && entry->sector == sector &&
-          entry->id == fs->id && entry->pdrv == fs->pdrv)
-        {
-          memcpy(g_storage_cache_data[i], buffer, SF2000_STORAGE_SECTOR);
-          entry->age = ++g_storage_cache_age;
-        }
-    }
-}
 
 static sf2000_u32 sf2000_path_hash(const char *path)
 {
@@ -1127,277 +1097,6 @@ static int sf2000_storage_read_file_sectors(const struct sf2000_fatfs *fs,
   return result;
 }
 
-static int sf2000_storage_write_sector(const struct sf2000_fatfs *fs,
-                                       sf2000_u32 sector,
-                                       const sf2000_u8 *buffer)
-{
-  sf2000_vendor_disk_write_fn disk_write =
-    (sf2000_vendor_disk_write_fn)SF2000_VENDOR_DISK_WRITE_ADDR;
-  int result;
-
-  if (fs == NULL || buffer == NULL ||
-      ((uintptr_t)buffer & (SF2000_STORAGE_SECTOR - 1u)) != 0u)
-    return -1;
-  up_flush_dcache((uintptr_t)buffer,
-                  (uintptr_t)buffer + SF2000_STORAGE_SECTOR);
-  sf2000_retained_mark("nuttx-storage-write-sector",
-                       SF2000_RETAINED_KIND_BOOT, sector);
-  sf2000_watchdog_storage_begin(sector);
-  result = disk_write(fs->pdrv, buffer, sector, 1u);
-  sf2000_watchdog_storage_end(sector, result);
-  if (result == 0)
-    {
-      sf2000_storage_cache_writeback(fs, sector, buffer);
-    }
-  return result;
-}
-
-static int sf2000_storage_fat_read_entry(const struct sf2000_fatfs *fs,
-                                         sf2000_u32 cluster,
-                                         sf2000_u32 *value,
-                                         sf2000_u8 *fat_sector)
-{
-  sf2000_u32 entry_bytes;
-  sf2000_u32 sector;
-  sf2000_u32 offset;
-
-  if (fs == NULL || value == NULL || fat_sector == NULL || cluster < 2u ||
-      cluster >= fs->n_fatent || (fs->fs_type != 2u && fs->fs_type != 3u))
-    return -1;
-  entry_bytes = fs->fs_type == 3u ? 4u : 2u;
-  offset = cluster * entry_bytes;
-  sector = fs->fatbase + offset / SF2000_STORAGE_SECTOR;
-  offset %= SF2000_STORAGE_SECTOR;
-  if (offset + entry_bytes > SF2000_STORAGE_SECTOR ||
-      sf2000_storage_read_sector(fs, sector, fat_sector) != 0)
-    return -1;
-  *value = fs->fs_type == 3u ?
-    sf2000_storage_le32(fat_sector + offset) & 0x0fffffffu :
-    sf2000_storage_le16(fat_sector + offset);
-  return 0;
-}
-
-static int sf2000_storage_fat_write_entry(const struct sf2000_fatfs *fs,
-                                          sf2000_u32 cluster,
-                                          sf2000_u32 value,
-                                          sf2000_u8 *fat_sector)
-{
-  sf2000_u32 entry_bytes;
-  sf2000_u32 fat;
-  sf2000_u32 sector;
-  sf2000_u32 offset;
-  sf2000_u32 old_value;
-
-  if (fs == NULL || fat_sector == NULL || cluster < 2u ||
-      cluster >= fs->n_fatent || (fs->fs_type != 2u && fs->fs_type != 3u))
-    return -1;
-  entry_bytes = fs->fs_type == 3u ? 4u : 2u;
-  offset = cluster * entry_bytes;
-  sector = offset / SF2000_STORAGE_SECTOR;
-  offset %= SF2000_STORAGE_SECTOR;
-  if (offset + entry_bytes > SF2000_STORAGE_SECTOR)
-    return -1;
-
-  for (fat = 0u; fat < fs->n_fats; fat++)
-    {
-      sf2000_u32 fat_sector_lba = fs->fatbase + fat * fs->fsize + sector;
-
-      if (sf2000_storage_read_sector(fs, fat_sector_lba, fat_sector) != 0)
-        return -1;
-      old_value = fs->fs_type == 3u ?
-        sf2000_storage_le32(fat_sector + offset) :
-        sf2000_storage_le16(fat_sector + offset);
-      if (fs->fs_type == 3u)
-        {
-          sf2000_u32 next = (old_value & 0xf0000000u) |
-                            (value & 0x0fffffffu);
-          fat_sector[offset] = (sf2000_u8)next;
-          fat_sector[offset + 1u] = (sf2000_u8)(next >> 8);
-          fat_sector[offset + 2u] = (sf2000_u8)(next >> 16);
-          fat_sector[offset + 3u] = (sf2000_u8)(next >> 24);
-        }
-      else
-        {
-          fat_sector[offset] = (sf2000_u8)value;
-          fat_sector[offset + 1u] = (sf2000_u8)(value >> 8);
-        }
-      if (sf2000_storage_write_sector(fs, fat_sector_lba, fat_sector) != 0)
-        return -1;
-    }
-  return 0;
-}
-
-static int sf2000_storage_find_free_cluster(const struct sf2000_fatfs *fs,
-                                             sf2000_u32 *cluster,
-                                             sf2000_u8 *fat_sector,
-                                             sf2000_u32 *search_start)
-{
-  sf2000_u32 candidate;
-  sf2000_u32 first;
-  sf2000_u32 scanned = 0u;
-
-  if (fs == NULL || cluster == NULL || fat_sector == NULL ||
-      search_start == NULL || fs->n_fatent <= 2u)
-    return -1;
-
-  first = *search_start;
-  if (first < 2u || first >= fs->n_fatent)
-    first = 2u;
-  candidate = first;
-
-  while (scanned < fs->n_fatent - 2u)
-    {
-      sf2000_u32 value;
-
-      if (sf2000_storage_fat_read_entry(fs, candidate, &value,
-                                        fat_sector) != 0)
-        return -1;
-      if (value == 0u)
-        {
-          *cluster = candidate;
-          candidate++;
-          *search_start = candidate < fs->n_fatent ? candidate : 2u;
-          return 0;
-        }
-      candidate++;
-      if (candidate >= fs->n_fatent)
-        candidate = 2u;
-      scanned++;
-    }
-  return -1;
-}
-
-static int sf2000_storage_install_stock_asd_physical(const void *image,
-                                                     size_t size)
-{
-  const struct sf2000_fatfs *fs =
-    (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
-  static sf2000_u8 fat_sector[SF2000_STORAGE_SECTOR]
-    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
-  static sf2000_u8 directory_sector[SF2000_STORAGE_SECTOR]
-    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
-  static sf2000_u8 write_sector[SF2000_STORAGE_SECTOR]
-    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
-  sf2000_u32 cluster;
-  sf2000_u32 old_size;
-  sf2000_u8 attribute;
-  sf2000_u32 entry_sector;
-  sf2000_u32 entry_offset;
-  sf2000_u32 bytes_per_cluster;
-  sf2000_u32 required_clusters;
-  sf2000_u32 cluster_index;
-  sf2000_u32 remaining;
-  sf2000_u32 current_cluster;
-  sf2000_u32 search_start = 2u;
-  const sf2000_u8 *source = (const sf2000_u8 *)image;
-
-  if (image == NULL || size == 0u || size > 0xffffffffu ||
-      fs->fs_type < 2u || fs->fs_type > 3u || fs->csize == 0u)
-    return -1;
-  /* The normal retained ring is intentionally verbose and can wrap while a
-   * multi-megabyte image is being read.  Keep the installer state in the
-   * compact raw diagnostic words as well, so a quick power-cycle still shows
-   * whether failure happened during lookup, allocation, or media write. */
-  sf2000_retained_raw_mark(0x70u, (sf2000_u32)size);
-  if (sf2000_storage_resolve_file(
-        fs, "bios/bisrv.asd", &cluster, &old_size, &attribute,
-        &entry_sector, &entry_offset) != 0 ||
-      (attribute & SF2000_FAT_ATTR_DIRECTORY) != 0u)
-    {
-      sf2000_retained_mark("bootloader-stock-asd-missing",
-                           SF2000_RETAINED_KIND_BOOT, 0u);
-      sf2000_retained_raw_mark(0x71u, 0u);
-      return -1;
-    }
-  sf2000_retained_raw_mark(0x72u, cluster);
-
-  bytes_per_cluster = (sf2000_u32)fs->csize * SF2000_STORAGE_SECTOR;
-  required_clusters = (sf2000_u32)(((sf2000_u64)size + bytes_per_cluster -
-                                    1u) / bytes_per_cluster);
-  sf2000_retained_mark("bootloader-stock-asd-size",
-                       SF2000_RETAINED_KIND_BOOT, (sf2000_u32)size);
-  sf2000_retained_mark("bootloader-stock-asd-clusters",
-                       SF2000_RETAINED_KIND_BOOT, required_clusters);
-  sf2000_retained_raw_mark(0x73u, required_clusters);
-  if (required_clusters == 0u || cluster < 2u ||
-      cluster >= fs->n_fatent)
-    return -1;
-  current_cluster = cluster;
-  remaining = (sf2000_u32)size;
-  for (cluster_index = 0u; cluster_index < required_clusters;
-       cluster_index++)
-    {
-      sf2000_u32 sector_index;
-
-      if (current_cluster < 2u || current_cluster >= fs->n_fatent)
-        return -1;
-      for (sector_index = 0u; sector_index < fs->csize; sector_index++)
-        {
-          sf2000_u32 lba = fs->database +
-            (current_cluster - 2u) * fs->csize + sector_index;
-          sf2000_u32 bytes = remaining > SF2000_STORAGE_SECTOR ?
-                             SF2000_STORAGE_SECTOR : remaining;
-
-          memset(write_sector, 0, sizeof(write_sector));
-          if (bytes != 0u)
-            memcpy(write_sector,
-                   source + (size - remaining), bytes);
-          if (sf2000_storage_write_sector(fs, lba, write_sector) != 0)
-            {
-              sf2000_retained_mark("bootloader-stock-asd-write-fail",
-                                   SF2000_RETAINED_KIND_BOOT, lba);
-              sf2000_retained_raw_mark(0x74u, lba);
-              return -1;
-            }
-          if (remaining > bytes)
-            remaining -= bytes;
-          else
-            remaining = 0u;
-          if (remaining == 0u)
-            break;
-        }
-
-      if (cluster_index + 1u < required_clusters)
-        {
-          sf2000_u32 next;
-          int next_result = sf2000_storage_fat_next(
-            fs, current_cluster, &next, fat_sector);
-
-          if (next_result == 1)
-            {
-              if (sf2000_storage_find_free_cluster(fs, &next,
-                                                   fat_sector,
-                                                   &search_start) != 0 ||
-                  sf2000_storage_fat_write_entry(
-                    fs, current_cluster, next, fat_sector) != 0 ||
-                  sf2000_storage_fat_write_entry(
-                    fs, next, fs->fs_type == 3u ? 0x0fffffffu : 0xffffu,
-                    fat_sector) != 0)
-                return -1;
-            }
-          else if (next_result != 0)
-            {
-              return -1;
-            }
-          current_cluster = next;
-        }
-    }
-  if (remaining != 0u)
-    return -1;
-
-  if (sf2000_storage_read_sector(fs, entry_sector, directory_sector) != 0)
-    return -1;
-  directory_sector[entry_offset + 28u] = (sf2000_u8)size;
-  directory_sector[entry_offset + 29u] = (sf2000_u8)(size >> 8);
-  directory_sector[entry_offset + 30u] = (sf2000_u8)(size >> 16);
-  directory_sector[entry_offset + 31u] = (sf2000_u8)(size >> 24);
-  if (sf2000_storage_write_sector(fs, entry_sector, directory_sector) != 0)
-    return -1;
-  sf2000_retained_mark("bootloader-stock-asd-installed",
-                       SF2000_RETAINED_KIND_BOOT, (sf2000_u32)size);
-  sf2000_retained_raw_mark(0x75u, (sf2000_u32)size);
-  return 0;
-}
 #endif
 
 static int sf2000_storage_read_file_manual(const char *path,
@@ -1599,19 +1298,6 @@ int sf2000_storage_read_file(const char *path, void *destination,
   return sf2000_storage_read_file_manual(path, destination, capacity, size);
 }
 
-int sf2000_storage_install_stock_asd(const void *image, size_t size)
-{
-#ifdef SF2000_NUTTX_QEMU
-  (void)image;
-  (void)size;
-  sf2000_retained_mark("bootloader-stock-asd-qemu-unsupported",
-                       SF2000_RETAINED_KIND_BOOT, 0u);
-  return -1;
-#else
-  return sf2000_storage_install_stock_asd_physical(image, size);
-#endif
-}
-
 int sf2000_storage_list_directory(const char *path,
                                   struct sf2000_storage_entry *entries,
                                   size_t capacity, size_t *count)
@@ -1638,6 +1324,11 @@ int sf2000_storage_list_directory(const char *path,
     sf2000_u32 directory;
     int root_directory;
     int result;
+#ifdef SF2000_NUTTX_STORAGE_TEST
+    sf2000_u32 probe_status = 0u;
+    unsigned int stress_passes = 0u;
+    unsigned int unique_reads = 0u;
+#endif
 
     sf2000_mark_path("ld", path);
 
@@ -1683,6 +1374,7 @@ int sf2000_storage_list_directory(const char *path,
         sf2000_retained_mark("nuttx-storage-probe",
                              SF2000_RETAINED_KIND_BOOT,
                              probe_result == 0 ? 1u : 0u);
+        probe_status = probe_result == 0 ? 1u : 0u;
         if (probe_result == 0)
           {
             static uint8_t probe_data[128];
@@ -1690,6 +1382,11 @@ int sf2000_storage_list_directory(const char *path,
             int file_result = sf2000_storage_read_file(
               "/media/mmcblk0/sf2000/NUTTX.CFG", probe_data,
               sizeof(probe_data), &probe_size);
+
+            if (file_result == 0)
+              {
+                probe_status |= 2u;
+              }
 
             sf2000_retained_mark("nuttx-storage-probe-cluster",
                                  SF2000_RETAINED_KIND_BOOT,
@@ -1701,7 +1398,6 @@ int sf2000_storage_list_directory(const char *path,
 
         {
           static struct sf2000_storage_entry stress_entries[64];
-          unsigned int stress_passes = 0u;
           unsigned int stress_cycle;
 
           /* Exercise the same repeated enter/leave traversal which exposed
@@ -1727,7 +1423,6 @@ int sf2000_storage_list_directory(const char *path,
         {
           static sf2000_u8 stress_sector[SF2000_STORAGE_SECTOR]
             __attribute__((aligned(SF2000_STORAGE_SECTOR)));
-          unsigned int unique_reads = 0u;
 
           /* The old smoke revisited one cached directory and could never
            * expose a controller failure after sustained cache misses.  Read
@@ -1751,9 +1446,24 @@ int sf2000_storage_list_directory(const char *path,
               for (path_index = 0u; path_index < *count; path_index++)
                 {
                   sf2000_mark_path("ex", entries[path_index].name);
-                }
+              }
             }
         }
+
+        /* The detailed markers above are useful during a short run, but the
+         * stress pass can wrap the retained journal.  Repeat the essential
+         * results after all high-volume reads so QEMU and a quick power-cycle
+         * still have a durable summary of the storage contract. */
+        sf2000_retained_mark(
+          "nuttx-storage-test-mount", SF2000_RETAINED_KIND_BOOT,
+          (sf2000_u32)fs->fs_type | ((sf2000_u32)fs->pdrv << 8) |
+          ((sf2000_u32)fs->id << 16));
+        sf2000_retained_mark("nuttx-storage-test-probe",
+                             SF2000_RETAINED_KIND_BOOT, probe_status);
+        sf2000_retained_mark("nuttx-storage-test-stress",
+                             SF2000_RETAINED_KIND_BOOT, stress_passes);
+        sf2000_retained_mark("nuttx-storage-test-unique",
+                             SF2000_RETAINED_KIND_BOOT, unique_reads);
       }
 #endif
     sf2000_retained_mark("nuttx-explorer-directory",

@@ -382,18 +382,14 @@ qemu-stock-chain-smoke: FORCE
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:\(USA\).bin' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:A7800' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000003 name=nuttx-storage-mount-type' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000000 name=nuttx-storage-mount-pdrv' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000002 name=nuttx-storage-mount-id' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000001 name=nuttx-storage-probe' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'name=nuttx-storage-probe-cluster' $(QEMU_STOCK_CHAIN_LOG)
-	grep -Eq 'value=0x[0-9a-f]+ name=nuttx-storage-probe-file' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00020003 name=nuttx-storage-test-mount' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000003 name=nuttx-storage-test-probe' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-open' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00800010 name=nuttx-sdio-cache-fixed' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'value=0x[0-9a-f]*[02468ace]00 name=nuttx-storage-sector-buffer' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000008 name=nuttx-storage-stress' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000100 name=nuttx-storage-unique' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000008 name=nuttx-storage-test-stress' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000100 name=nuttx-storage-test-unique' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-sdio-timeout' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-sdio-recovered' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'sdio injected one-shot stall lba=6688' $(QEMU_STOCK_CHAIN_LOG)
@@ -414,7 +410,8 @@ qemu-boot-config-smoke: FORCE
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-boot.cfg ::bios/boot.cfg
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
-	(sleep 6; printf 'sendkey x 100\n'; sleep 1; printf 'sendkey z 100\n'; sleep 3; printf 'quit\n') | \
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) ::nuttx.asd
+	(sleep 6; printf 'sendkey x 100\n'; sleep 1; printf 'sendkey z 100\n'; sleep 3; printf 'sendkey up\n'; sleep 1; printf 'sendkey x 100\n'; sleep 3; printf 'quit\n') | \
 		timeout 20s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -431,9 +428,19 @@ qemu-boot-config-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'value=0x00000001 name=bootloader-config-explore' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -q 'value=0x00000003 name=nuttx-explorer-directory' \
+	grep -q 'value=0x00000004 name=nuttx-explorer-directory' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'value=0x00040003 name=bootloader-explorer-selected' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'name=bootloader-asd-direct' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -qi 'sf2000-bootloader: handoff /media/mmcblk0/nuttx.asd' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	grep -q 'dest=0x80000200' \
+		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	! grep -q 'name=bootloader-stock-asd' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
