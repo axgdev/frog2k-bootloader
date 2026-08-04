@@ -15,9 +15,10 @@ struct sf2000_storage_entry
   uint8_t directory;
 };
 
-/* Read a regular file from the card through the stable stock-FatFs bridge.
- * The bridge is deliberately kept behind this small interface so a future
- * native NuttX SD/MMC driver can replace it without changing libretro code. */
+/* Read a regular file through the selected read-only card backend.  The
+ * default backend owns the HC15xx card state and parses MBR/FAT16/FAT32
+ * directly; SF2000_NUTTX_STORAGE_NATIVE=0 selects the legacy path which
+ * reuses the stock loader's FatFs metadata and card state. */
 int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size);
 

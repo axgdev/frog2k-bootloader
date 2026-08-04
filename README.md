@@ -102,6 +102,44 @@ selected image boots immediately after it has been read; it does not wait for
 the configured automatic-boot countdown and does not rewrite the card or
 reboot through the stock loader.
 
+## Storage backends and diagnostics
+
+The default build sets `SF2000_NUTTX_STORAGE_NATIVE=1`. It contains a small,
+read-only HC15xx SD/MMC host driver and a read-only MBR/superfloppy,
+FAT16/FAT32 and VFAT long-name reader. It initializes the card itself and
+reads sectors through bounded DMA transactions; normal browsing and image
+staging therefore do not depend on the stock bootloader's FatFs object,
+HCRTOS callbacks, or vendor `$gp`. The reader deliberately supports only the
+operations this bootloader needs: enumeration and loading existing files.
+Writing, allocation, and filesystem repair are not part of this bootloader
+path.
+
+For controlled comparison, build with `SF2000_NUTTX_STORAGE_NATIVE=0`. That
+keeps the legacy state-compatible path, which snapshots the stock FatFs
+metadata but still uses the NuttX bounded sector reader. A separate diagnostic
+build with `SF2000_NUTTX_STORAGE_COMPARE=1` compares the first eight native
+sector reads with the ROM `disk_read` entry using the saved vendor `$gp`. The
+retained log records `nuttx-storage-native-word`,
+`nuttx-storage-stock-word`, and `nuttx-storage-compare` (`1` means the full
+512-byte sectors match, `2` means a mismatch, and `0` means the stock call
+failed). This mode is intentionally opt-in because it calls an opaque vendor
+routine and adds latency; it is not the production default.
+
+The backend and comparison mode are included in the build stamp. The QEMU
+checks cover both FAT16 and FAT32, long names, a one-shot SD stall and the
+optional stock-sector comparison:
+
+```sh
+make -j8 qemu-stock-chain-smoke
+make -j8 qemu-stock-chain-smoke-fat16
+make -j8 qemu-stock-chain-compare-smoke
+```
+
+The native code and its fixed 64 KiB sector cache are sized for the
+bootloader's constrained memory budget; the native controller/parser adds
+only a small code/data increment over the legacy build. The final production
+artifact is always built with `SF2000_NUTTX_STORAGE_COMPARE=0`.
+
 ## QEMU checks
 
 `make qemu-smoke` checks the panel, GMA, explorer, and deferred backlight

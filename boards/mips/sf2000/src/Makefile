@@ -16,11 +16,19 @@ ifneq ($(strip $(SF2000_NUTTX_STORAGE_TEST)),)
 CFLAGS += -DSF2000_NUTTX_STORAGE_TEST
 endif
 
+ifneq ($(filter 1 y yes,$(SF2000_NUTTX_STORAGE_NATIVE)),)
+CFLAGS += -DSF2000_NUTTX_STORAGE_NATIVE
+endif
+
+ifneq ($(filter 1 y yes,$(SF2000_NUTTX_STORAGE_COMPARE)),)
+CFLAGS += -DSF2000_NUTTX_STORAGE_COMPARE
+endif
+
 CSRCS = sf2000_board.c sf2000_ge.c sf2000_audio.c sf2000_input.c sf2000_watchdog.c sf2000_sdio.c sf2000_storage.c \
 	sf2000_bootloader.c \
 	sf2000_nuttx_frontend.c
 
-ASRCS = sf2000_boot_handoff.S
+ASRCS = sf2000_boot_handoff.S sf2000_stock_disk.S
 
 # NuttX's dependency generator expects each board source to be addressable
 # by a local filename. Stage a generated copy for the build; the frontend

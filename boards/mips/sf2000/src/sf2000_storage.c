@@ -95,6 +95,18 @@ static sf2000_u32 g_storage_cache_age;
  * the snapshot. */
 static struct sf2000_fatfs g_storage_fs_snapshot;
 static sf2000_u8 g_storage_fs_snapshot_valid;
+#ifdef SF2000_NUTTX_STORAGE_NATIVE
+static sf2000_u8 g_storage_native_sector[SF2000_STORAGE_SECTOR]
+  __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+#endif
+#ifdef SF2000_NUTTX_STORAGE_COMPARE
+static sf2000_u8 g_storage_compare_sector[SF2000_STORAGE_SECTOR]
+  __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+static unsigned int g_storage_compare_count;
+
+extern int sf2000_stock_disk_read(uint8_t drive, void *buffer,
+                                  uint32_t sector, uint32_t count);
+#endif
 
 _Static_assert(__alignof__(g_storage_cache_data) >= SF2000_STORAGE_SECTOR,
                "vendor disk_read cache is not sector aligned");
@@ -111,19 +123,389 @@ static void sf2000_storage_cache_reset(void)
   g_storage_cache_age = 0u;
 }
 
+static sf2000_u16 sf2000_storage_le16(const sf2000_u8 *data);
+static sf2000_u32 sf2000_storage_le32(const sf2000_u8 *data);
+
+#ifdef SF2000_NUTTX_STORAGE_COMPARE
+static void sf2000_storage_compare_sector(sf2000_u32 sector,
+                                           const sf2000_u8 *native);
+#endif
+
+#ifdef SF2000_NUTTX_STORAGE_NATIVE
+
+static int sf2000_storage_native_read_sector(sf2000_u32 sector)
+{
+  int result;
+
+  sf2000_retained_mark("nuttx-native-sector", SF2000_RETAINED_KIND_BOOT,
+                       sector);
+  sf2000_watchdog_storage_begin(sector);
+  result = sf2000_sdio_read(0u, g_storage_native_sector, sector, 1u);
+  sf2000_watchdog_storage_end(sector, result);
+  if (result != 0)
+    {
+      sf2000_retained_mark("nuttx-native-read-fail",
+                           SF2000_RETAINED_KIND_BOOT, sector);
+    }
+#ifdef SF2000_NUTTX_STORAGE_COMPARE
+  else
+    {
+      sf2000_storage_compare_sector(sector, g_storage_native_sector);
+    }
+#endif
+  return result;
+}
+
+static int sf2000_storage_native_partition_type(sf2000_u8 type)
+{
+  switch (type)
+    {
+      case 0x01u: /* FAT12; rejected after BPB inspection. */
+      case 0x04u:
+      case 0x06u:
+      case 0x0bu:
+      case 0x0cu:
+      case 0x0eu:
+      case 0x1bu:
+      case 0x1cu:
+        return 1;
+      default:
+        return 0;
+    }
+}
+
+static int sf2000_storage_native_bpb(const sf2000_u8 *sector)
+{
+  sf2000_u16 bytes;
+  sf2000_u8 csize;
+  sf2000_u16 reserved;
+  sf2000_u8 fats;
+  sf2000_u32 total;
+  sf2000_u32 fsize;
+
+  if (sector[510] != 0x55u || sector[511] != 0xaau)
+    return 0;
+  bytes = sf2000_storage_le16(sector + 11u);
+  csize = sector[13];
+  reserved = sf2000_storage_le16(sector + 14u);
+  fats = sector[16];
+  total = sf2000_storage_le16(sector + 19u);
+  if (total == 0u)
+    total = sf2000_storage_le32(sector + 32u);
+  fsize = sf2000_storage_le16(sector + 22u);
+  if (fsize == 0u)
+    fsize = sf2000_storage_le32(sector + 36u);
+  return bytes == SF2000_STORAGE_SECTOR && csize != 0u &&
+         (csize & (csize - 1u)) == 0u && csize <= 128u &&
+         reserved != 0u && fats != 0u && total != 0u && fsize != 0u;
+}
+
+static int sf2000_storage_native_mount(
+  const struct sf2000_fatfs **snapshot)
+{
+  struct sf2000_fatfs mounted;
+  sf2000_u32 volume_base = 0u;
+  sf2000_u32 volume_total;
+  sf2000_u32 reserved;
+  sf2000_u32 fats;
+  sf2000_u32 fat_size;
+  sf2000_u32 root_entries;
+  sf2000_u32 root_sectors;
+  sf2000_u32 overhead;
+  sf2000_u32 data_sectors;
+  sf2000_u32 cluster_count;
+  sf2000_u32 database;
+  sf2000_u32 root_cluster;
+  sf2000_u32 serial;
+  sf2000_u8 partition_type = 0u;
+  sf2000_u8 fs_type;
+  sf2000_u16 bytes_per_sector;
+  sf2000_u8 sectors_per_cluster;
+  sf2000_u64 end;
+  sf2000_u64 fat_end;
+  sf2000_u64 data_end;
+  sf2000_u32 i;
+  sf2000_u32 failure = 0u;
+  int identity_changed;
+  int found = 0;
+
+  if (snapshot == NULL)
+    return -1;
+  if (g_storage_fs_snapshot_valid)
+    {
+      *snapshot = &g_storage_fs_snapshot;
+      sf2000_retained_mark("nuttx-storage-native-reuse",
+                           SF2000_RETAINED_KIND_BOOT,
+                           g_storage_fs_snapshot.id);
+      return 0;
+    }
+
+  memset(&mounted, 0, sizeof(mounted));
+  if (sf2000_storage_native_read_sector(0u) != 0)
+    {
+      failure = 1u;
+      goto fail;
+    }
+
+  /* Support both a superfloppy BPB and the partitioned media used by the
+   * stock firmware.  The helper first checks sector zero as a BPB because a
+   * superfloppy has no MBR partition table at all. */
+  if (sf2000_storage_native_bpb(g_storage_native_sector))
+    {
+      found = 1;
+      sf2000_retained_mark("nuttx-native-partition",
+                           SF2000_RETAINED_KIND_BOOT, 0u);
+    }
+  else if (g_storage_native_sector[510] == 0x55u &&
+           g_storage_native_sector[511] == 0xaau)
+    {
+      for (i = 0u; i < 4u; i++)
+        {
+          const sf2000_u8 *entry = g_storage_native_sector + 446u + i * 16u;
+          sf2000_u8 type = entry[4];
+          sf2000_u32 start = sf2000_storage_le32(entry + 8u);
+
+          if (!sf2000_storage_native_partition_type(type) || start == 0u)
+            continue;
+          if (sf2000_storage_native_read_sector(start) != 0)
+            continue;
+          if (!sf2000_storage_native_bpb(g_storage_native_sector))
+            continue;
+          volume_base = start;
+          partition_type = type;
+          found = 1;
+          sf2000_retained_mark("nuttx-native-partition",
+                               SF2000_RETAINED_KIND_BOOT,
+                               (sf2000_u32)type | (start << 8));
+          break;
+        }
+    }
+  if (!found)
+    {
+      failure = 2u;
+      goto fail;
+    }
+
+  if (volume_base == 0u)
+    {
+      /* Sector zero is still in the backing buffer for a superfloppy. */
+      volume_base = 0u;
+    }
+  bytes_per_sector = sf2000_storage_le16(g_storage_native_sector + 11u);
+  sectors_per_cluster = g_storage_native_sector[13];
+  reserved = sf2000_storage_le16(g_storage_native_sector + 14u);
+  fats = g_storage_native_sector[16];
+  root_entries = sf2000_storage_le16(g_storage_native_sector + 17u);
+  volume_total = sf2000_storage_le16(g_storage_native_sector + 19u);
+  if (volume_total == 0u)
+    volume_total = sf2000_storage_le32(g_storage_native_sector + 32u);
+  fat_size = sf2000_storage_le16(g_storage_native_sector + 22u);
+  if (fat_size == 0u)
+    fat_size = sf2000_storage_le32(g_storage_native_sector + 36u);
+  root_sectors = (root_entries * 32u + SF2000_STORAGE_SECTOR - 1u) /
+                 SF2000_STORAGE_SECTOR;
+  overhead = reserved + root_sectors;
+  if (fats != 0u && fat_size > (0xffffffffu - overhead) / fats)
+    {
+      failure = 3u;
+      goto fail;
+    }
+  overhead += fats * fat_size;
+  if (volume_total <= overhead)
+    {
+      failure = 4u;
+      goto fail;
+    }
+  data_sectors = volume_total - overhead;
+  cluster_count = data_sectors / sectors_per_cluster;
+  if (cluster_count < 4085u || cluster_count > 0x0ffffffdu)
+    {
+      failure = 5u;
+      goto fail;
+    }
+  fs_type = cluster_count < 65525u ? 2u : 3u;
+  if (fs_type == 3u && root_entries != 0u)
+    {
+      failure = 6u;
+      goto fail;
+    }
+  root_cluster = fs_type == 3u ?
+    sf2000_storage_le32(g_storage_native_sector + 44u) : 0u;
+  if (fs_type == 3u && (root_cluster < 2u || root_cluster >= cluster_count + 2u))
+    {
+      failure = 7u;
+      goto fail;
+    }
+
+  end = (sf2000_u64)volume_base + volume_total;
+  fat_end = (sf2000_u64)volume_base + reserved +
+            (sf2000_u64)fats * fat_size;
+  database = (sf2000_u32)fat_end + root_sectors;
+  data_end = (sf2000_u64)database +
+             (sf2000_u64)cluster_count * sectors_per_cluster;
+  if (end > 0x100000000ull || fat_end > end || data_end > end ||
+      database < volume_base)
+    {
+      failure = 8u;
+      goto fail;
+    }
+
+  if (fs_type == 3u)
+    {
+      sf2000_u64 root_sector = (sf2000_u64)database +
+        (sf2000_u64)(root_cluster - 2u) * sectors_per_cluster;
+
+      if (root_sector + sectors_per_cluster > end)
+        {
+          failure = 9u;
+          goto fail;
+        }
+    }
+  serial = fs_type == 3u ? sf2000_storage_le32(g_storage_native_sector + 67u) :
+    sf2000_storage_le32(g_storage_native_sector + 39u);
+  mounted.fs_type = fs_type;
+  mounted.pdrv = 0u;
+  mounted.n_fats = (sf2000_u8)fats;
+  mounted.id = (sf2000_u16)(serial ^ volume_base ^
+                            ((sf2000_u32)fs_type << 8) ^ sectors_per_cluster);
+  if (mounted.id == 0u)
+    mounted.id = 1u;
+  mounted.n_rootdir = (sf2000_u16)(fs_type == 2u ? root_entries : 0u);
+  mounted.csize = (sf2000_u16)sectors_per_cluster;
+  mounted.n_fatent = cluster_count + 2u;
+  mounted.fsize = fat_size;
+  mounted.volbase = volume_base;
+  mounted.fatbase = volume_base + reserved;
+  /* The manual resolver uses dirbase as a fixed root-directory sector for
+   * FAT16, but as the root cluster number for FAT32, matching the stock
+   * FatFs object (where FAT32 dirbase is normally 2). */
+  mounted.dirbase = fs_type == 2u ?
+    mounted.fatbase + fats * fat_size : root_cluster;
+  mounted.database = database;
+  mounted.winsect = 0xffffffffu;
+
+  identity_changed = !g_storage_fs_snapshot_valid ||
+    memcmp(&g_storage_fs_snapshot, &mounted, sizeof(mounted)) != 0;
+  if (identity_changed)
+    sf2000_storage_cache_reset();
+  memcpy(&g_storage_fs_snapshot, &mounted, sizeof(mounted));
+  g_storage_fs_snapshot_valid = 1u;
+  sf2000_retained_mark("nuttx-native-bpb",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (sf2000_u32)fs_type | ((sf2000_u32)bytes_per_sector << 8) |
+                       ((sf2000_u32)sectors_per_cluster << 24));
+  sf2000_retained_mark("nuttx-native-volbase",
+                       SF2000_RETAINED_KIND_BOOT, volume_base);
+  sf2000_retained_mark("nuttx-native-total",
+                       SF2000_RETAINED_KIND_BOOT, volume_total);
+  sf2000_retained_mark("nuttx-native-fatsz",
+                       SF2000_RETAINED_KIND_BOOT, fat_size);
+  sf2000_retained_mark("nuttx-native-database",
+                       SF2000_RETAINED_KIND_BOOT, database);
+  sf2000_retained_mark("nuttx-native-nent",
+                       SF2000_RETAINED_KIND_BOOT, mounted.n_fatent);
+  sf2000_retained_mark("nuttx-storage-native-mount",
+                       SF2000_RETAINED_KIND_BOOT,
+                       mounted.fs_type | ((sf2000_u32)partition_type << 8));
+  sf2000_retained_mark("nuttx-storage-backend",
+                       SF2000_RETAINED_KIND_BOOT, 1u);
+  *snapshot = &g_storage_fs_snapshot;
+  return 0;
+
+fail:
+  g_storage_fs_snapshot_valid = 0u;
+  sf2000_storage_cache_reset();
+  sf2000_retained_mark("nuttx-native-mount-stage",
+                       SF2000_RETAINED_KIND_BOOT, failure);
+  sf2000_retained_mark("nuttx-native-mount-fail",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (failure << 24) | (volume_base & 0x00ffffffu));
+  return -1;
+}
+
+#endif
+
+#ifdef SF2000_NUTTX_STORAGE_COMPARE
+
+static void sf2000_storage_compare_sector(sf2000_u32 sector,
+                                           const sf2000_u8 *native)
+{
+  int stock_result;
+
+  if (g_storage_compare_count >= 8u || native == NULL)
+    return;
+  sf2000_retained_mark("nuttx-storage-compare-begin",
+                       SF2000_RETAINED_KIND_BOOT, sector);
+  sf2000_watchdog_storage_begin(sector);
+  stock_result = sf2000_stock_disk_read(0u, g_storage_compare_sector,
+                                        sector, 1u);
+  sf2000_watchdog_storage_end(sector, stock_result);
+  sf2000_retained_mark("nuttx-storage-stock-result",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (sf2000_u32)stock_result);
+  if (stock_result == 0)
+    {
+      sf2000_u32 native_word = sf2000_storage_le32(native);
+      sf2000_u32 stock_word = sf2000_storage_le32(g_storage_compare_sector);
+
+      sf2000_retained_mark("nuttx-storage-native-word",
+                           SF2000_RETAINED_KIND_BOOT, native_word);
+      sf2000_retained_mark("nuttx-storage-stock-word",
+                           SF2000_RETAINED_KIND_BOOT, stock_word);
+      sf2000_retained_mark("nuttx-storage-compare",
+                           SF2000_RETAINED_KIND_BOOT,
+                           memcmp(native, g_storage_compare_sector,
+                                  SF2000_STORAGE_SECTOR) == 0 ? 1u : 2u);
+    }
+  else
+    {
+      sf2000_retained_mark("nuttx-storage-compare",
+                           SF2000_RETAINED_KIND_BOOT, 0u);
+    }
+  g_storage_compare_count++;
+  sf2000_retained_mark("nuttx-storage-compare-count",
+                       SF2000_RETAINED_KIND_BOOT, g_storage_compare_count);
+}
+
+#endif
+
 static int sf2000_storage_snapshot_fs(
   const struct sf2000_fatfs **snapshot)
 {
+#ifdef SF2000_NUTTX_STORAGE_NATIVE
+  return sf2000_storage_native_mount(snapshot);
+#else
   const struct sf2000_fatfs *vendor =
     (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
   int identity_changed;
+  sf2000_u32 invalid = 0u;
 
-  if (snapshot == NULL || vendor->fs_type < 2u || vendor->fs_type > 3u ||
-      vendor->csize == 0u || vendor->n_fatent < 3u ||
-      vendor->database == 0u || vendor->fatbase == 0u)
+  if (snapshot == NULL)
+    {
+      invalid = 1u;
+    }
+  else if (vendor->fs_type < 2u || vendor->fs_type > 3u)
+    {
+      invalid = 2u;
+    }
+  else if (vendor->csize == 0u)
+    {
+      invalid = 3u;
+    }
+  else if (vendor->n_fatent < 3u)
+    {
+      invalid = 4u;
+    }
+  else if (vendor->database == 0u || vendor->fatbase == 0u)
+    {
+      invalid = 5u;
+    }
+  if (invalid != 0u)
     {
       g_storage_fs_snapshot_valid = 0u;
       sf2000_storage_cache_reset();
+      sf2000_retained_mark("nuttx-storage-legacy-invalid",
+                           SF2000_RETAINED_KIND_BOOT, invalid);
       return -1;
     }
 
@@ -152,7 +534,10 @@ static int sf2000_storage_snapshot_fs(
   sf2000_retained_mark("nuttx-storage-fatfs-snapshot",
                        SF2000_RETAINED_KIND_BOOT,
                        (sf2000_u32)(uintptr_t)&g_storage_fs_snapshot);
+  sf2000_retained_mark("nuttx-storage-backend",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
   return 0;
+#endif
 }
 
 static sf2000_u32 sf2000_path_hash(const char *path)
@@ -455,6 +840,10 @@ static int sf2000_storage_read_sector(const struct sf2000_fatfs *fs,
       return result;
     }
 
+#ifdef SF2000_NUTTX_STORAGE_COMPARE
+  sf2000_storage_compare_sector(sector, g_storage_cache_data[slot_index]);
+#endif
+
   slot->sector = sector;
   slot->id = fs->id;
   slot->pdrv = fs->pdrv;
@@ -468,6 +857,7 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
                                    sf2000_u32 cluster, sf2000_u32 *next,
                                    sf2000_u8 *fat_sector)
 {
+  static sf2000_u32 trace_count;
   sf2000_u32 offset;
   sf2000_u32 sector;
   sf2000_u32 entry_offset;
@@ -476,6 +866,10 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
   if (cluster < 2u || cluster >= fs->n_fatent || fs->fs_type < 2u ||
       fs->fs_type > 3u)
     {
+      sf2000_retained_mark("nuttx-fat-invalid",
+                           SF2000_RETAINED_KIND_BOOT, cluster);
+      sf2000_retained_mark("nuttx-fat-nent",
+                           SF2000_RETAINED_KIND_BOOT, fs->n_fatent);
       return -1;
     }
   offset = cluster * (fs->fs_type == 3u ? 4u : 2u);
@@ -485,17 +879,33 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
       SF2000_STORAGE_SECTOR ||
       sf2000_storage_read_sector(fs, sector, fat_sector) != 0)
     {
+      sf2000_retained_mark("nuttx-fat-read-fail",
+                           SF2000_RETAINED_KIND_BOOT, sector);
       return -1;
     }
   value = fs->fs_type == 3u ?
     sf2000_storage_le32(fat_sector + entry_offset) & 0x0fffffffu :
     sf2000_storage_le16(fat_sector + entry_offset);
+  if (trace_count < 32u || value < 2u || value >= fs->n_fatent)
+    {
+      sf2000_retained_mark("nuttx-fat-cluster",
+                           SF2000_RETAINED_KIND_BOOT, cluster);
+      sf2000_retained_mark("nuttx-fat-sector",
+                           SF2000_RETAINED_KIND_BOOT, sector);
+      sf2000_retained_mark("nuttx-fat-raw",
+                           SF2000_RETAINED_KIND_BOOT, value);
+      trace_count++;
+    }
   if (value >= (fs->fs_type == 3u ? 0x0ffffff8u : 0xfff8u))
     {
       return 1;
     }
   if (value < 2u || value >= fs->n_fatent)
     {
+      sf2000_retained_mark("nuttx-fat-invalid-raw",
+                           SF2000_RETAINED_KIND_BOOT, value);
+      sf2000_retained_mark("nuttx-fat-nent",
+                           SF2000_RETAINED_KIND_BOOT, fs->n_fatent);
       return -1;
     }
   *next = value;
@@ -1198,6 +1608,7 @@ static int sf2000_storage_read_file_manual(const char *path,
   sf2000_u32 cluster_index;
   sf2000_u32 remaining;
   size_t total = 0u;
+  static sf2000_u32 chain_trace_count;
   static sf2000_u8 fat_sector[SF2000_STORAGE_SECTOR]
     __attribute__((aligned(SF2000_STORAGE_SECTOR)));
   int result;
@@ -1345,9 +1756,17 @@ static int sf2000_storage_read_file_manual(const char *path,
         {
           break;
         }
+      if (chain_trace_count < 32u)
+        {
+          sf2000_retained_mark("nuttx-storage-manual-cluster",
+                               SF2000_RETAINED_KIND_BOOT, cluster);
+          chain_trace_count++;
+        }
       result = sf2000_storage_fat_next(fs, cluster, &cluster, fat_sector);
       if (result != 0)
         {
+          sf2000_retained_mark("nuttx-storage-manual-cluster",
+                               SF2000_RETAINED_KIND_BOOT, cluster);
           sf2000_retained_mark("nuttx-storage-manual-next",
                                SF2000_RETAINED_KIND_BOOT,
                                (sf2000_u32)result);
@@ -1546,11 +1965,28 @@ int sf2000_storage_list_directory(const char *path,
           ((sf2000_u32)fs->id << 16));
         sf2000_retained_mark("nuttx-storage-test-probe",
                              SF2000_RETAINED_KIND_BOOT, probe_status);
+        sf2000_retained_mark("nuttx-storage-test-manual",
+                             SF2000_RETAINED_KIND_BOOT,
+                             (probe_status & 2u) != 0u ? 1u : 0u);
         sf2000_retained_mark("nuttx-storage-test-stress",
                              SF2000_RETAINED_KIND_BOOT, stress_passes);
         sf2000_retained_mark("nuttx-storage-test-unique",
                              SF2000_RETAINED_KIND_BOOT, unique_reads);
+#ifdef SF2000_NUTTX_STORAGE_NATIVE
+        sf2000_retained_mark("nuttx-storage-backend",
+                             SF2000_RETAINED_KIND_BOOT, 1u);
+#else
+        sf2000_retained_mark("nuttx-storage-backend",
+                             SF2000_RETAINED_KIND_BOOT, 0u);
+#endif
       }
+#endif
+#ifdef SF2000_NUTTX_STORAGE_NATIVE
+    sf2000_retained_mark("nuttx-storage-backend",
+                         SF2000_RETAINED_KIND_BOOT, 1u);
+#else
+    sf2000_retained_mark("nuttx-storage-backend",
+                         SF2000_RETAINED_KIND_BOOT, 0u);
 #endif
     sf2000_retained_mark("nuttx-explorer-directory",
                          SF2000_RETAINED_KIND_BOOT,

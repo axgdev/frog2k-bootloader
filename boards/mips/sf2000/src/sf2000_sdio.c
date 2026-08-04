@@ -3,17 +3,18 @@
 /*
  * Bounded, source-owned HC15xx SD read path.
  *
- * The stock loader has already enumerated and selected the card.  Reusing
- * that electrical/card state is useful, but calling its HCRTOS disk layer is
- * not: that layer can wait forever on private callback state after NuttX has
- * taken over interrupts.  This file owns only the post-enumeration CMD17 DMA
- * transaction and gives every wait a finite outcome.
+ * The legacy backend below reuses the stock loader's enumerated card state,
+ * but does not call its HCRTOS disk layer: that layer can wait forever on
+ * private callback state after NuttX has taken over interrupts.  The native
+ * backend above owns the complete card-identification and bounded DMA state
+ * machine.  Both paths expose the same read-only sector API.
  */
 
 #include "sf2000_sdio.h"
 
 #include <errno.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <nuttx/arch.h>
 #include <nuttx/cache.h>
@@ -32,6 +33,500 @@
     CONFIG_MIPS32_DLINE_SIZE != 16 || CONFIG_MIPS32_DCACHE_SIZE != 32768
 #  error "HC15xx SDIO DMA requires the fixed 32 KiB/16-byte D-cache contract"
 #endif
+
+#if defined(SF2000_NUTTX_STORAGE_NATIVE)
+
+/*
+ * Native HC15xx host implementation.
+ *
+ * This is intentionally a read-only MMC state machine rather than a copy of
+ * the HCRTOS block layer.  It owns the SoC clock/pad/reset contract, performs
+ * the normal SD identification sequence, and exposes bounded CMD17/CMD18
+ * reads.  The FAT parser above it remains independent of both HCRTOS and
+ * NuttX's optional filesystem stack.
+ */
+
+#define SF2000_SDIO_NATIVE_SECTOR       512u
+#define SF2000_SDIO_NATIVE_INPUT_CLOCK 198000000u
+#define SF2000_SDIO_NATIVE_MAX_CLOCK   25000000u
+#define SF2000_SDIO_NATIVE_INIT_CLOCK  400000u
+#define SF2000_SDIO_NATIVE_TIMEOUT     200000u
+#define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
+#define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
+#define SF2000_SDIO_NATIVE_DMA_ENABLE  0x20u
+#define SF2000_SDIO_NATIVE_DMA_START   0x01u
+#define SF2000_SDIO_NATIVE_DMA_DONE    0x40u
+#define SF2000_SDIO_NATIVE_DMA_ERROR   0x80u
+#define SF2000_SDIO_NATIVE_PHYS_MASK   0x1fffffffu
+
+enum sf2000_sdio_native_response
+{
+  SF2000_SDIO_NATIVE_NO_RESPONSE,
+  SF2000_SDIO_NATIVE_R1,
+  SF2000_SDIO_NATIVE_R2,
+  SF2000_SDIO_NATIVE_R3,
+  SF2000_SDIO_NATIVE_R6,
+  SF2000_SDIO_NATIVE_R7
+};
+
+struct sf2000_sdio_native_state
+{
+  uint8_t ready;
+  uint8_t high_capacity;
+  uint8_t bus_width;
+  uint16_t rca;
+  uint16_t divider;
+};
+
+static struct sf2000_sdio_native_state g_sf2000_sdio_native;
+static uint32_t g_sf2000_sdio_native_commands;
+static uint32_t g_sf2000_sdio_native_reads;
+static uint32_t g_sf2000_sdio_native_waits;
+
+static void sf2000_sdio_native_mark(const char *name, uint32_t value)
+{
+  sf2000_retained_mark(name, SF2000_RETAINED_KIND_BOOT, value);
+}
+
+static void sf2000_sdio_native_update32(uint32_t address, uint32_t clear,
+                                        uint32_t set)
+{
+  uint32_t value = SF2000_REG32(address);
+
+  value &= ~clear;
+  value |= set;
+  SF2000_REG32(address) = value;
+}
+
+static void sf2000_sdio_native_host_reset(unsigned int delay_us)
+{
+  uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
+
+  SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset | SF2000_SDIO_RESET_BIT;
+  up_udelay(delay_us);
+  SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset & ~SF2000_SDIO_RESET_BIT;
+  up_udelay(delay_us);
+  SF2000_REG8(SF2000_SDIO_PIO_CTRL) = 0u;
+  SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = SF2000_SDIO_NATIVE_DMA_ENABLE;
+}
+
+static void sf2000_sdio_native_prepare_soc(void)
+{
+  unsigned int pin;
+
+  sf2000_sdio_native_mark("native-sdio-soc-before",
+                          SF2000_REG32(SF2000_SDIO_SYS_SFCLK));
+  for (pin = 16u; pin <= 21u; pin++)
+    SF2000_REG8(SF2000_SDIO_SYS_PINMUX + pin) = 4u;
+  SF2000_REG8(SF2000_SDIO_SYS_PINMUX + 22u) = 0u;
+  sf2000_sdio_native_update32(SF2000_SDIO_SYS_GATE0,
+                               1u << SF2000_SDIO_SYS_GATE_BIT, 0u);
+  sf2000_sdio_native_update32(SF2000_SDIO_SYS_SFCLK,
+                               SF2000_SDIO_SYS_CLK_MASK,
+                               SF2000_SDIO_SYS_CLK_198 |
+                               (1u << SF2000_SDIO_SYS_GATE_BIT));
+  sf2000_sdio_native_update32(SF2000_SDIO_SYS_MISC, 0u,
+                               (1u << 18) | (1u << 19));
+  sf2000_sdio_native_update32(SF2000_SDIO_SYS_IOVOLT, 3u << 24,
+                               1u << 24);
+  sf2000_sdio_native_host_reset(5u);
+  sf2000_sdio_native_mark("native-sdio-soc-ready",
+                          SF2000_REG32(SF2000_SDIO_SYS_SFCLK));
+}
+
+static void sf2000_sdio_native_set_clock(uint32_t requested)
+{
+  uint32_t divider = 0u;
+  uint32_t actual = 0u;
+
+  if (requested != 0u)
+    {
+      uint32_t denominator;
+
+      if (requested > SF2000_SDIO_NATIVE_MAX_CLOCK)
+        requested = SF2000_SDIO_NATIVE_MAX_CLOCK;
+      denominator = requested * 2u;
+      divider = (SF2000_SDIO_NATIVE_INPUT_CLOCK - 1u +
+                 denominator - 1u) / denominator + 1u;
+      if (divider > 0xffffu)
+        divider = 0xffffu;
+      denominator = (divider - 1u) * 2u;
+      actual = (SF2000_SDIO_NATIVE_INPUT_CLOCK - 1u + denominator - 1u) /
+               denominator;
+    }
+
+  SF2000_REG8(SF2000_SDIO_BASE + 0x03u) = (uint8_t)divider;
+  SF2000_REG8(SF2000_SDIO_CLKDIV_HI) = (uint8_t)(divider >> 8);
+  g_sf2000_sdio_native.divider = (uint16_t)divider;
+  sf2000_sdio_native_mark("native-sdio-clock", actual);
+}
+
+static void sf2000_sdio_native_set_bus(unsigned int width)
+{
+  uint8_t value = SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u;
+
+  if (width == 4u)
+    value |= 0x08u;
+  else
+    {
+      width = 1u;
+      value |= 0x04u;
+    }
+  SF2000_REG8(SF2000_SDIO_BUS_WIDTH) = value;
+  g_sf2000_sdio_native.bus_width = (uint8_t)width;
+  sf2000_sdio_native_mark("native-sdio-bus", value);
+}
+
+static void sf2000_sdio_native_clear_pending(void)
+{
+  uint8_t irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
+
+  /* 0x30 is shared by DMA control and write-to-acknowledge status.  The
+   * Linux/vendor implementation acknowledges only terminal bits before
+   * arming a new transfer; writing the whole value here can cancel DMA. */
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+}
+
+static uint8_t sf2000_sdio_native_command_control(
+  enum sf2000_sdio_native_response response, int data_read)
+{
+  uint8_t value = data_read ? 0x08u : 0u;
+
+  if (response == SF2000_SDIO_NATIVE_NO_RESPONSE)
+    {
+      if (!data_read)
+        value |= 0x04u;
+    }
+  else if (response == SF2000_SDIO_NATIVE_R2)
+    value |= 0x20u;
+  else if (response == SF2000_SDIO_NATIVE_R6 ||
+           response == SF2000_SDIO_NATIVE_R7)
+    value |= 0x40u;
+  else
+    value |= 0x10u;
+  return value;
+}
+
+static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
+                                   enum sf2000_sdio_native_response response,
+                                   uint8_t *irq_out, uint8_t *status_out)
+{
+  uint8_t irq = 0u;
+  uint8_t status = 0u;
+  uint8_t command = 0u;
+  uint8_t normalized = 0u;
+  unsigned int poll;
+  int result = -ETIMEDOUT;
+
+  for (poll = 0u; poll < SF2000_SDIO_NATIVE_TIMEOUT; poll++)
+    {
+      irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
+      command = SF2000_REG8(SF2000_SDIO_RESP_CTRL);
+      if ((irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u ||
+          (response == SF2000_SDIO_NATIVE_NO_RESPONSE &&
+           (command & 1u) == 0u))
+        {
+          result = 0;
+          break;
+        }
+      if ((irq & SF2000_SDIO_NATIVE_DMA_ERROR) != 0u)
+        {
+          result = -EIO;
+          break;
+        }
+      up_udelay(1u);
+    }
+
+  status = SF2000_REG8(SF2000_SDIO_STATUS);
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq;
+  if (status != 0xe4u)
+    {
+      if ((status & 0x01u) != 0u)
+        normalized |= 0x01u;
+      if ((status & 0x02u) != 0u)
+        normalized |= 0x02u;
+      if ((status & 0x08u) != 0u)
+        normalized |= 0x04u;
+      if ((status & 0x10u) != 0u)
+        normalized |= 0x08u;
+      if ((status & 0x40u) != 0u)
+        normalized |= 0x10u;
+      if ((status & 0x04u) != 0u)
+        normalized |= 0x20u;
+      if ((status & 0x20u) != 0u)
+        normalized |= 0x40u;
+      if ((status & 0x80u) != 0u)
+        normalized |= 0x80u;
+    }
+  if (normalized != 0u && result == 0)
+    result = (normalized & 0x01u) != 0u ? -EILSEQ : -ETIMEDOUT;
+
+  /* Keep the retained journal useful after a directory stress run.  The
+   * command counter covers only the card-identification commands; using it
+   * as the trace limit would log every data transfer forever. */
+  if (g_sf2000_sdio_native_waits < 24u || result != 0)
+    {
+      sf2000_sdio_native_mark("native-sdio-cmd", opcode);
+      sf2000_sdio_native_mark("native-sdio-cmdctl", command_control);
+      sf2000_sdio_native_mark("native-sdio-irq",
+                              (uint32_t)irq | ((uint32_t)status << 8));
+      sf2000_sdio_native_mark("native-sdio-wait", (uint32_t)(-result));
+    }
+  if (result != 0)
+    sf2000_sdio_native_mark("native-sdio-fail",
+                            (uint32_t)opcode | ((uint32_t)status << 8));
+  if (irq_out != NULL)
+    *irq_out = irq;
+  if (status_out != NULL)
+    *status_out = status;
+  g_sf2000_sdio_native_waits++;
+  return result;
+}
+
+static uint32_t sf2000_sdio_native_short_response(void)
+{
+  uint32_t first = SF2000_REG32(SF2000_SDIO_BASE + 0x10u);
+  uint32_t second = SF2000_REG32(SF2000_SDIO_BASE + 0x14u);
+
+  return (second << 24) | (first >> 8);
+}
+
+static int sf2000_sdio_native_command(
+  uint8_t opcode, uint32_t argument,
+  enum sf2000_sdio_native_response response, int data_read,
+  uint32_t *short_response)
+{
+  uint8_t command_control =
+    sf2000_sdio_native_command_control(response, data_read);
+  uint8_t command_index = 0x40u | (opcode & 0x3fu);
+  int result;
+
+  if (!data_read)
+    command_index |= 0x80u;
+  sf2000_sdio_native_clear_pending();
+  SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
+  SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
+  result = sf2000_sdio_native_wait(opcode, command_control, response,
+                                   NULL, NULL);
+  if (result == 0 && response != SF2000_SDIO_NATIVE_NO_RESPONSE &&
+      short_response != NULL)
+    *short_response = sf2000_sdio_native_short_response();
+  g_sf2000_sdio_native_commands++;
+  return result;
+}
+
+static int sf2000_sdio_native_card_init(void)
+{
+  uint32_t response = 0u;
+  unsigned int attempt;
+  int result;
+  int legacy = 0;
+
+  memset(&g_sf2000_sdio_native, 0, sizeof(g_sf2000_sdio_native));
+  sf2000_sdio_native_prepare_soc();
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+  sf2000_sdio_native_set_bus(1u);
+  result = sf2000_sdio_native_command(
+    0u, 0u, SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
+  if (result != 0)
+    return result;
+  result = sf2000_sdio_native_command(
+    8u, 0x1aau, SF2000_SDIO_NATIVE_R7, 0, &response);
+  if (result != 0)
+    {
+      legacy = 1;
+      sf2000_sdio_native_host_reset(20u);
+      sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+      sf2000_sdio_native_set_bus(1u);
+      result = sf2000_sdio_native_command(
+        0u, 0u, SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
+      if (result != 0)
+        return result;
+    }
+  else if ((response & 0xffu) != 0xaau)
+    return -EILSEQ;
+
+  for (attempt = 0u; attempt < 100u; attempt++)
+    {
+      result = sf2000_sdio_native_command(
+        55u, 0u, SF2000_SDIO_NATIVE_R1, 0, &response);
+      if (result != 0)
+        return result;
+      result = sf2000_sdio_native_command(
+        41u, legacy ? 0u : SF2000_SDIO_NATIVE_OCR,
+        SF2000_SDIO_NATIVE_R3, 0, &response);
+      if (result != 0)
+        return result;
+      if ((response & 0x80000000u) != 0u)
+        break;
+      up_udelay(1000u);
+    }
+  if (attempt == 100u)
+    return -ETIMEDOUT;
+  g_sf2000_sdio_native.high_capacity =
+    (response & 0x40000000u) != 0u;
+
+  result = sf2000_sdio_native_command(
+    2u, 0u, SF2000_SDIO_NATIVE_R2, 0, NULL);
+  if (result != 0)
+    return result;
+  result = sf2000_sdio_native_command(
+    3u, 0u, SF2000_SDIO_NATIVE_R6, 0, &response);
+  if (result != 0)
+    return result;
+  g_sf2000_sdio_native.rca = (uint16_t)(response >> 16);
+  if (g_sf2000_sdio_native.rca == 0u)
+    g_sf2000_sdio_native.rca = 1u;
+  result = sf2000_sdio_native_command(
+    9u, (uint32_t)g_sf2000_sdio_native.rca << 16,
+    SF2000_SDIO_NATIVE_R2, 0, NULL);
+  if (result != 0)
+    return result;
+  result = sf2000_sdio_native_command(
+    7u, (uint32_t)g_sf2000_sdio_native.rca << 16,
+    SF2000_SDIO_NATIVE_R1, 0, &response);
+  if (result != 0)
+    return result;
+  if (!g_sf2000_sdio_native.high_capacity)
+    {
+      result = sf2000_sdio_native_command(
+        16u, SF2000_SDIO_NATIVE_SECTOR, SF2000_SDIO_NATIVE_R1, 0,
+        &response);
+      if (result != 0)
+        return result;
+    }
+
+  /* Use the same 4-bit encoding as the Linux/vendor host after card select.
+   * If an old card rejects ACMD6, retain the already-working 1-bit mode. */
+  result = sf2000_sdio_native_command(
+    55u, (uint32_t)g_sf2000_sdio_native.rca << 16,
+    SF2000_SDIO_NATIVE_R1, 0, &response);
+  if (result == 0)
+    {
+      result = sf2000_sdio_native_command(
+        6u, 2u, SF2000_SDIO_NATIVE_R1, 0, &response);
+      if (result == 0)
+        sf2000_sdio_native_set_bus(4u);
+    }
+  if (result != 0)
+    sf2000_sdio_native_set_bus(1u);
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_MAX_CLOCK);
+  g_sf2000_sdio_native.ready = 1u;
+  sf2000_sdio_native_mark(
+    "native-sdio-ready", (uint32_t)g_sf2000_sdio_native.rca |
+    ((uint32_t)g_sf2000_sdio_native.high_capacity << 31) |
+    ((uint32_t)g_sf2000_sdio_native.bus_width << 24));
+  return 0;
+}
+
+static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
+                                       uint32_t count)
+{
+  uintptr_t start = (uintptr_t)buffer;
+  uint32_t physical = (uint32_t)(start & SF2000_SDIO_NATIVE_PHYS_MASK);
+  uint32_t argument = sector;
+  uint32_t length = count * SF2000_SDIO_NATIVE_SECTOR;
+  uint8_t opcode = count == 1u ? 17u : 18u;
+  uint8_t command_control = 0x18u;
+  uint8_t command_index = 0x40u | opcode;
+  uint8_t status = 0u;
+  uint32_t response = 0u;
+  int result;
+
+  if (!g_sf2000_sdio_native.high_capacity)
+    {
+      if (sector > 0x007fffffu)
+        return -EOVERFLOW;
+      argument = sector * SF2000_SDIO_NATIVE_SECTOR;
+    }
+  up_flush_dcache(start, start + length);
+  sf2000_sdio_native_clear_pending();
+  SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) = SF2000_SDIO_NATIVE_SECTOR;
+  SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) = (uint8_t)(count - 1u);
+  SF2000_REG8(SF2000_SDIO_COUNT_HI) = (uint8_t)((count - 1u) >> 8);
+  SF2000_REG32(SF2000_SDIO_DMA_RD_ADDR) = physical;
+  SF2000_REG32(SF2000_SDIO_DMA_RD_LEN) = length;
+  /* The source Linux/vendor host writes the DMA start as a 32-bit value. */
+  SF2000_REG32(SF2000_SDIO_DMA_CTRL) = SF2000_SDIO_NATIVE_DMA_START;
+  SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
+  SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
+  result = sf2000_sdio_native_wait(opcode, command_control,
+                                   SF2000_SDIO_NATIVE_R1, NULL, &status);
+  if (result == 0)
+    {
+      response = sf2000_sdio_native_short_response();
+      (void)response;
+      up_invalidate_dcache(start, start + length);
+    }
+  if (result == 0 && count > 1u)
+    result = sf2000_sdio_native_command(
+      12u, 0u, SF2000_SDIO_NATIVE_R1, 0, &response);
+  if (g_sf2000_sdio_native_reads < 12u || result != 0)
+    {
+      sf2000_sdio_native_mark("native-sdio-lba", sector);
+      sf2000_sdio_native_mark("native-sdio-blocks", count);
+      sf2000_sdio_native_mark("native-sdio-dma", physical);
+      sf2000_sdio_native_mark("native-sdio-sample0",
+                              *(const uint32_t *)(uintptr_t)buffer);
+      sf2000_sdio_native_mark("native-sdio-sample1",
+                              *((const uint32_t *)(uintptr_t)buffer + 1));
+      if (result != 0)
+        sf2000_sdio_native_mark("native-sdio-read-fail",
+                                sector | ((uint32_t)status << 24));
+    }
+  g_sf2000_sdio_native_reads++;
+  return result;
+}
+
+int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
+                     uint32_t count)
+{
+  uint8_t *destination = buffer;
+  uint32_t completed = 0u;
+
+  if (drive != 0u || buffer == NULL || count == 0u ||
+      ((uintptr_t)buffer & 31u) != 0u ||
+      ((uintptr_t)buffer & (SF2000_SDIO_NATIVE_SECTOR - 1u)) != 0u)
+    return -EINVAL;
+
+  while (completed < count)
+    {
+      uint32_t chunk = count - completed;
+      unsigned int attempt;
+
+      if (chunk > SF2000_SDIO_NATIVE_MAX_BLOCKS)
+        chunk = SF2000_SDIO_NATIVE_MAX_BLOCKS;
+      for (attempt = 0u; attempt < 2u; attempt++)
+        {
+          int result;
+
+          if (!g_sf2000_sdio_native.ready &&
+              sf2000_sdio_native_card_init() != 0)
+            {
+              g_sf2000_sdio_native.ready = 0u;
+              continue;
+            }
+          result = sf2000_sdio_native_transfer(
+            destination + completed * SF2000_SDIO_NATIVE_SECTOR,
+            sector + completed, chunk);
+          if (result == 0)
+            break;
+          sf2000_sdio_native_mark("native-sdio-reinit", (uint32_t)-result);
+          g_sf2000_sdio_native.ready = 0u;
+        }
+      if (attempt == 2u)
+        return -EIO;
+      completed += chunk;
+    }
+  return 0;
+}
+
+#else
 
 #define SF2000_SDIO_SECTOR_SIZE       512u
 /*
@@ -211,3 +706,5 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
     }
   return 0;
 }
+
+#endif

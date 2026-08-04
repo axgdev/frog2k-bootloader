@@ -69,6 +69,18 @@
 #define SF2000_SDIO_RESET_GATE  0x18800084u
 #define SF2000_SDIO_RESET_BIT   (1u << 18)
 
+/* System-side HC15xx SDIO ownership contract.  These are separate from the
+ * host window above: the native NuttX reader enables the clock, pads, voltage
+ * and reset state itself instead of inheriting the stock loader's state. */
+#define SF2000_SDIO_SYS_SFCLK    0x1880007cu
+#define SF2000_SDIO_SYS_MISC     0x18800094u
+#define SF2000_SDIO_SYS_IOVOLT   0x18800184u
+#define SF2000_SDIO_SYS_GATE0    0x18800060u
+#define SF2000_SDIO_SYS_PINMUX   0x188004a0u
+#define SF2000_SDIO_SYS_GATE_BIT 1u
+#define SF2000_SDIO_SYS_CLK_MASK (3u << 20)
+#define SF2000_SDIO_SYS_CLK_198  (3u << 20)
+
 /* HC15xx WDT0.  The stock loader and Linux port use the same counter and
  * configuration byte.  The counter advances at 27 MHz / 128 and a write to
  * COUNT while CONF is enabled reloads the watchdog. */

@@ -18,6 +18,8 @@ READELF := $(TOOLCHAIN)readelf
 OBJDUMP := $(TOOLCHAIN)objdump
 HOSTCC ?= cc
 JOBS ?= $(shell nproc)
+SF2000_NUTTX_STORAGE_NATIVE ?= 1
+SF2000_NUTTX_STORAGE_COMPARE ?= 0
 BUILD_DIR := $(PROJECT_DIR)/build
 SOURCE_COMMIT := $(shell git -C $(PROJECT_DIR) rev-parse --short=12 HEAD 2>/dev/null || printf '%s' unknown)
 SOURCE_DIRTY := $(shell if test -n "$$(git -C $(PROJECT_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
@@ -27,7 +29,8 @@ FRONTEND_COMMIT := $(shell git -C $(FRONTEND_DIR) rev-parse --short=12 HEAD 2>/d
 FRONTEND_DIRTY := $(shell if test -n "$$(git -C $(FRONTEND_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
 CORE_STAMP := none
 APP_STAMP := bootloader
-BUILD_ID ?= $(SOURCE_COMMIT)-$(APP_STAMP)-$(FRONTEND_COMMIT)-$(CORE_STAMP)$(SOURCE_DIRTY)$(FRONTEND_DIRTY)
+STORAGE_STAMP := $(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_NATIVE)),native,legacy)$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_COMPARE)),-compare,)
+BUILD_ID ?= $(SOURCE_COMMIT)-$(APP_STAMP)-$(FRONTEND_COMMIT)-$(CORE_STAMP)-$(STORAGE_STAMP)$(SOURCE_DIRTY)$(FRONTEND_DIRTY)
 BUILD_ID_FILE := $(BUILD_DIR)/nuttx-build-id
 BUILD_ID_HEADER := $(BUILD_DIR)/sf2000_build_id.h
 NUTTX_PROFILE_FILE := $(BUILD_DIR)/nuttx-build-profile
@@ -69,6 +72,10 @@ QEMU_STOCK_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-stock.sd.img
 QEMU_STOCK_CHAIN_LOG := $(BUILD_DIR)/qemu/nuttx-stock-chain.log
 QEMU_STOCK_CHAIN_CONSOLE := $(BUILD_DIR)/qemu/nuttx-stock-chain.console
 QEMU_STOCK_PARTITION_IMAGE := $(QEMU_STOCK_SD_IMAGE)@@1048576
+QEMU_STOCK_FS ?= fat32
+QEMU_STOCK_STALL_LBA ?= 6688
+QEMU_STOCK_STALL_LBA_HEX ?= 0x1a20
+QEMU_STOCK_BACKEND ?= 1
 QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
 LINUX_ASD ?= /root/sf2000_linux/build/sdcard/firmware/linux.asd
 LINUX_BIN ?= /root/sf2000_linux/build/sdcard/firmware/unifrog.bin
@@ -77,7 +84,8 @@ STOCK_ASD ?= /root/host-frogdev/universal/orig_firmware/bisrv_08_03.asd
 .PHONY: all config kernel raw loader asd sdcard-log sdcard-config \
 	sdcard-boot-config check elf-audit \
 	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
-	qemu-stock-chain-smoke qemu-boot-config-smoke \
+	qemu-stock-chain-smoke qemu-stock-chain-smoke-fat16 \
+	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
 	qemu-linux-handoff-smoke clean
 .PHONY: FORCE
 
@@ -112,7 +120,9 @@ kernel: config $(BUILD_ID_FILE)
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \
 		LIBRETRO_CORE_ARCHIVE= \
-		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) -j$(JOBS)
+		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) \
+		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
+		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) -j$(JOBS)
 
 raw: $(RAW_IMAGE)
 
@@ -201,7 +211,9 @@ $(QEMU_RAW_IMAGE): config $(BUILD_ID_FILE)
 	@printf '%s\n' qemu >$(NUTTX_PROFILE_FILE)
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \
-		LIBRETRO_CORE_ARCHIVE= SF2000_NUTTX_QEMU=1 -j$(JOBS)
+		LIBRETRO_CORE_ARCHIVE= SF2000_NUTTX_QEMU=1 \
+		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
+		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) -j$(JOBS)
 	@mkdir -p $(dir $@)
 	$(OBJCOPY) -O binary $(NUTTX_DIR)/nuttx $@
 
@@ -238,7 +250,9 @@ check: asd sdcard-log sdcard-config sdcard-boot-config
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
 		$(NUTTX_BUILD_ARGS) \
 		LIBRETRO_CORE_ARCHIVE= \
-		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) -j$(JOBS)
+		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) \
+		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
+		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) -j$(JOBS)
 	$(ASDPACK) --check $(ASD_IMAGE)
 	strings -a $(ASD_IMAGE) | grep -q 'loader build=$(BUILD_ID)'
 	strings -a $(ASD_IMAGE) | grep -q 'nuttx-build-$(BUILD_ID)'
@@ -361,7 +375,7 @@ qemu-stock-chain-smoke: FORCE
 	$(MAKE) -C $(NUTTX_DIR) clean
 	$(MAKE) SF2000_NUTTX_STORAGE_TEST=1 asd
 	@mkdir -p $(BUILD_DIR)/qemu
-	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
+	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) $(QEMU_STOCK_FS)
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-nuttx.cfg ::NUTTX.CFG
 	mmd -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::A7800
 	mmd -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::sf2000
@@ -369,7 +383,7 @@ qemu-stock-chain-smoke: FORCE
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-nuttx.cfg '::sf2000/NUTTX.CFG'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::A7800/Double Dragon (USA).bin'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
-	SF2000_SDIO_STALL_ONCE_LBA=0x1a20 \
+	SF2000_SDIO_STALL_ONCE_LBA=$(QEMU_STOCK_STALL_LBA_HEX) \
 		timeout 25s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -386,17 +400,26 @@ qemu-stock-chain-smoke: FORCE
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:\(USA\).bin' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:A7800' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00020003 name=nuttx-storage-test-mount' $(QEMU_STOCK_CHAIN_LOG)
+	grep -Eq 'value=0x[0-9a-f]{8} name=nuttx-storage-test-mount' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x0000000$(QEMU_STOCK_BACKEND) name=nuttx-storage-backend' \
+		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000003 name=nuttx-storage-test-probe' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000001 name=nuttx-storage-test-manual' \
+		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-open' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00800010 name=nuttx-sdio-cache-fixed' $(QEMU_STOCK_CHAIN_LOG)
+	if grep -q 'value=0x00800010 name=nuttx-sdio-cache-fixed' \
+		$(QEMU_STOCK_CHAIN_LOG); then :; \
+	elif grep -q 'name=native-sdio-dma' $(QEMU_STOCK_CHAIN_LOG); then :; \
+	else \
+		echo 'missing SDIO cache/DMA ownership marker' >&2; exit 1; \
+	fi
 	grep -Eq 'value=0x[0-9a-f]*[02468ace]00 name=nuttx-storage-sector-buffer' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000008 name=nuttx-storage-test-stress' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000100 name=nuttx-storage-test-unique' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'name=nuttx-sdio-timeout' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'name=nuttx-sdio-recovered' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'sdio injected one-shot stall lba=6688' $(QEMU_STOCK_CHAIN_LOG)
+	grep -Eq 'name=(nuttx-sdio-timeout|native-sdio-fail)' $(QEMU_STOCK_CHAIN_LOG)
+	grep -Eq 'name=(nuttx-sdio-recovered|native-sdio-reinit)' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'sdio injected one-shot stall lba=$(QEMU_STOCK_STALL_LBA)' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'SDIO host IP reset' $(QEMU_STOCK_CHAIN_CONSOLE)
 	! grep -q 'SDIO data command missing DMA mode' $(QEMU_STOCK_CHAIN_LOG)
 	! grep -q 'name=nuttx-storage-mount-call' $(QEMU_STOCK_CHAIN_LOG)
@@ -404,6 +427,17 @@ qemu-stock-chain-smoke: FORCE
 	! grep -q 'name=nuttx-storage-qemu' $(QEMU_STOCK_CHAIN_LOG)
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
 		$(QEMU_STOCK_CHAIN_LOG) $(QEMU_STOCK_CHAIN_CONSOLE)
+
+qemu-stock-chain-smoke-fat16: FORCE
+	$(MAKE) qemu-stock-chain-smoke \
+		QEMU_STOCK_FS=fat16 \
+		QEMU_STOCK_STALL_LBA=2209 \
+		QEMU_STOCK_STALL_LBA_HEX=0x8a1
+
+qemu-stock-chain-compare-smoke: FORCE
+	$(MAKE) qemu-stock-chain-smoke SF2000_NUTTX_STORAGE_COMPARE=1
+	grep -q 'value=0x00000001 name=nuttx-storage-compare' \
+		$(QEMU_STOCK_CHAIN_LOG)
 
 qemu-boot-config-smoke: FORCE
 	@test -x "$(QEMU_MKSD)" || \
