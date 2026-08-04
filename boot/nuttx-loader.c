@@ -49,6 +49,10 @@ typedef unsigned long uintptr;
 #define PROGRESS_NAME_LEN 32u
 #define HANDOFF_STORE_ADDR 0xa7f00000u
 #define HANDOFF_EXEC_ADDR 0xa7f00000u
+#define IMAGE_DIAG_MAGIC 0x494d4744u
+#define IMAGE_DIAG_LAST_FAILURE 8u
+#define IMAGE_DIAG_LAST_ATTEMPT 20u
+#define IMAGE_DIAG_SLOT_WORDS 12u
 /* The loader's BSS is overwritten when the embedded NuttX image is moved to
  * 0x80001000.  FatFs keeps a pointer to the object passed to f_mount, so the
  * mounted volume must live in retained high RAM for the whole NuttX session. */
@@ -426,6 +430,49 @@ static void bootlog_dump_raw_diag(void)
 		bootlog_hex(diag[i]);
 	}
 	bootlog_puts("\n");
+
+	/* The normal journal can wrap while a large ASD is being read.  These
+	 * fixed records retain the last failure and the last attempt independently
+	 * of that ring, so storage failures and post-handoff freezes remain
+	 * diagnosable after any number of retries. */
+	for (i = 0; i < 2u; i++) {
+		u32 base = i == 0u ? IMAGE_DIAG_LAST_FAILURE : IMAGE_DIAG_LAST_ATTEMPT;
+		const char *label = i == 0u ? "last-failure" : "last-attempt";
+		u32 magic = ((volatile u32 *)RAW_DIAG_ADDR)[base];
+		volatile u32 *record = ((volatile u32 *)RAW_DIAG_ADDR) + base;
+
+		bootlog_puts("image diag ");
+		bootlog_puts(label);
+		bootlog_puts(" magic=");
+		bootlog_hex(magic);
+		if (magic != IMAGE_DIAG_MAGIC) {
+			bootlog_puts(" invalid\n");
+			continue;
+		}
+		bootlog_puts(" attempt=");
+		bootlog_hex(record[1]);
+		bootlog_puts(" path_hash=");
+		bootlog_hex(record[2]);
+		bootlog_puts(" mode=");
+		bootlog_hex(record[3]);
+		bootlog_puts(" phase=");
+		bootlog_hex(record[4]);
+		bootlog_puts(" value=");
+		bootlog_hex(record[5]);
+		bootlog_puts(" detail=");
+		bootlog_hex(record[6]);
+		bootlog_puts(" file_size=");
+		bootlog_hex(record[7]);
+		bootlog_puts(" prefix=");
+		bootlog_hex(record[8]);
+		bootlog_puts(" payload=");
+		bootlog_hex(record[9]);
+		bootlog_puts(" destination=");
+		bootlog_hex(record[10]);
+		bootlog_puts(" vendor_gp=");
+		bootlog_hex(record[11]);
+		bootlog_puts("\n");
+	}
 
 	diag = (volatile u32 *)HANDOFF_DIAG_ADDR;
 	bootlog_puts("handoff diag addr=");

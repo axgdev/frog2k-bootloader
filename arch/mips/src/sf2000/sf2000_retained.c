@@ -8,6 +8,15 @@
 static volatile struct sf2000_retained_log * const g_retained =
   (volatile struct sf2000_retained_log *)SF2000_RETAINED_ADDR;
 
+static uint32_t g_image_diag_base;
+static uint32_t g_image_diag_attempt;
+static int g_image_diag_active;
+
+static volatile uint32_t *sf2000_raw_diag(void)
+{
+  return (volatile uint32_t *)SF2000_RETAINED_RAW_ADDR;
+}
+
 static void sf2000_copy_name(volatile char *destination,
                              const char *source)
 {
@@ -103,11 +112,110 @@ void sf2000_retained_mark(const char *name, uint32_t kind, uint32_t value)
 
 void sf2000_retained_raw_mark(uint32_t stage, uint32_t value)
 {
-  volatile uint32_t *raw =
-    (volatile uint32_t *)SF2000_RETAINED_RAW_ADDR;
+  volatile uint32_t *raw = sf2000_raw_diag();
 
   raw[3] = stage;
   raw[4] = value;
   raw[5] = g_retained->seq;
   raw[6] = g_retained->write_index;
+}
+
+void sf2000_retained_image_begin(uint32_t path_hash, uint32_t mode,
+                                 uint32_t capacity, uint32_t vendor_gp)
+{
+  volatile uint32_t *raw = sf2000_raw_diag();
+  uint32_t previous = 0u;
+  uint32_t attempt;
+  uint32_t base = SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT;
+
+  if (raw[SF2000_RETAINED_IMAGE_DIAG_LAST_FAILURE] ==
+      SF2000_RETAINED_IMAGE_DIAG_MAGIC)
+    {
+      previous = raw[SF2000_RETAINED_IMAGE_DIAG_LAST_FAILURE + 1u];
+    }
+  if (raw[SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT] ==
+      SF2000_RETAINED_IMAGE_DIAG_MAGIC &&
+      raw[SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT + 1u] > previous)
+    {
+      previous = raw[SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT + 1u];
+    }
+
+  attempt = previous + 1u;
+  g_image_diag_base = base;
+  g_image_diag_attempt = attempt;
+  g_image_diag_active = 1;
+
+  /* Invalidate the slot before publishing its new header.  A power loss in
+   * the middle of this update leaves the previous slot usable. */
+  raw[base] = 0u;
+  raw[base + 1u] = attempt;
+  raw[base + 2u] = path_hash;
+  raw[base + 3u] = mode;
+  raw[base + 4u] = SF2000_RETAINED_IMAGE_PHASE_BEGIN;
+  raw[base + 5u] = 0u;
+  raw[base + 6u] = 0u;
+  raw[base + 7u] = 0u;
+  raw[base + 8u] = 0u;
+  raw[base + 9u] = 0u;
+  raw[base + 10u] = 0u;
+  raw[base + 11u] = vendor_gp;
+  __asm__ volatile("" : : : "memory");
+  raw[base] = SF2000_RETAINED_IMAGE_DIAG_MAGIC;
+}
+
+void sf2000_retained_image_event(uint32_t phase, uint32_t value,
+                                 uint32_t detail)
+{
+  volatile uint32_t *raw;
+  uint32_t failure;
+  uint32_t i;
+
+  if (!g_image_diag_active)
+    {
+      return;
+    }
+
+  raw = sf2000_raw_diag();
+  raw[g_image_diag_base + 4u] = phase;
+  raw[g_image_diag_base + 5u] = value;
+  raw[g_image_diag_base + 6u] = detail;
+  raw[g_image_diag_base + 1u] = g_image_diag_attempt;
+
+  /* Preserve the complete current record at the first error boundary.  The
+   * normal journal can wrap during a multi-megabyte read and later attempts
+   * must not destroy the evidence needed to explain that read failure. */
+  if (phase == SF2000_RETAINED_IMAGE_PHASE_READ_FAIL ||
+      phase == SF2000_RETAINED_IMAGE_PHASE_ERROR)
+    {
+      failure = SF2000_RETAINED_IMAGE_DIAG_LAST_FAILURE;
+      raw[failure] = 0u;
+      for (i = 1u; i < SF2000_RETAINED_IMAGE_DIAG_SLOT_WORDS; i++)
+        {
+          raw[failure + i] = raw[g_image_diag_base + i];
+        }
+      __asm__ volatile ("" : : : "memory");
+      raw[failure] = SF2000_RETAINED_IMAGE_DIAG_MAGIC;
+    }
+}
+
+void sf2000_retained_image_file(uint32_t file_size, uint32_t prefix,
+                                uint32_t payload_size, uint32_t destination)
+{
+  volatile uint32_t *raw;
+
+  if (!g_image_diag_active)
+    {
+      return;
+    }
+
+  raw = sf2000_raw_diag();
+  raw[g_image_diag_base + 7u] = file_size;
+  raw[g_image_diag_base + 8u] = prefix;
+  raw[g_image_diag_base + 9u] = payload_size;
+  raw[g_image_diag_base + 10u] = destination;
+}
+
+void sf2000_retained_image_end(void)
+{
+  g_image_diag_active = 0;
 }

@@ -130,8 +130,10 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
 	sw	$t7, 0x50($t6)
-	/* Retain the CPU state inherited from NuttX.  The target entry must not
-	 * inherit a half-serviced exception or an enabled interrupt source. */
+	/* Retain the CPU state inherited from NuttX.  Stock ASD images enter
+	 * through the vendor warm-boot ABI and must receive that state unchanged;
+	 * generic Linux/NuttX images get the deterministic state and retained
+	 * exception vectors used by the direct-entry contract below. */
 	mfc0	$t7, $12
 	sw	$t7, 0x88($t6)
 	mfc0	$t7, $13
@@ -140,6 +142,10 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x90($t6)
 	mfc0	$t7, $8
 	sw	$t7, 0x94($t6)
+	li	$t0, 0xa6820000
+	lw	$s4, 0xd8($t0)
+	bne	$s4, $zero, 10f
+	nop
 	mtc0	$zero, $12
 	nop
 	nop
@@ -183,6 +189,14 @@ sf2000_boot_handoff_start:
 	li	$t6, 0xa6820000
 	li	$t7, 0x56454354	/* VECT: retained exception vectors installed */
 	sw	$t7, 0x9c($t6)
+	10:
+	li	$t6, 0xa6820000
+	li	$t7, 0x53544b50	/* STKP: stock state preserved */
+	bne	$s4, $zero, 11f
+	nop
+	li	$t7, 0x53544b47	/* STKG: generic state normalized */
+	11:
+	sw	$t7, 0xe8($t6)
 	/* The ROM routine is a data-cache writeback helper.  A resident NuttX
 	 * image has already executed from the low KSEG0 addresses which the
 	 * selected image is about to reuse, so a D-cache flush alone is not a

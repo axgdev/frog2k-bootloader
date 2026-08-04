@@ -562,6 +562,10 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'vendor_state=restored' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'mode=generic' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'image diagnostic .*phase=12' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff target entry reached marker=LINX' \
@@ -596,6 +600,10 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'vendor_state=restored' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'mode=generic' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'image diagnostic .*phase=12' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff target entry reached marker=LINX' \
@@ -625,6 +633,10 @@ qemu-linux-handoff-smoke: FORCE
 	grep -q 'icache=clean' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'vendor_state=restored' \
+		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
+	grep -q 'mode=stock' \
+		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
+	grep -q 'image diagnostic .*phase=12' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'sf2000: pc-landmark create_main_task' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console

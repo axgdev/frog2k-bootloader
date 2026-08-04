@@ -57,6 +57,14 @@
 #define SF2000_BOOT_VENDOR_FATFS_BACKUP_ADDR 0xa6824000u
 #define SF2000_BOOT_VENDOR_FATFS_BYTES 588u
 #define SF2000_BOOT_CACHE_FLUSH_ADDR 0x810032f4u
+#define SF2000_BOOT_HANDOFF_DIAG_ADDR 0xa6820000u
+#define SF2000_BOOT_HANDOFF_MODE_OFFSET 0xd8u
+#define SF2000_BOOT_HANDOFF_ENTRY0_OFFSET 0xdcu
+#define SF2000_BOOT_HANDOFF_ENTRY1_OFFSET 0xe0u
+#define SF2000_BOOT_HANDOFF_PATH_OFFSET 0xe4u
+#define SF2000_BOOT_HANDOFF_MODE_GENERIC 0u
+#define SF2000_BOOT_HANDOFF_MODE_STOCK 1u
+#define SF2000_BOOT_STOCK_ENTRY_WORD 0x40088000u
 
 #define SF2000_BOOT_KEY(id) (1u << (id))
 #define SF2000_BOOT_DIRECTION_MASK \
@@ -624,6 +632,12 @@ static int sf2000_boot_image(const char *path, int is_asd)
   const uint8_t *source;
   uint32_t destination;
   uint32_t vendor_gp;
+  uint32_t handoff_mode = SF2000_BOOT_HANDOFF_MODE_GENERIC;
+  uint32_t entry0 = 0u;
+  uint32_t entry1 = 0u;
+  int read_result;
+  volatile uint32_t *handoff_diag =
+    (volatile uint32_t *)(uintptr_t)SF2000_BOOT_HANDOFF_DIAG_ADDR;
   size_t handoff_size = (size_t)(sf2000_boot_handoff_end -
                                  sf2000_boot_handoff_start);
   sf2000_boot_handoff_fn handoff;
@@ -634,11 +648,19 @@ static int sf2000_boot_image(const char *path, int is_asd)
    * return image data instead of the stock loader's $gp. */
   vendor_gp = *(volatile const uint32_t *)(uintptr_t)
     SF2000_BOOT_VENDOR_GP_ADDR;
+  sf2000_retained_image_begin(sf2000_storage_path_hash(path),
+                              is_asd ? 1u : 2u,
+                              SF2000_BOOT_STAGE_BYTES, vendor_gp);
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_VENDOR_GP,
+                              vendor_gp, 0u);
   if ((vendor_gp & 0xe0000000u) != 0x80000000u)
     {
       strcpy(g_boot_status, "Vendor boot ABI unavailable");
       sf2000_retained_mark("bootloader-vendor-gp-invalid",
                            SF2000_RETAINED_KIND_BOOT, vendor_gp);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  vendor_gp, 1u);
+      sf2000_retained_image_end();
       return -1;
     }
   sf2000_retained_mark("bootloader-vendor-gp",
@@ -647,8 +669,12 @@ static int sf2000_boot_image(const char *path, int is_asd)
 
   sf2000_retained_mark("bootloader-image-open", SF2000_RETAINED_KIND_BOOT,
                        is_asd ? 1u : 2u);
-  if (sf2000_storage_read_file(path, stage, SF2000_BOOT_STAGE_BYTES,
-                               &file_size) != 0 || file_size == 0u)
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_STORAGE_START,
+                              is_asd ? 1u : 2u,
+                              SF2000_BOOT_STAGE_BYTES);
+  read_result = sf2000_storage_read_file(path, stage, SF2000_BOOT_STAGE_BYTES,
+                                         &file_size);
+  if (read_result != 0 || file_size == 0u)
     {
       strcpy(g_boot_status, "Image read failed");
       sf2000_boot_restore_vendor_state(vendor_gp);
@@ -659,9 +685,21 @@ static int sf2000_boot_image(const char *path, int is_asd)
                            SF2000_RETAINED_KIND_BOOT, 1u);
       sf2000_retained_mark("bootloader-image-read-fail",
                            SF2000_RETAINED_KIND_BOOT, 0u);
+      /* A native-reader failure has already published its exact phase,
+       * sector/cluster, and SD/FAT detail.  Do not replace that durable
+       * record with the less useful boot-level error.  Only synthesize an
+       * error when the reader returned success for an empty file. */
+      if (read_result == 0)
+        {
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                      (uint32_t)file_size, 1u);
+        }
+      sf2000_retained_image_end();
       return -1;
     }
 
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_READ_OK,
+                              (uint32_t)file_size, 0u);
   sf2000_retained_mark("bootloader-image-size", SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)file_size);
   sf2000_retained_raw_mark(0x67u, (uint32_t)file_size);
@@ -688,6 +726,9 @@ static int sf2000_boot_image(const char *path, int is_asd)
           sf2000_retained_mark("bootloader-asd-too-small",
                                SF2000_RETAINED_KIND_BOOT,
                                (uint32_t)file_size);
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                      (uint32_t)file_size, 2u);
+          sf2000_retained_image_end();
           return -1;
         }
       payload_size = file_size - SF2000_BOOT_ASD_HEADER;
@@ -700,6 +741,16 @@ static int sf2000_boot_image(const char *path, int is_asd)
        * cards and was not part of the family handoff ABI. */
       source += SF2000_BOOT_ASD_HEADER;
       destination = SF2000_BOOT_ASD_DEST;
+      if (payload_size > SF2000_BOOT_ASD_ENTRY_OFFSET)
+        {
+          entry0 = sf2000_boot_le32(source + SF2000_BOOT_ASD_ENTRY_OFFSET);
+          entry1 = sf2000_boot_le32(source + SF2000_BOOT_ASD_ENTRY_OFFSET +
+                                    sizeof(uint32_t));
+          if (entry0 == SF2000_BOOT_STOCK_ENTRY_WORD)
+            {
+              handoff_mode = SF2000_BOOT_HANDOFF_MODE_STOCK;
+            }
+        }
       sf2000_retained_mark("bootloader-asd-direct",
                            SF2000_RETAINED_KIND_BOOT,
                            (uint32_t)payload_size);
@@ -710,14 +761,34 @@ static int sf2000_boot_image(const char *path, int is_asd)
     {
       strcpy(g_boot_status, "Image is too small or too large");
       sf2000_boot_restore_vendor_state(vendor_gp);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  (uint32_t)payload_size, 3u);
+      sf2000_retained_image_end();
       return -1;
     }
   if (handoff_size == 0u || handoff_size > 0x1000u)
     {
       strcpy(g_boot_status, "Handoff unavailable");
       sf2000_boot_restore_vendor_state(vendor_gp);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  (uint32_t)handoff_size, 4u);
+      sf2000_retained_image_end();
       return -1;
     }
+
+  sf2000_retained_image_file((uint32_t)file_size,
+                             is_asd ? SF2000_BOOT_ASD_HEADER : 0u,
+                             (uint32_t)payload_size, destination);
+  handoff_diag[SF2000_BOOT_HANDOFF_MODE_OFFSET / sizeof(uint32_t)] =
+    handoff_mode;
+  handoff_diag[SF2000_BOOT_HANDOFF_ENTRY0_OFFSET / sizeof(uint32_t)] =
+    entry0;
+  handoff_diag[SF2000_BOOT_HANDOFF_ENTRY1_OFFSET / sizeof(uint32_t)] =
+    entry1;
+  handoff_diag[SF2000_BOOT_HANDOFF_PATH_OFFSET / sizeof(uint32_t)] =
+    sf2000_storage_path_hash(path);
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_HANDOFF_READY,
+                              handoff_mode, entry0);
 
   memcpy((void *)(uintptr_t)SF2000_BOOT_HANDOFF_ADDR,
          sf2000_boot_handoff_start, handoff_size);

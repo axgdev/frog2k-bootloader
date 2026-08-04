@@ -26,6 +26,31 @@
 #define SF2000_RETAINED_NAME_LEN   32u
 #define SF2000_RETAINED_KIND_BOOT  0x4e55u
 
+/* The normal retained journal is intentionally high-volume and can wrap
+ * while a large ASD is being read.  Keep a durable last-failure record and a
+ * last-attempt record in the raw diagnostic block.  The failure record is not
+ * overwritten by successful retries, which is important when a failed Linux
+ * image is followed by several stock-OS attempts.  Each record contains 12
+ * words. */
+#define SF2000_RETAINED_IMAGE_DIAG_MAGIC 0x494d4744u
+#define SF2000_RETAINED_IMAGE_DIAG_LAST_FAILURE 8u
+#define SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT 20u
+#define SF2000_RETAINED_IMAGE_DIAG_SLOT_WORDS 12u
+
+#define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
+#define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
+#define SF2000_RETAINED_IMAGE_PHASE_MOUNT          3u
+#define SF2000_RETAINED_IMAGE_PHASE_RESOLVE        4u
+#define SF2000_RETAINED_IMAGE_PHASE_SIZE           5u
+#define SF2000_RETAINED_IMAGE_PHASE_READ_BEGIN     6u
+#define SF2000_RETAINED_IMAGE_PHASE_READ_DONE      7u
+#define SF2000_RETAINED_IMAGE_PHASE_FAT_NEXT       8u
+#define SF2000_RETAINED_IMAGE_PHASE_READ_FAIL      9u
+#define SF2000_RETAINED_IMAGE_PHASE_ERROR         10u
+#define SF2000_RETAINED_IMAGE_PHASE_READ_OK        11u
+#define SF2000_RETAINED_IMAGE_PHASE_HANDOFF_READY 12u
+#define SF2000_RETAINED_IMAGE_PHASE_VENDOR_GP     13u
+
 struct sf2000_retained_entry
 {
   uint32_t seq;
@@ -56,5 +81,12 @@ _Static_assert(sizeof(struct sf2000_retained_log) == 49184,
 void sf2000_retained_init(void);
 void sf2000_retained_mark(const char *name, uint32_t kind, uint32_t value);
 void sf2000_retained_raw_mark(uint32_t stage, uint32_t value);
+void sf2000_retained_image_begin(uint32_t path_hash, uint32_t mode,
+                                 uint32_t capacity, uint32_t vendor_gp);
+void sf2000_retained_image_event(uint32_t phase, uint32_t value,
+                                 uint32_t detail);
+void sf2000_retained_image_file(uint32_t file_size, uint32_t prefix,
+                                uint32_t payload_size, uint32_t destination);
+void sf2000_retained_image_end(void);
 
 #endif

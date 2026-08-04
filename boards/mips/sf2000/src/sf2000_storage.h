@@ -22,6 +22,8 @@ struct sf2000_storage_entry
 int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size);
 
+unsigned int sf2000_storage_path_hash(const char *path);
+
 /* Enumerate a directory using the volume's VFAT entries.  Names are returned
  * in their long-name form when present; the short entry is only used for a
  * genuinely short-name-only file.  The path must use the OS-facing mount

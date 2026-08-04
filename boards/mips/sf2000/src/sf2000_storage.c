@@ -30,6 +30,18 @@ typedef unsigned short sf2000_u16;
 typedef unsigned int sf2000_u32;
 typedef unsigned long long sf2000_u64;
 
+sf2000_u32 sf2000_storage_path_hash(const char *path)
+{
+  sf2000_u32 hash = 2166136261u;
+
+  while (*path != '\0')
+    {
+      hash ^= (sf2000_u8)*path++;
+      hash *= 16777619u;
+    }
+  return hash;
+}
+
 /* These are the vendor FatFs objects used by the bootloader.  They are an
  * ABI, not a HCRTOS dependency; keeping the definition local makes the rest
  * of NuttX independent of the stock firmware implementation. */
@@ -546,18 +558,6 @@ static int sf2000_storage_snapshot_fs(
                        SF2000_RETAINED_KIND_BOOT, 0u);
   return 0;
 #endif
-}
-
-static sf2000_u32 sf2000_path_hash(const char *path)
-{
-  sf2000_u32 hash = 2166136261u;
-
-  while (*path != '\0')
-    {
-      hash ^= (sf2000_u8)*path++;
-      hash *= 16777619u;
-    }
-  return hash;
 }
 
 static char sf2000_hex_digit(unsigned int value)
@@ -1370,7 +1370,7 @@ static int sf2000_storage_resolve_directory(const struct sf2000_fatfs *fs,
   sf2000_mark_path("di", path);
   sf2000_retained_mark("nuttx-storage-dir-hash",
                        SF2000_RETAINED_KIND_BOOT,
-                       sf2000_path_hash(source));
+                       sf2000_storage_path_hash(source));
   while (*source != '\0')
     {
       const char *component = source;
@@ -1388,7 +1388,7 @@ static int sf2000_storage_resolve_directory(const struct sf2000_fatfs *fs,
       sf2000_retained_mark("nuttx-storage-dir-component",
                            SF2000_RETAINED_KIND_BOOT,
                            ((sf2000_u32)component_length << 24) |
-                           (sf2000_path_hash(component) & 0x00ffffffu));
+                           (sf2000_storage_path_hash(component) & 0x00ffffffu));
       if (component_length == 0u ||
           sf2000_storage_find_component(fs, current, root, component,
                                         component_length, short_name,
@@ -1776,7 +1776,10 @@ static int sf2000_storage_read_file_manual(const char *path,
                        (uint32_t)strlen(fat_path));
   sf2000_retained_mark("nuttx-storage-path-hash",
                        SF2000_RETAINED_KIND_BOOT,
-                       sf2000_path_hash(fat_path));
+                       sf2000_storage_path_hash(fat_path));
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_STORAGE_START,
+                              sf2000_storage_path_hash(fat_path),
+                              (sf2000_u32)strlen(fat_path));
   sf2000_retained_mark("nuttx-storage-fatfs",
                        SF2000_RETAINED_KIND_BOOT, SF2000_VENDOR_FATFS_ADDR);
   if (sf2000_storage_snapshot_fs(&fs) != 0)
@@ -1785,6 +1788,8 @@ static int sf2000_storage_read_file_manual(const char *path,
                            SF2000_RETAINED_KIND_BOOT, 0u);
       sf2000_retained_mark("nuttx-storage-manual-error-stage",
                            SF2000_RETAINED_KIND_BOOT, 2u);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  0u, 2u);
       return -1;
     }
   sf2000_retained_mark("nuttx-storage-mount-type",
@@ -1813,34 +1818,47 @@ static int sf2000_storage_read_file_manual(const char *path,
                        SF2000_RETAINED_KIND_BOOT, 1u);
   sf2000_retained_mark("nuttx-storage-manual-open",
                        SF2000_RETAINED_KIND_BOOT, 1u);
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_MOUNT,
+                              ((sf2000_u32)fs->fs_type << 24) | fs->pdrv,
+                              ((sf2000_u32)fs->id << 16) | fs->csize);
   result = sf2000_storage_resolve_file(fs, fat_path, &cluster, &file_size,
                                        &attribute, NULL, NULL);
   sf2000_retained_mark("nuttx-storage-manual-entry",
                        SF2000_RETAINED_KIND_BOOT,
                        (cluster & 0x00ffffffu) |
                        ((sf2000_u32)attribute << 24));
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_RESOLVE,
+                              cluster, (sf2000_u32)result);
   if (result != 0 || (attribute & SF2000_FAT_ATTR_DIRECTORY) != 0u)
     {
       sf2000_retained_mark("nuttx-storage-open",
                            SF2000_RETAINED_KIND_BOOT, 1u);
       sf2000_retained_mark("nuttx-storage-manual-error-stage",
                            SF2000_RETAINED_KIND_BOOT, 3u);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  cluster, 3u);
       return -1;
     }
   sf2000_retained_mark("nuttx-storage-manual-size",
                        SF2000_RETAINED_KIND_BOOT, file_size);
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_SIZE,
+                              file_size, cluster);
   if ((size_t)file_size > capacity)
     {
       sf2000_retained_mark("nuttx-storage-too-large",
                            SF2000_RETAINED_KIND_BOOT, file_size);
       sf2000_retained_mark("nuttx-storage-manual-error-stage",
                            SF2000_RETAINED_KIND_BOOT, 4u);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  file_size, 4u);
       return -1;
     }
   if (file_size == 0u)
     {
       sf2000_retained_mark("nuttx-storage-manual-ok",
                            SF2000_RETAINED_KIND_BOOT, 0u);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_READ_OK,
+                                  0u, 0u);
       return 0;
     }
   if (cluster < 2u || cluster >= fs->n_fatent || fs->csize == 0u)
@@ -1849,12 +1867,16 @@ static int sf2000_storage_read_file_manual(const char *path,
                            SF2000_RETAINED_KIND_BOOT, cluster);
       sf2000_retained_mark("nuttx-storage-manual-error-stage",
                            SF2000_RETAINED_KIND_BOOT, 5u);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  cluster, 5u);
       return -1;
     }
 
   bytes_per_cluster = (sf2000_u32)fs->csize * SF2000_STORAGE_SECTOR;
   if (bytes_per_cluster == 0u)
     {
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  0u, 6u);
       return -1;
     }
   cluster_count = (sf2000_u32)(((sf2000_u64)file_size +
@@ -1877,6 +1899,8 @@ static int sf2000_storage_read_file_manual(const char *path,
                                SF2000_RETAINED_KIND_BOOT, 5u);
           sf2000_retained_mark("nuttx-storage-manual-error-detail",
                                SF2000_RETAINED_KIND_BOOT, cluster);
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                      cluster, 5u);
           return -1;
         }
       for (sector_offset = 0u; sectors_remaining != 0u; )
@@ -1887,6 +1911,11 @@ static int sf2000_storage_read_file_manual(const char *path,
           sf2000_u64 sector = (sf2000_u64)fs->database +
             (sf2000_u64)(cluster - 2u) * fs->csize + sector_offset;
           sf2000_u32 bytes = sector_count * SF2000_STORAGE_SECTOR;
+
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_READ_BEGIN,
+                                      sector > 0xffffffffu ? 0xffffffffu :
+                                      (sf2000_u32)sector,
+                                      (sector_count << 24) | bytes);
 
           if (sector > 0xffffffffu ||
               sf2000_storage_read_file_sectors(fs, (sf2000_u32)sector,
@@ -1900,6 +1929,10 @@ static int sf2000_storage_read_file_manual(const char *path,
               sf2000_retained_mark("nuttx-storage-manual-error-detail",
                                    SF2000_RETAINED_KIND_BOOT,
                                    (sf2000_u32)sector);
+              sf2000_retained_image_event(
+                SF2000_RETAINED_IMAGE_PHASE_READ_FAIL,
+                sector > 0xffffffffu ? 0xffffffffu : (sf2000_u32)sector,
+                7u);
               return -1;
             }
           if (bytes > remaining)
@@ -1908,6 +1941,8 @@ static int sf2000_storage_read_file_manual(const char *path,
             }
           memcpy((sf2000_u8 *)destination + total,
                  sf2000_storage_file_buffer, bytes);
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_READ_DONE,
+                                      (sf2000_u32)sector, bytes);
           total += bytes;
           remaining -= bytes;
           sector_offset += sector_count;
@@ -1926,6 +1961,8 @@ static int sf2000_storage_read_file_manual(const char *path,
                            SF2000_RETAINED_KIND_BOOT, cluster);
       sf2000_retained_mark("nuttx-storage-manual-remaining",
                            SF2000_RETAINED_KIND_BOOT, remaining);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_FAT_NEXT,
+                                  cluster, remaining);
       result = sf2000_storage_fat_next(fs, cluster, &cluster, fat_sector);
       if (result != 0)
         {
@@ -1939,6 +1976,8 @@ static int sf2000_storage_read_file_manual(const char *path,
                                result == 1 ? 8u : 7u);
           sf2000_retained_mark("nuttx-storage-manual-error-detail",
                                SF2000_RETAINED_KIND_BOOT, cluster);
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                      cluster, (sf2000_u32)result);
           return -1;
         }
     }
@@ -1950,6 +1989,8 @@ static int sf2000_storage_read_file_manual(const char *path,
                            SF2000_RETAINED_KIND_BOOT, 8u);
       sf2000_retained_mark("nuttx-storage-manual-error-detail",
                            SF2000_RETAINED_KIND_BOOT, remaining);
+      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                  remaining, 8u);
       return -1;
     }
   if (size != NULL)
@@ -1958,6 +1999,8 @@ static int sf2000_storage_read_file_manual(const char *path,
     }
   sf2000_retained_mark("nuttx-storage-manual-ok",
                        SF2000_RETAINED_KIND_BOOT, (uint32_t)total);
+  sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_READ_OK,
+                              (sf2000_u32)total, 0u);
   return 0;
 #endif
 }
@@ -2034,7 +2077,7 @@ int sf2000_storage_list_directory(const char *path,
       {
         sf2000_retained_mark("nuttx-storage-dir-failed",
                              SF2000_RETAINED_KIND_BOOT,
-                             sf2000_path_hash(path));
+                             sf2000_storage_path_hash(path));
         sf2000_retained_mark("nuttx-explorer-directory",
                              SF2000_RETAINED_KIND_BOOT, 0u);
         return -1;
