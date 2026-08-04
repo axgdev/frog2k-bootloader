@@ -568,7 +568,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -q 'boot handoff target entry reached marker=LINX' \
+	grep -q 'boot handoff entry assembly reached marker=LINX' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff target stage=C-entry' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
@@ -610,7 +610,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
-	grep -q 'boot handoff target entry reached marker=LINX' \
+	grep -q 'boot handoff entry assembly reached marker=LINX' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff target stage=C-entry' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log

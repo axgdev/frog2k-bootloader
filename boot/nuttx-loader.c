@@ -488,6 +488,40 @@ static void bootlog_dump_raw_diag(void)
 		bootlog_hex(diag[i]);
 	}
 	bootlog_puts("\n");
+	bootlog_puts("handoff stages");
+	bootlog_puts(" LINX=");
+	bootlog_hex(diag[0xc0u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0xc4u / sizeof(u32)]);
+	bootlog_puts(" LJAL=");
+	bootlog_hex(diag[0xd0u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0xd4u / sizeof(u32)]);
+	bootlog_puts(" LCRT=");
+	bootlog_hex(diag[0xf0u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0xf4u / sizeof(u32)]);
+	bootlog_puts(" LLOG=");
+	bootlog_hex(diag[0xf8u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0xfcu / sizeof(u32)]);
+	bootlog_puts(" LELF=");
+	bootlog_hex(diag[0x100u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x104u / sizeof(u32)]);
+	bootlog_puts(" LMAP=");
+	bootlog_hex(diag[0x108u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x10cu / sizeof(u32)]);
+	bootlog_puts(" LJMP=");
+	bootlog_hex(diag[0x110u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x114u / sizeof(u32)]);
+	bootlog_puts(" LDTB=");
+	bootlog_hex(diag[0x118u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x11cu / sizeof(u32)]);
+	bootlog_puts("\n");
 }
 
 static void bootlog_dump_entry(volatile struct progress_entry *entry)
