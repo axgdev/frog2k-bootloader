@@ -244,6 +244,7 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
   uint8_t command = 0u;
   uint8_t normalized = 0u;
   int start_done = 0;
+  int data_done = 0;
   unsigned int poll;
   int result = -ETIMEDOUT;
 
@@ -269,6 +270,9 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
 
   status = SF2000_REG8(SF2000_SDIO_STATUS);
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq;
+  data_done = (command_control & 0x08u) != 0u &&
+              (irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u &&
+              (irq & SF2000_SDIO_NATIVE_DMA_ERROR) == 0u;
   /*
    * The raw status register contains terminal engine state as well as the
    * command error bits.  0xe4 is the usual successful terminal value, while
@@ -279,7 +283,7 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
    * the physical controller look like a failed mount even after CMD0 has
    * completed.
    */
-  if (status != 0xe4u)
+  if (status != 0xe4u && !data_done)
     {
       if ((status & 0x01u) != 0u)
         normalized |= 0x01u;
@@ -305,6 +309,21 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
       else if ((normalized & 0x02u) != 0u)
         result = -ETIMEDOUT;
     }
+
+  /*
+   * Register 0x01 does not have one phase-independent error encoding.  The
+   * command-only path normally settles at 0xe4, while logn061 captured a
+   * completed CMD17 as IRQ 0x44/status 0xe6.  The controller's independent
+   * DMA IRQ byte is authoritative for an ADTC transfer: bit 6 means the data
+   * engine completed and bit 7 means it failed.  Reinterpreting the low bits
+   * of the terminal data state as command timeout/CRC flags rejected a sector
+   * that the stock-backed reader accepts.  Continue validating command-only
+   * phases with the normalized status decoder above, but accept a DMA phase
+   * only when DONE is set and ERROR is clear.
+   */
+  if (data_done && g_sf2000_sdio_native_waits < 24u)
+    sf2000_sdio_native_mark("native-sdio-data-terminal",
+                            (uint32_t)irq | ((uint32_t)status << 8));
 
   /* Keep the retained journal useful after a directory stress run.  The
    * command counter covers only the card-identification commands; using it
