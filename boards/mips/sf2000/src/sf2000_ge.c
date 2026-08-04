@@ -48,12 +48,12 @@ static int sf2000_ge_wait(void)
   uint32_t status;
   unsigned int elapsed;
 
-  sf2000_ge_trace_once(1u << 4, "nuttx-ge-wait-enter",
-                       SF2000_REG32(SF2000_GE_STATUS));
+  sf2000_ge_trace_once(1u << 4, "nuttx-ge-wait-enter", 0u);
+  status = SF2000_REG32(SF2000_GE_STATUS);
+  sf2000_ge_trace_once(1u << 10, "nuttx-ge-status-read", status);
 
   for (elapsed = 0; elapsed < SF2000_GE_WAIT_MS; elapsed++)
     {
-      status = SF2000_REG32(SF2000_GE_STATUS);
       if ((status & SF2000_GE_STATUS_BUSY) == 0u)
         {
           if ((status & SF2000_GE_STATUS_DONE) != 0u)
@@ -64,10 +64,10 @@ static int sf2000_ge_wait(void)
           return 0;
         }
       up_mdelay(1);
+      status = SF2000_REG32(SF2000_GE_STATUS);
     }
 
-  sf2000_ge_trace_once(1u << 5, "nuttx-ge-wait-timeout",
-                       SF2000_REG32(SF2000_GE_STATUS));
+  sf2000_ge_trace_once(1u << 5, "nuttx-ge-wait-timeout", status);
   return -1;
 }
 
@@ -76,11 +76,24 @@ int sf2000_ge_initialize(void)
   volatile uint32_t *context = sf2000_ge_context();
   uint32_t reset;
   uint32_t control;
+  uint32_t clock;
 
   /* The GE clock gate is active-low.  This is the same operation as the
    * vendor hc_clk_enable(GE_CLK), and is required when NuttX starts without
    * the HCRTOS GE driver having probed first. */
   SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &= ~(1u << SF2000_GE_CLOCK_BIT);
+
+  /* The GE clock gate is not the complete clock contract.  The vendor and
+   * Linux drivers also select the 198 MHz GE source at SYS_SFCLK[19:18].
+   * Leaving the inherited value in place can make the first GE status access
+   * hang on physical HC15xx silicon even though the gate is open. */
+  clock = SF2000_REG32(SF2000_GE_SYS_CLOCK);
+  sf2000_retained_mark("nuttx-ge-clock-before", SF2000_RETAINED_KIND_BOOT,
+                       clock);
+  clock = (clock & ~SF2000_GE_SYS_CLOCK_MASK) | SF2000_GE_SYS_CLOCK_198;
+  SF2000_REG32(SF2000_GE_SYS_CLOCK) = clock;
+  sf2000_retained_mark("nuttx-ge-clock-after", SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_GE_SYS_CLOCK));
 
   /* The queue lives in retained RAM, while the GE consumer registers and
    * its in-flight state survive the storage phase on some HC15xx boots.  A
