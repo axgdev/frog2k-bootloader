@@ -570,6 +570,10 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff target entry reached marker=LINX' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'boot handoff target stage=C-entry' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'boot handoff target stage=kernel-jump' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
@@ -607,6 +611,10 @@ qemu-linux-handoff-smoke: FORCE
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff target entry reached marker=LINX' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'boot handoff target stage=C-entry' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'boot handoff target stage=kernel-jump' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log

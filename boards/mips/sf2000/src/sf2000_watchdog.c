@@ -63,6 +63,19 @@ void sf2000_watchdog_stop(void)
   sf2000_watchdog_disable();
 }
 
+void sf2000_watchdog_handoff_arm(void)
+{
+  /* A direct image owns the CPU after the handoff, so NuttX can no longer
+   * service this watchdog.  Keep a long guard enabled instead of disabling
+   * recovery entirely: a target that faults before its own watchdog setup
+   * will reset and the retained journal will identify the boundary. */
+  g_watchdog_active = 0;
+  sf2000_watchdog_load(SF2000_WDT_HANDOFF_COUNT);
+  sf2000_retained_mark("nuttx-handoff-watchdog-armed",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_WDT_HANDOFF_COUNT);
+}
+
 void sf2000_watchdog_storage_begin(uint32_t sector)
 {
   /* Keep the application watchdog armed even if this is called before the

@@ -806,7 +806,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
   printf("sf2000-bootloader: handoff %s bytes=%u dest=0x%08x\n",
          path, (unsigned int)payload_size, (unsigned int)destination);
-  sf2000_watchdog_stop();
+  sf2000_watchdog_handoff_arm();
   sf2000_boot_disable_interrupts();
   handoff = (sf2000_boot_handoff_fn)(uintptr_t)
     SF2000_BOOT_HANDOFF_ADDR;
