@@ -556,6 +556,8 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'dcache=clean' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'icache=clean' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'vendor_state=restored' \
@@ -588,6 +590,8 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'dcache=clean' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'icache=clean' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'vendor_state=restored' \
@@ -615,6 +619,8 @@ qemu-linux-handoff-smoke: FORCE
 	grep -qi 'handoff /media/mmcblk0/stock.asd' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
+		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
+	grep -q 'dcache=clean' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'icache=clean' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log

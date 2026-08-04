@@ -73,12 +73,14 @@ sufficient: the copied image also needs the vendor fastboot cache protocol
 described above. The NuttX storage watchdog is stopped at the same boundary
 and the selected OS becomes responsible for arming its own watchdog.
 
-After the vendor data-cache flush returns, the handoff performs a MIPS32
-primary-cache index sweep: both D-cache ways are written back and invalidated,
-then both I-cache ways are invalidated across the observed 16 KiB index span.
-This boundary is required when NuttX and the selected image reuse the same low
-KSEG0 entry addresses; QEMU and retained diagnostics report `ICBG` and `ICOK`
-around the sweep.
+After the vendor data-cache flush returns, the handoff performs the exact
+MIPS32 primary-cache sequence used by the family fastboot code: both D-cache
+ways are written back and invalidated across the observed 16 KiB index span,
+`sync` is executed, and both I-cache ways are then invalidated across the same
+span.  This ordering matters on the physical HC15xx cache; an interleaved
+per-index D/I sweep is not equivalent.  The retained diagnostics report
+`DCBG`/`DCOK` and `ICBG`/`ICOK` around the two phases, and QEMU rejects a
+physical handoff missing any of those boundaries.
 
 The handoff also records the inherited CP0 status, Cause, EPC, and BadVAddr,
 then starts the incoming image with interrupts and exception-level state
