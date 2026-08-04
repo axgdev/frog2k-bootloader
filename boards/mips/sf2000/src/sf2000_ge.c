@@ -79,6 +79,11 @@ int sf2000_ge_initialize(void)
   memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
   context[0] = SF2000_GE_QUEUE_MIN;
   context[1] = SF2000_GE_QUEUE_MAX;
+  /* These fields are part of the HCGE command-queue ABI, not merely
+   * bookkeeping for the Linux driver.  The physical GE observes the queue
+   * as finished until the producer publishes its first node. */
+  context[2] = 1u; /* is_finish */
+  context[4] = 0u; /* is_reset is consumed by the software submitter */
   context[5] = SF2000_GE_QUEUE_MAX;
   context[6] = SF2000_GE_QUEUE_MIN;
   g_ge_next = SF2000_GE_QUEUE_MIN;
@@ -103,10 +108,17 @@ static int sf2000_ge_submit_copy(void)
   uint32_t first;
   uint32_t last;
   uint32_t control;
+  uint32_t wrap = 0u;
 
   if (!g_ge_ready || sf2000_ge_wait() < 0)
     {
       return -1;
+    }
+
+  if (g_ge_frames == 0u)
+    {
+      sf2000_retained_mark("nuttx-ge-submit-begin",
+                           SF2000_RETAINED_KIND_BOOT, g_ge_next);
     }
 
   if (g_ge_next + SF2000_GE_NODE_BYTES > SF2000_GE_QUEUE_MAX)
@@ -120,15 +132,22 @@ static int sf2000_ge_submit_copy(void)
       context = sf2000_ge_context();
       context[0] = SF2000_GE_QUEUE_MIN;
       context[1] = SF2000_GE_QUEUE_MAX;
+      context[2] = 0u;
       context[5] = old_first;
       context[6] = SF2000_GE_QUEUE_MIN | 1u;
       __asm__ volatile ("sync" : : : "memory");
       g_ge_next = SF2000_GE_QUEUE_MIN;
+      wrap = 1u;
     }
 
   first = g_ge_next;
   last = first + SF2000_GE_NODE_BYTES - sizeof(uint32_t);
   node = sf2000_ge_node(first);
+
+  context = sf2000_ge_context();
+  context[2] = 0u; /* is_finish: work is now being published */
+  context[6] = (last + sizeof(uint32_t)) | wrap;
+  __asm__ volatile ("sync" : : : "memory");
 
   /* HCGE's direct RGB16 blit node.  The GE copies the complete render
    * surface into the fixed GMA scanout surface; the panel never observes the
@@ -144,11 +163,22 @@ static int sf2000_ge_submit_copy(void)
   node[8] = 0u;
   __asm__ volatile ("sync" : : : "memory");
 
+  if (g_ge_frames == 0u)
+    {
+      sf2000_retained_mark("nuttx-ge-submit-queue",
+                           SF2000_RETAINED_KIND_BOOT, first);
+    }
+
   SF2000_REG32(SF2000_GE_HQ_FIRST) = first;
   SF2000_REG32(SF2000_GE_HQ_LAST) = last;
   control = SF2000_REG32(SF2000_GE_CTRL);
   SF2000_REG32(SF2000_GE_CTRL) = control | SF2000_GE_SW_ACCESS |
                                  SF2000_GE_IRQ_ENABLE;
+  if (g_ge_frames == 0u)
+    {
+      sf2000_retained_mark("nuttx-ge-submit-doorbell",
+                           SF2000_RETAINED_KIND_BOOT, last);
+    }
   SF2000_REG32(SF2000_GE_START) = SF2000_REG32(SF2000_GE_START) | 2u;
   g_ge_next = last + sizeof(uint32_t);
   return 0;
@@ -168,6 +198,14 @@ int sf2000_ge_copy_frame(void)
     }
 
   g_ge_frames++;
+  {
+    volatile uint32_t *context = sf2000_ge_context();
+
+    context[2] = 1u; /* is_finish */
+    context[4] = 0u;
+    context[6] = g_ge_next;
+    __asm__ volatile ("sync" : : : "memory");
+  }
   if (g_ge_frames == 1u || (g_ge_frames % 60u) == 0u)
     {
       sf2000_retained_mark("nuttx-ge-frame", SF2000_RETAINED_KIND_BOOT,
