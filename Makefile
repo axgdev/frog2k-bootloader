@@ -570,6 +570,10 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff entry assembly reached marker=LINX' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'boot handoff target stage=C-wrapper' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'boot handoff target stage=C-cache' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff target stage=C-entry' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'boot handoff target stage=kernel-jump' \
@@ -611,6 +615,10 @@ qemu-linux-handoff-smoke: FORCE
 	grep -q 'linux-loader: start kernel=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff entry assembly reached marker=LINX' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'boot handoff target stage=C-wrapper' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'boot handoff target stage=C-cache' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff target stage=C-entry' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log

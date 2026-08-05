@@ -497,6 +497,14 @@ static void bootlog_dump_raw_diag(void)
 	bootlog_hex(diag[0xd0u / sizeof(u32)]);
 	bootlog_puts("/");
 	bootlog_hex(diag[0xd4u / sizeof(u32)]);
+	bootlog_puts(" LWRP=");
+	bootlog_hex(diag[0x120u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x124u / sizeof(u32)]);
+	bootlog_puts(" LWCF=");
+	bootlog_hex(diag[0x128u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x12cu / sizeof(u32)]);
 	bootlog_puts(" LCRT=");
 	bootlog_hex(diag[0xf0u / sizeof(u32)]);
 	bootlog_puts("/");
