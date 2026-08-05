@@ -26,6 +26,7 @@ typedef unsigned long uintptr;
 #define UART_LSR_THRE 0x20u
 
 #define KSEG0_BASE 0x80000000u
+#define KSEG1_BASE 0xa0000000u
 #define RAM_TOP 0x88000000u
 #define ROM_F_MOUNT_ADDR 0x8101f044u
 #define ROM_F_OPEN_ADDR 0x8101f0d4u
@@ -740,6 +741,7 @@ static void copy_handoff_to_high_ram(void)
 {
 	usize handoff_size = (usize)(nuttx_payload_handoff_end -
 		nuttx_payload_handoff_start);
+	uintptr source;
 
 	if (handoff_size == 0 || handoff_size > 0x1000u) {
 		uart_puts("nuttx-loader: invalid handoff blob\n");
@@ -747,8 +749,13 @@ static void copy_handoff_to_high_ram(void)
 			;
 	}
 
-	/* KSEG1 prevents a dirty D-cache alias from hiding the copied code. */
-	copy_forward((u8 *)HANDOFF_STORE_ADDR, nuttx_payload_handoff_start,
+	/* KSEG1 on both ends prevents a dirty D-cache alias from hiding the
+	 * copied code.  The stub source lives inside the loader's own cached
+	 * .text; a stale KSEG0 line there (left by the stock loader's image copy
+	 * or by this loader's own execution) would otherwise be copied verbatim
+	 * into the high-RAM window and entered. */
+	source = (uintptr)nuttx_payload_handoff_start | KSEG1_BASE;
+	copy_forward((u8 *)HANDOFF_STORE_ADDR, (const u8 *)source,
 		handoff_size);
 	__asm__ volatile("sync" ::: "memory");
 }

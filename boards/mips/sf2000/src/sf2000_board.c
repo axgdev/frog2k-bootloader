@@ -1202,6 +1202,37 @@ void board_autoled_off(int led)
   (void)led;
 }
 
+void sf2000_display_handoff_idle(void)
+{
+  uint32_t control;
+  volatile uint32_t *context;
+
+  /* The direct handoff leaves the selected image to own the hardware, so the
+   * NuttX-owned scanout and blitter must be quiesced first.  The GMA engine
+   * continuously scans its descriptor and framebuffer; leaving it live lets
+   * it keep reading low RAM while the incoming image is copied and started.
+   * Match the vendor power path: disable layer 0 on both compositor banks,
+   * then publish a finished GE command context so the blitter drains. */
+  control = SF2000_REG32(SF2000_GMA_CTL);
+  SF2000_REG32(SF2000_GMA_CTL) = control & ~1u;
+  control = SF2000_REG32(SF2000_GMA_CTL_ALT);
+  SF2000_REG32(SF2000_GMA_CTL_ALT) = control & ~1u;
+
+  context = (volatile uint32_t *)SF2000_KSEG1(SF2000_GE_QUEUE_PHYS);
+  context[2] = 1u; /* is_finish: no work is outstanding */
+  context[6] = SF2000_REG32(SF2000_GE_HQ_LAST) + sizeof(uint32_t);
+  __asm__ volatile ("sync" : : : "memory");
+  SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
+
+  /* Give the engines a frame boundary to drain any in-flight transaction
+   * before the incoming image owns the memory bus. */
+  up_mdelay(2u);
+
+  sf2000_retained_mark("nuttx-display-handoff-idle",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_GMA_CTL));
+}
+
 void sf2000_boardinitialize(void)
 {
   struct sf2000_frontend_framebuffer framebuffer =

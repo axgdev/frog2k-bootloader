@@ -8,6 +8,7 @@
 
 void sf2000_boardinitialize(void);
 void sf2000_panel_service(void);
+void sf2000_display_handoff_idle(void);
 
 int sf2000_ge_initialize(void);
 int sf2000_ge_copy_frame(void);
