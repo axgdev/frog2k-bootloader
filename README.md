@@ -73,21 +73,26 @@ sufficient: the copied image also needs the vendor fastboot cache protocol
 described above. The NuttX storage watchdog is stopped at the same boundary
 and the selected OS becomes responsible for arming its own watchdog.
 
-After the vendor data-cache flush returns, the handoff performs the exact
-MIPS32 primary-cache sequence used by the family fastboot code: both D-cache
-ways are written back and invalidated across the observed 16 KiB index span,
-`sync` is executed, and both I-cache ways are then invalidated across the same
-span.  This ordering matters on the physical HC15xx cache; an interleaved
-per-index D/I sweep is not equivalent.  The retained diagnostics report
-`DCBG`/`DCOK` and `ICBG`/`ICOK` around the two phases, and QEMU rejects a
-physical handoff missing any of those boundaries.
+After the vendor data-cache flush returns, the handoff makes the freshly
+copied payload visible through its cached aliases with the bounded hit-based
+cleanup used by the family fastboot code: each payload line is invalidated
+through its KSEG0 alias (`Hit_Invalidate_D`), then the same
+range is invalidated in the instruction cache (`Hit_Invalidate_I`).  Only the
+payload range is touched, never the handoff routine's own cache sets.  The
+retained diagnostics still report `DCBG`/`DCOK` and `ICBG`/`ICOK` around the
+two phases, and QEMU rejects a handoff missing any of those boundaries; QEMU's
+MIPS TCG treats all `cache` operations as no-ops, so those markers are the
+physical-device contract for the payload cleanup rather than an emulated
+sweep.
 
 The handoff also records the inherited CP0 status, Cause, EPC, and BadVAddr,
-then starts the incoming image with interrupts and exception-level state
-cleared.  Before the jump it installs a small MIPS32 retained exception vector
-at both `0x80000180` and the ROM-selected `0x81002180`.  If the target faults
-before it can initialize its own vectors, the handler records `EXCP`, Cause,
-EPC, BadVAddr, Status, SP, and RA in the retained diagnostic block.  The Linux
+then starts the incoming image with that state preserved and interrupts
+disabled, exactly as the vendor fastboot stage-1 leaves it.  Before the jump it
+installs a small MIPS32 retained exception vector at the low general-exception
+vector `0x80000180`; the ROM-selected `0x81002180` location is left untouched
+because it lives in the ROM window.  If the target faults before it can
+initialize its own vectors, the handler records `EXCP`, Cause, EPC, BadVAddr,
+Status, SP, and RA in the retained diagnostic block.  The Linux
 loader writes `LINX` at `0xa68200c0` as its first instruction-side effect; this
 is intentionally separate from the older `JUMP` marker, which only means that
 the handoff was about to transfer control.

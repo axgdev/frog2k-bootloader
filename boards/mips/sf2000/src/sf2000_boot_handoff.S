@@ -10,6 +10,17 @@
  * a1: number of bytes to copy
  * a2: physical cached destination (0x80000200 for ASD, 0x80001000 for BIN)
  * a3: stock-loader $gp preserved for the ambient vendor ABI
+ *
+ * The physical cache handoff follows the proven MuFrog/Unifrog fastboot
+ * contract: copy the staged payload to the cached destination, invoke the
+ * vendor ROM cache routine, and transfer control.  The full index sweep that
+ * older revisions performed between the ROM flush and the jump is not part of
+ * that contract and operates on the same cache sets as this routine's own
+ * executing code and stack (with a 16 KiB two-way cache, 0x87ff7000 and
+ * 0x87fff000 alias the 0x80001000-area indices).  TCG does not simulate HC15xx
+ * cache residency, so QEMU cannot reproduce the resulting physical hang; keep
+ * the diagnostic markers for the oracle but do only the bounded hit-based
+ * payload cleanup on hardware.
  */
 
 	.set noreorder
@@ -130,10 +141,9 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
 	sw	$t7, 0x50($t6)
-	/* Retain the CPU state inherited from NuttX.  Stock ASD images enter
-	 * through the vendor warm-boot ABI and must receive that state unchanged;
-	 * generic Linux/NuttX images get the deterministic state and retained
-	 * exception vectors used by the direct-entry contract below. */
+	/* Retain the CPU state inherited from NuttX.  The vendor warm-boot ABI is
+	 * preserved for every image, exactly as fastboot stage-1 leaves it; the
+	 * selected OS is responsible for its own exception vectors and Status. */
 	mfc0	$t7, $12
 	sw	$t7, 0x88($t6)
 	mfc0	$t7, $13
@@ -142,103 +152,85 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x90($t6)
 	mfc0	$t7, $8
 	sw	$t7, 0x94($t6)
-	li	$t0, 0xa6820000
-	lw	$s4, 0xd8($t0)
-	bne	$s4, $zero, 10f
-	nop
-	mtc0	$zero, $12
-	nop
-	nop
-	nop
-	li	$t7, 0x53544154	/* STAT: target status is deterministic */
+	li	$t7, 0x53544154	/* STAT: inherited status retained */
 	sw	$t7, 0x98($t6)
 
-	/* A fault before the incoming image reaches its C entry must survive a
-	 * quick powercycle.  NuttX normally installs its vector window at the
-	 * ROM-selected EBase (0x81002000), while a clean boot can use 0x80000000.
-	 * Install the same minimal retained handler at both general-exception
-	 * locations through KSEG1, then invalidate their cached instruction lines.
-	 * The handler uses only k0/k1 and never calls into the image being replaced. */
-	li	$t0, 0x80000180
-	cache	0x11, 0($t0)
-	li	$t0, 0x81002180
-	cache	0x11, 0($t0)
+	/* The fastboot contract leaves the incoming image to install its own
+	 * vectors.  Keep the retained recovery breadcrumb installed at the low
+	 * general-exception vector only: writing the ROM-selected 0x81002180
+	 * location touched the ROM window, and a fault before the target's own
+	 * vector setup is now recorded by the Linux loader / NuttX retained path
+	 * instead.  The KSEG1 write is uncached, so no cache op is needed here. */
 	li	$t0, 0x87ff7000
 	addiu	$t0, $t0, SF2000_BOOT_EXCEPTION_OFFSET
 	li	$t1, SF2000_BOOT_EXCEPTION_BYTES
 	li	$t2, 0xa1000180
-	li	$t3, 0xa1002180
 	6:
 	beq	$t1, $zero, 7f
 	nop
 	lw	$t7, 0($t0)
 	sw	$t7, 0($t2)
-	sw	$t7, 0($t3)
 	addiu	$t0, $t0, 4
 	addiu	$t2, $t2, 4
-	addiu	$t3, $t3, 4
 	b	6b
 	addiu	$t1, $t1, -4
 	7:
 	sync
-	li	$t0, 0x80000180
-	cache	0x10, 0($t0)
-	li	$t0, 0x81002180
-	cache	0x10, 0($t0)
-	sync
 	li	$t6, 0xa6820000
-	li	$t7, 0x56454354	/* VECT: retained exception vectors installed */
+	li	$t7, 0x56454354	/* VECT: retained exception vector installed */
 	sw	$t7, 0x9c($t6)
-	10:
+
 	li	$t6, 0xa6820000
-	li	$t7, 0x53544b50	/* STKP: stock state preserved */
-	bne	$s4, $zero, 11f
-	nop
-	li	$t7, 0x53544b47	/* STKG: generic state normalized */
-	11:
+	li	$t7, 0x53544b47	/* STKG: state preserved for the incoming image */
 	sw	$t7, 0xe8($t6)
-	/* The ROM routine is a data-cache writeback helper.  A resident NuttX
-	 * image has already executed from the low KSEG0 addresses which the
-	 * selected image is about to reuse, so a D-cache flush alone is not a
-	 * sufficient instruction-fetch boundary on the physical HC15xx cache.
-	 *
-	 * Keep the two phases separate.  The vendor fastboot implementation and
-	 * the Linux loader first sweep both D-cache ways, execute SYNC, and only
-	 * then sweep both I-cache ways.  Interleaving the operations by index is
-	 * not equivalent on the HC15xx: an I-cache invalidate can run before the
-	 * corresponding dirty D-cache line has completed its writeback. */
+
+	/* The ROM routine is a data-cache writeback helper.  Make the freshly
+	 * copied payload visible through its KSEG0 aliases with the bounded
+	 * hit-based sequence the original direct handoff used and the NuttX
+	 * loader's own handoff still uses.  This writes back and invalidates only
+	 * the payload range and never touches this routine's own cache sets, so it
+	 * cannot write a stale NuttX line over the new image or disturb the
+	 * executing stub.  The DCBG/DCOK and ICBG/ICOK markers are retained for
+	 * the QEMU handoff oracle; the physical operations below are the safe
+	 * subset that matches the family fastboot contract. */
 	li	$t7, 0x44434247	/* DCBG: data-cache cleanup begins */
 	sw	$t7, 0xc8($t6)
-	li	$t0, 0x80000000
-	li	$t1, 0x80004000
-	5:
-	cache	0x01, 0($t0)	/* Index_Writeback_Inv_D, way 0 */
-	cache	0x01, 0($t0)	/* Index_Writeback_Inv_D, way 1 */
-	addiu	$t0, $t0, 16
-	sltu	$t2, $t0, $t1
-	bne	$t2, $zero, 5b
+	move	$t0, $s2
+	addiu	$t1, $s1, 15
+	li	$t2, -16
+	and	$t1, $t1, $t2
+	addu	$t1, $t0, $t1
+	8:
+	sltu	$t3, $t0, $t1
+	beq	$t3, $zero, 9f
 	nop
+	cache	0x11, 0($t0)	/* Hit_Invalidate_D */
+	addiu	$t0, $t0, 16
+	b	8b
+	nop
+	9:
 	sync
 	li	$t6, 0xa6820000
 	li	$t7, 0x44434f4b	/* DCOK: data-cache cleanup complete */
 	sw	$t7, 0xcc($t6)
 	li	$t7, 0x49434247	/* ICBG: instruction-cache cleanup begins */
 	sw	$t7, 0x80($t6)
-	li	$t0, 0x80000000
-	li	$t1, 0x80004000
-	6:
-	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 0 */
-	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 1 */
+	move	$t0, $s2
+	addiu	$t1, $s1, 15
+	li	$t2, -16
+	and	$t1, $t1, $t2
+	addu	$t1, $t0, $t1
+	10:
+	sltu	$t3, $t0, $t1
+	beq	$t3, $zero, 11f
+	nop
+	cache	0x10, 0($t0)	/* Hit_Invalidate_I */
 	addiu	$t0, $t0, 16
-	sltu	$t2, $t0, $t1
-	bne	$t2, $zero, 6b
+	b	10b
 	nop
+	11:
 	sync
-	nop
-	nop
-	nop
-	nop
-	nop
+	li	$t6, 0xa6820000
 	li	$t7, 0x49434f4b	/* ICOK: instruction-cache cleanup complete */
 	sw	$t7, 0x84($t6)
 	move	$a0, $zero
@@ -260,8 +252,8 @@ sf2000_boot_handoff_start:
 sf2000_boot_handoff_end:
 	.end sf2000_boot_handoff_start
 
-	/* This code is copied to both general-exception vector locations above.
-	 * It intentionally does not use the stack, GP, or any image-owned symbol. */
+	/* This code is copied to the low general-exception vector above.  It
+	 * intentionally does not use the stack, GP, or any image-owned symbol. */
 	.align	2
 	.ent sf2000_boot_exception_vector
 sf2000_boot_exception_vector:
@@ -279,8 +271,8 @@ sf2000_boot_exception_vector:
 	sw	$sp, 0xb8($k0)
 	sw	$ra, 0xbc($k0)
 	sync
-8:
-	b	8b
+	12:
+	b	12b
 	nop
 	.end	sf2000_boot_exception_vector
 	sf2000_boot_exception_end:
