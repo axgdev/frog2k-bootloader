@@ -590,6 +590,49 @@ static void bootlog_dump_previous_progress(void)
 			(start + i) % PROGRESS_ENTRIES]);
 }
 
+/* The Linux loader keeps its own progress journal at physical 0x07a00000.
+ * Dump it after the NuttX journal so a failed Linux handoff reveals exactly
+ * how far the incoming loader ran before it stopped. */
+#define LINUX_PROGRESS_ADDR 0xa7a00000u
+#define LINUX_PROGRESS_MAGIC 0x52504653u
+
+static void bootlog_dump_linux_progress(void)
+{
+	volatile struct progress_log *linux_log =
+		(volatile struct progress_log *)LINUX_PROGRESS_ADDR;
+	u32 i;
+	u32 count;
+	u32 start;
+
+	bootlog_puts("linux progress raw addr=");
+	bootlog_hex(LINUX_PROGRESS_ADDR);
+	bootlog_puts(" magic=");
+	bootlog_hex(linux_log->magic);
+	bootlog_puts(" version=");
+	bootlog_hex(linux_log->version);
+	bootlog_puts(" seq=");
+	bootlog_hex(linux_log->seq);
+	bootlog_puts(" write=");
+	bootlog_hex(linux_log->write_index);
+	bootlog_puts(" wrapped=");
+	bootlog_hex(linux_log->wrapped);
+	bootlog_puts("\n");
+	if (linux_log->magic != LINUX_PROGRESS_MAGIC ||
+		linux_log->version != PROGRESS_VERSION ||
+		linux_log->seq == 0 ||
+		linux_log->write_index > PROGRESS_ENTRIES ||
+		linux_log->wrapped > 1)
+		return;
+	count = linux_log->wrapped ? PROGRESS_ENTRIES :
+		linux_log->write_index;
+	start = linux_log->wrapped ? linux_log->write_index : 0;
+	if (start >= PROGRESS_ENTRIES)
+		start = 0;
+	for (i = 0; i < count; i++)
+		bootlog_dump_entry(&linux_log->entries[
+			(start + i) % PROGRESS_ENTRIES]);
+}
+
 static void bootlog_dump_previous_live_sector(void)
 {
 	u32 sector_index;
@@ -705,6 +748,7 @@ static void bootlog_init(void)
 	bootlog_puts("loader build=" LOADER_BUILD_TAG "\n");
 	bootlog_dump_previous_live_sector();
 	bootlog_dump_previous_progress();
+	bootlog_dump_linux_progress();
 	bootlog_flush();
 }
 

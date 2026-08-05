@@ -810,6 +810,21 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_watchdog_handoff_arm();
   sf2000_display_handoff_idle();
   sf2000_sdio_handoff_reset();
+  {
+    /* The incoming Linux loader sets its transient stack at 0x879f0000
+     * (external/app memory).  Prove that region is CPU-visible before the
+     * handoff so a hang on the loader's first stack write is distinguishable
+     * from a later failure. */
+    volatile uint32_t *stack_probe =
+      (volatile uint32_t *)(uintptr_t)0x879f0000u;
+    uint32_t probe = 0x5354414bu; /* STAK */
+
+    *stack_probe = probe;
+    __asm__ volatile("sync" : : : "memory");
+    sf2000_retained_mark("bootloader-stack-probe",
+                         SF2000_RETAINED_KIND_BOOT,
+                         *stack_probe == probe ? 1u : 0u);
+  }
   sf2000_boot_disable_interrupts();
   handoff = (sf2000_boot_handoff_fn)(uintptr_t)
     SF2000_BOOT_HANDOFF_ADDR;
