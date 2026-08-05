@@ -2201,6 +2201,29 @@ int sf2000_storage_list_directory(const char *path,
           }
 
         {
+          /* Exercise the FAT entry in the long ASD chain which crosses a
+           * metadata-cache line.  QEMU can invalidate the primary and mirror
+           * reads once; the bounded fresh retry must then recover the same
+           * valid successor.  Keep this behind the storage test flag so the
+           * production browser does not perform a synthetic FAT read. */
+          static sf2000_u8 fat_probe_sector[SF2000_STORAGE_SECTOR]
+            __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+          sf2000_u32 fat_probe_cluster = 0x9au;
+          sf2000_u32 fat_probe_next = 0u;
+          int fat_probe_result = -1;
+
+          if (fat_probe_cluster < fs->n_fatent)
+            {
+              fat_probe_result = sf2000_storage_fat_next(
+                fs, fat_probe_cluster, &fat_probe_next, fat_probe_sector);
+            }
+          sf2000_retained_mark("nuttx-storage-fresh-fat",
+                               SF2000_RETAINED_KIND_BOOT,
+                               fat_probe_result == 0 ? fat_probe_next :
+                               (sf2000_u32)fat_probe_result);
+        }
+
+        {
           static struct sf2000_storage_entry stress_entries[64];
           unsigned int stress_cycle;
 

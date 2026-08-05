@@ -75,6 +75,8 @@ QEMU_STOCK_PARTITION_IMAGE := $(QEMU_STOCK_SD_IMAGE)@@1048576
 QEMU_STOCK_FS ?= fat32
 QEMU_STOCK_STALL_LBA ?= 6688
 QEMU_STOCK_STALL_LBA_HEX ?= 0x1a20
+QEMU_STOCK_CORRUPT_FAT_PRIMARY ?=
+QEMU_STOCK_CORRUPT_FAT_ALTERNATE ?=
 QEMU_STOCK_BACKEND ?= 1
 QEMU_STOCK_SDIO_STRICT_NATIVE ?= 1
 QEMU_STOCK_SDIO_TERMINAL_STATUS ?= e8
@@ -90,6 +92,7 @@ STOCK_ASD ?= /root/host-frogdev/universal/orig_firmware/bisrv_08_03.asd
 	sdcard-boot-config check elf-audit \
 	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
 	qemu-stock-chain-smoke qemu-stock-chain-smoke-fat16 \
+	qemu-stock-chain-fresh-fat-smoke \
 	qemu-stock-chain-legacy-smoke \
 	qemu-stock-chain-malformed-cmd8-smoke \
 	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
@@ -391,6 +394,8 @@ qemu-stock-chain-smoke: FORCE
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::A7800/Double Dragon (USA).bin'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
 	SF2000_SDIO_STALL_ONCE_LBA=$(QEMU_STOCK_STALL_LBA_HEX) \
+	SF2000_SDIO_CORRUPT_SECTOR_LBA=$(QEMU_STOCK_CORRUPT_FAT_PRIMARY) \
+	SF2000_SDIO_CORRUPT_SECTOR_ALT_LBA=$(QEMU_STOCK_CORRUPT_FAT_ALTERNATE) \
 	SF2000_SDIO_STRICT_NATIVE=$(QEMU_STOCK_SDIO_STRICT_NATIVE) \
 	SF2000_SDIO_TERMINAL_STATUS=$(QEMU_STOCK_SDIO_TERMINAL_STATUS) \
 	SF2000_SDIO_TERMINAL_IRQ=$(QEMU_STOCK_SDIO_TERMINAL_IRQ) \
@@ -467,6 +472,16 @@ qemu-stock-chain-smoke-fat16: FORCE
 		QEMU_STOCK_FS=fat16 \
 		QEMU_STOCK_STALL_LBA=2209 \
 		QEMU_STOCK_STALL_LBA_HEX=0x8a1
+
+qemu-stock-chain-fresh-fat-smoke: FORCE
+	$(MAKE) qemu-stock-chain-smoke \
+		QEMU_STOCK_CORRUPT_FAT_PRIMARY=0x821 \
+		QEMU_STOCK_CORRUPT_FAT_ALTERNATE=0x1121
+	grep -q 'sf2000: sdio injected FAT sector corruption lba=2081 pass=1' \
+		$(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'sf2000: sdio injected FAT sector corruption lba=4385 pass=2' \
+		$(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
 
 qemu-stock-chain-compare-smoke: FORCE
 	$(MAKE) qemu-stock-chain-smoke SF2000_NUTTX_STORAGE_COMPARE=1
