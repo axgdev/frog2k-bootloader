@@ -874,6 +874,8 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
   int primary_result;
   int alternate_result;
   int primary_eoc = 0;
+  int fresh_result;
+  int fresh_eoc;
 
   /* Return codes are intentionally kept non-zero for the existing callers,
    * but retain their class in the journal: 1 is an ordinary FAT end marker,
@@ -1010,6 +1012,87 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
       sf2000_retained_mark("nuttx-fat-alt-read",
                            SF2000_RETAINED_KIND_BOOT,
                            alternate_result == 0 ? value : alternate_sector);
+    }
+
+  /* A controller/card transient can leave an impossible FAT value in both
+   * the primary and mirrored reads.  Discard every cached sector and make
+   * one fresh source-owned transaction before declaring the chain broken.
+   * Normal traversal remains one read; a genuinely corrupt card still fails
+   * promptly, while a stale DMA line cannot poison this sector until reboot. */
+  if (primary_result != -2)
+    {
+      sf2000_storage_cache_reset();
+      sf2000_retained_mark("nuttx-fat-fresh-retry",
+                           SF2000_RETAINED_KIND_BOOT, cluster);
+      sf2000_retained_mark("nuttx-fat-fresh-sector",
+                           SF2000_RETAINED_KIND_BOOT, sector);
+      primary_eoc = 0;
+      fresh_result = -2;
+      fresh_eoc = 0;
+
+      if (entry_offset + entry_bytes <= SF2000_STORAGE_SECTOR)
+        {
+          fresh_result = sf2000_storage_read_sector(fs, sector, fat_sector);
+          if (fresh_result == 0)
+            {
+              value = fs->fs_type == 3u ?
+                sf2000_storage_le32(fat_sector + entry_offset) &
+                  0x0fffffffu :
+                sf2000_storage_le16(fat_sector + entry_offset);
+            }
+        }
+      else if (entry_bytes == 2u &&
+               entry_offset == SF2000_STORAGE_SECTOR - 1u)
+        {
+          fresh_result = sf2000_storage_read_sector(
+            fs, sector, fat_sector);
+          if (fresh_result == 0)
+            {
+              fresh_result = sf2000_storage_read_sector(
+                fs, sector + 1u, g_storage_fat_retry_sector);
+              if (fresh_result == 0)
+                {
+                  value = (sf2000_u32)
+                    fat_sector[SF2000_STORAGE_SECTOR - 1u] |
+                    ((sf2000_u32)g_storage_fat_retry_sector[0] << 8);
+                }
+            }
+        }
+
+      if (fresh_result == 0)
+        {
+          sf2000_retained_mark("nuttx-fat-fresh-primary",
+                               SF2000_RETAINED_KIND_BOOT, value);
+          if (value >= (fs->fs_type == 3u ? 0x0ffffff8u : 0xfff8u))
+            {
+              fresh_eoc = 1;
+              sf2000_retained_mark("nuttx-fat-fresh-eoc",
+                                   SF2000_RETAINED_KIND_BOOT, value);
+            }
+          else if (value >= 2u && value < fs->n_fatent)
+            {
+              *next = value;
+              sf2000_retained_mark("nuttx-fat-fresh-used",
+                                   SF2000_RETAINED_KIND_BOOT, value);
+              return 0;
+            }
+        }
+      else
+        {
+          sf2000_retained_mark("nuttx-fat-fresh-primary",
+                               SF2000_RETAINED_KIND_BOOT, 0xffffffffu);
+        }
+
+      if (fresh_eoc != 0)
+        {
+          sf2000_retained_mark("nuttx-fat-fresh-eoc-used",
+                               SF2000_RETAINED_KIND_BOOT, value);
+          return 1;
+        }
+      sf2000_retained_mark("nuttx-fat-fresh-invalid",
+                           SF2000_RETAINED_KIND_BOOT,
+                           fresh_result == 0 ? value : 0xffffffffu);
+      primary_result = fresh_result;
     }
 
   if (primary_eoc)
