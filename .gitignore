@@ -14,3 +14,6 @@
 /boards/mips/sf2000/src/sf2000_nuttx_frontend.c
 /arch/mips/src/sf2000/*.o
 /arch/mips/src/sf2000/*.a
+
+# commandcode
+.commandcode/*
