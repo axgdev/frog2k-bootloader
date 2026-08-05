@@ -14,6 +14,7 @@
 #include "sf2000_board.h"
 #include "sf2000_input.h"
 #include "sf2000_nuttx_frontend.h"
+#include "sf2000_sdio.h"
 #include "sf2000_storage.h"
 #include "sf2000_watchdog.h"
 
@@ -808,6 +809,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
          path, (unsigned int)payload_size, (unsigned int)destination);
   sf2000_watchdog_handoff_arm();
   sf2000_display_handoff_idle();
+  sf2000_sdio_handoff_reset();
   sf2000_boot_disable_interrupts();
   handoff = (sf2000_boot_handoff_fn)(uintptr_t)
     SF2000_BOOT_HANDOFF_ADDR;

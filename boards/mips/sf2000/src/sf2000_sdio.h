@@ -8,4 +8,6 @@
 int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
                      uint32_t count);
 
+void sf2000_sdio_handoff_reset(void);
+
 #endif

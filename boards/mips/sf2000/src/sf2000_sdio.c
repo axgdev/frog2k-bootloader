@@ -193,6 +193,33 @@ static void sf2000_sdio_native_clear_pending(void)
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
 }
 
+void sf2000_sdio_handoff_reset(void)
+{
+  uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
+
+  /* The Linux loader re-enters the stock ROM FatFs immediately after the
+   * handoff (bootlog_init calls rom_f_mount).  The NuttX native driver has
+   * left the HC15xx host in its DMA/4-bit state; the ROM driver expects the
+   * reset-side default.  Reset the host IP and restore the neutral 1-bit
+   * PIO state so rom_f_mount re-establishes its own clock and bus width
+   * instead of hanging on a controller left in a foreign mode. */
+  SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset | SF2000_SDIO_RESET_BIT;
+  up_udelay(5u);
+  SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset & ~SF2000_SDIO_RESET_BIT;
+  up_udelay(5u);
+
+  SF2000_REG8(SF2000_SDIO_PIO_CTRL) = 0u;
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0u;
+  SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+    (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) | 0x04u;
+  SF2000_REG8(SF2000_SDIO_BASE + 0x03u) = 0u;
+  SF2000_REG8(SF2000_SDIO_CLKDIV_HI) = 0u;
+  up_udelay(1000u);
+
+  sf2000_retained_mark("nuttx-sdio-handoff-reset",
+                       SF2000_RETAINED_KIND_BOOT, reset);
+}
+
 static uint8_t sf2000_sdio_native_command_control(
   enum sf2000_sdio_native_command_type type,
   enum sf2000_sdio_native_response response, int data_read)
