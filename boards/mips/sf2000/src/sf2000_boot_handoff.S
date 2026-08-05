@@ -215,20 +215,22 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0xcc($t6)
 	li	$t7, 0x49434247	/* ICBG: instruction-cache cleanup begins */
 	sw	$t7, 0x80($t6)
-	move	$t0, $s2
-	addiu	$t1, $s1, 15
-	li	$t2, -16
-	and	$t1, $t1, $t2
-	addu	$t1, $t0, $t1
+	/* The incoming loader refreshes only its own entry lines before the C
+	 * call; the rest of its code (e.g. the trace helper) is fetched from the
+	 * I-cache.  A hit-based invalidate (cache 0x10) only clears lines that are
+	 * present, which the Linux loader explicitly warns is not a sufficient
+	 * warm-boot boundary.  Use the same index invalidate the loader performs
+	 * before its kernel jump: sweep both I-cache ways across the observed
+	 * 16 KiB span so every possible alias of the replaced NuttX text is gone. */
+	li	$t0, 0x80000000
+	li	$t1, 0x80004000
 	10:
-	sltu	$t3, $t0, $t1
-	beq	$t3, $zero, 11f
-	nop
-	cache	0x10, 0($t0)	/* Hit_Invalidate_I */
+	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 0 */
+	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 1 */
 	addiu	$t0, $t0, 16
-	b	10b
+	sltu	$t2, $t0, $t1
+	bne	$t2, $zero, 10b
 	nop
-	11:
 	sync
 	li	$t6, 0xa6820000
 	li	$t7, 0x49434f4b	/* ICOK: instruction-cache cleanup complete */

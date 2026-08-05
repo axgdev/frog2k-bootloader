@@ -720,14 +720,14 @@ static void bootlog_init(void)
 		return;
 	}
 	uart_puts("nuttx-loader: f_open begin\n");
-	rc = rom_f_open(&log_file, "log.txt", FA_READ);
+	rc = rom_f_open(&log_file, "bootlog.txt", FA_READ);
 	uart_puts("nuttx-loader: f_open end rc=");
 	uart_hex((u32)rc);
 	uart_puts("\n");
 	if (rc != 0 || log_file.obj.fs == (void *)0 ||
 		log_file.obj.sclust < 2 || log_file.obj.objsize < LOG_SECTOR_SIZE) {
 		loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
-		uart_puts("nuttx-loader: log.txt unavailable rc=");
+		uart_puts("nuttx-loader: bootlog.txt unavailable rc=");
 		uart_hex((u32)rc);
 		uart_puts("\n");
 		return;

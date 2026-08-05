@@ -22,7 +22,7 @@ The physical artifact is written to:
 
 ```text
 build/sdcard/bios/bisrv.asd
-build/sdcard/log.txt
+build/sdcard/bootlog.txt
 build/sdcard/nuttx.cfg
 build/sdcard/bios/boot.cfg
 ```
@@ -205,13 +205,15 @@ NuttX/Linux `.bin`, or other family image and press A. The browser reads
 normal long filenames and treats every regular file as a possible boot image.
 
 If the screen stays blank, power-cycle quickly and inspect the recovered
-`log.txt`; the retained journal records `bootloader-explorer-start`,
+`bootlog.txt`; the retained journal records `bootloader-explorer-start`,
 `bootloader-image-open`, `bootloader-image-size`, `bootloader-asd-prefix`, and
 `bootloader-image-ready` markers. It also records
 `bootloader-vendor-state-saved` and, on a failed read,
 `bootloader-vendor-state-restored`. The ASD
-staging step creates a 262,144-byte `log.txt`; copy it to
-the SD root unchanged when using retained-log recovery.
+staging step creates a 262,144-byte `bootlog.txt`; copy it to
+the SD root unchanged when using retained-log recovery.  The name is distinct
+from `log.txt` so the NuttX bootloader recovery never collides with the
+`sf2000_linux` loader, which uses `log.txt` for its own retained recovery.
 
 ## HCRTOS boundary
 

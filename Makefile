@@ -37,7 +37,7 @@ NUTTX_PROFILE_FILE := $(BUILD_DIR)/nuttx-build-profile
 NUTTX_BUILD_ARGS := EXTRAFLAGS=-I$(BUILD_DIR)
 SDCARD_DIR := $(BUILD_DIR)/sdcard
 BIOS_DIR := $(SDCARD_DIR)/bios
-SDCARD_LOG := $(SDCARD_DIR)/log.txt
+SDCARD_LOG := $(SDCARD_DIR)/bootlog.txt
 SDCARD_CONFIG := $(SDCARD_DIR)/nuttx.cfg
 SDCARD_BOOT_CONFIG := $(BIOS_DIR)/boot.cfg
 RAW_IMAGE := $(BUILD_DIR)/sf2000-nuttx.bin
