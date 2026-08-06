@@ -307,6 +307,20 @@ sf2000_boot_handoff_start:
 	b	17b
 	nop
 	18:
+	li	$t0, 0xa7001000
+	li	$t3, 0xa6820190
+	li	$t2, 4
+	21:
+	beq	$t2, $zero, 22f
+	nop
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t3)
+	addiu	$t0, $t0, 4
+	addiu	$t3, $t3, 4
+	addiu	$t2, $t2, -1
+	b	21b
+	nop
+	22:
 	li	$t0, 0xa0020000
 	li	$t3, 0xa6820180
 	li	$t2, 4
