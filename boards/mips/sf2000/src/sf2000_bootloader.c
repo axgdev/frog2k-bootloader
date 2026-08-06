@@ -705,6 +705,15 @@ static int sf2000_boot_image(const char *path, int is_asd)
                        (uint32_t)file_size);
   sf2000_retained_raw_mark(0x67u, (uint32_t)file_size);
 
+  /* The native reader writes the staged file through cached KSEG0.  On the
+   * physical HC15xx the dirty lines are not reliably written back to RAM
+   * before the handoff copy runs, so a later uncached read (or the target)
+   * can see zeros or stale bytes.  Write the whole stage back to RAM now so
+   * the handoff copies true file data. */
+  up_flush_dcache((uintptr_t)stage, (uintptr_t)stage + file_size);
+  sf2000_retained_mark("bootloader-stage-flushed",
+                       SF2000_RETAINED_KIND_BOOT, (uint32_t)file_size);
+
   source = stage;
   payload_size = file_size;
   destination = SF2000_BOOT_BIN_DEST;
