@@ -1926,6 +1926,21 @@ static int sf2000_storage_read_file_manual(const char *path,
                        SF2000_RETAINED_KIND_BOOT, file_size);
   sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_SIZE,
                               file_size, cluster);
+  /* Record the resolved cluster and the first data sector into the fixed
+   * handoff diagnostic block so a wrapped journal cannot hide them.  The
+   * physical logs show linux.asd resolves with the right size but the staged
+   * bytes belong to a different file, so the resolved cluster chain must be
+   * compared against the sectors actually read. */
+  {
+    volatile uint32_t *diag = (volatile uint32_t *)0xa6820000u;
+    sf2000_u32 first_sector = fs->database +
+      (cluster - 2u) * fs->csize;
+
+    diag[0x1b0u / sizeof(uint32_t)] = cluster;
+    diag[0x1b4u / sizeof(uint32_t)] = first_sector;
+    diag[0x1b8u / sizeof(uint32_t)] = fs->database;
+    diag[0x1bcu / sizeof(uint32_t)] = fs->csize;
+  }
   if ((size_t)file_size > capacity)
     {
       sf2000_retained_mark("nuttx-storage-too-large",
@@ -2021,6 +2036,23 @@ static int sf2000_storage_read_file_manual(const char *path,
           if (bytes > remaining)
             {
               bytes = remaining;
+            }
+          /* Record the DMA'd file-buffer words on the first chunk so the
+           * next log shows whether the SD read returned the true file bytes
+           * or a different file's content. */
+          if (total == 0u && bytes >= 16u)
+            {
+              volatile uint32_t *diag = (volatile uint32_t *)0xa6820000u;
+              const sf2000_u8 *buf = sf2000_storage_file_buffer;
+
+              diag[0x1c0u / sizeof(uint32_t)] =
+                sf2000_storage_le32(buf);
+              diag[0x1c4u / sizeof(uint32_t)] =
+                sf2000_storage_le32(buf + 4u);
+              diag[0x1c8u / sizeof(uint32_t)] =
+                sf2000_storage_le32(buf + 8u);
+              diag[0x1ccu / sizeof(uint32_t)] =
+                sf2000_storage_le32(buf + 12u);
             }
           /* Write the staged bytes through the uncached KSEG1 alias.  The
            * physical HC15xx does not reliably write back dirty KSEG0 lines to
