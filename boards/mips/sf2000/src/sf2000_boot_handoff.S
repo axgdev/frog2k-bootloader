@@ -244,6 +244,27 @@ sf2000_boot_handoff_start:
 	 * image bytes from 0xa7f01800 after staging. */
 	move	$gp, $s3
 	move	$a3, $zero
+	/* Record the first words of the incoming C entry (linux_loader_main_impl
+	 * at 0x800021f4 for the Linux ASD, or the NuttX reset entry) from RAM.
+	 * The assembly wrapper is verified by the entry-word markers; this shows
+	 * whether the copied payload bytes beyond the wrapper are correct in RAM
+	 * when the target starts.  The dump is at diag+0x150. */
+	li	$t0, 0x800021f4
+	li	$t2, 8
+	li	$t3, 0xa6820150
+	13:
+	beq	$t2, $zero, 14f
+	nop
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t3)
+	addiu	$t0, $t0, 4
+	addiu	$t3, $t3, 4
+	addiu	$t2, $t2, -1
+	b	13b
+	nop
+	14:
+	sync
+	li	$t6, 0xa6820000
 	li	$t7, 0x5052454a	/* PREJ: the next instruction transfers control */
 	sw	$t7, 0xa0($t6)
 	li	$t7, 0x4a554d50	/* JUMP: retained for compatibility */
