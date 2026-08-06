@@ -595,6 +595,10 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'sf2000: early watchdog armed' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'sf2000_buildroot: userspace alive' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
@@ -640,6 +644,10 @@ qemu-linux-handoff-smoke: FORCE
 	grep -q 'boot handoff target stage=kernel-jump' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'linux-loader: jump entry=' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'sf2000: early watchdog armed' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'sf2000_buildroot: userspace alive' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
