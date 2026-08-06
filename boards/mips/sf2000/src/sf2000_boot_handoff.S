@@ -35,6 +35,16 @@
 	.globl sf2000_boot_handoff_end
 	.ent sf2000_boot_handoff_start
 sf2000_boot_handoff_start:
+	/* The handoff diag (physical 0x06820000) may have a stale dirty KSEG0
+	 * alias in the D-cache from NuttX.  Writing it through KSEG1 is uncached,
+	 * but a later writeback of that stale line would overwrite the fresh
+	 * breadcrumbs (the physical logs show the BTHD block read back with
+	 * corrupted low bytes).  Invalidate the KSEG0 alias before the first
+	 * KSEG1 write so no stale line can clobber the record. */
+	li	$t0, 0x86820000
+	cache	0x11, 0($t0)
+	cache	0x11, 0x40($t0)
+	sync
 	li	$t6, 0xa6820000
 	sw	$zero, 0x6c($t6)
 	li	$t7, 0x42544844	/* BTHD */
