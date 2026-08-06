@@ -726,11 +726,23 @@ static void bootlog_init(void)
 	uart_puts("\n");
 	if (rc != 0 || log_file.obj.fs == (void *)0 ||
 		log_file.obj.sclust < 2 || log_file.obj.objsize < LOG_SECTOR_SIZE) {
-		loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
+		/* The bootlog.txt rename is preferred so the NuttX recovery never
+		 * collides with the sf2000_linux loader's log.txt.  A card that still
+		 * carries only log.txt must keep working, so fall back to it before
+		 * giving up on retained recovery. */
 		uart_puts("nuttx-loader: bootlog.txt unavailable rc=");
 		uart_hex((u32)rc);
-		uart_puts("\n");
-		return;
+		uart_puts(", trying log.txt\n");
+		rc = rom_f_open(&log_file, "log.txt", FA_READ);
+		if (rc != 0 || log_file.obj.fs == (void *)0 ||
+			log_file.obj.sclust < 2 ||
+			log_file.obj.objsize < LOG_SECTOR_SIZE) {
+			loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
+			uart_puts("nuttx-loader: log.txt unavailable rc=");
+			uart_hex((u32)rc);
+			uart_puts("\n");
+			return;
+		}
 	}
 
 	log_limit = log_file.obj.objsize < LOG_LIMIT ?
