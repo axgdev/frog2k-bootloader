@@ -254,14 +254,20 @@ sf2000_boot_handoff_start:
 	 * image bytes from 0xa7f01800 after staging. */
 	move	$gp, $s3
 	move	$a3, $zero
-	/* Record the first words of the incoming C entry (linux_loader_main_impl
-	 * at 0x800021f4 for the Linux ASD, or the NuttX reset entry) from RAM.
-	 * The assembly wrapper is verified by the entry-word markers; this shows
-	 * whether the copied payload bytes beyond the wrapper are correct in RAM
-	 * when the target starts.  The dump is at diag+0x150. */
-	li	$t0, 0x800021f4
-	li	$t2, 8
+	/* Diagnostic: record the payload in RAM after the writeback sweep and the
+	 * matching stage source.  bootlog084/085 showed the C-entry region
+	 * (0x800021f4) as zeros in RAM even though the entry words read back
+	 * through the cache were correct, so the copy or the writeback was not
+	 * reaching RAM.  Dump, from RAM (KSEG1, uncached):
+	 *   diag+0x150: dest 0x80001000 (assembly entry)
+	 *   diag+0x160: dest 0x800021f4 (C entry)
+	 *   diag+0x170: stage 0x870021f4 (source of the C entry)
+	 *   diag+0x180: dest 0x80020000 (deeper into the payload)
+	 * Reading through KSEG1 bypasses the cache so these are the true RAM
+	 * bytes the incoming image will execute. */
+	li	$t0, 0x80001000
 	li	$t3, 0xa6820150
+	li	$t2, 4
 	13:
 	beq	$t2, $zero, 14f
 	nop
@@ -273,6 +279,48 @@ sf2000_boot_handoff_start:
 	b	13b
 	nop
 	14:
+	li	$t0, 0xa00021f4
+	li	$t3, 0xa6820160
+	li	$t2, 4
+	15:
+	beq	$t2, $zero, 16f
+	nop
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t3)
+	addiu	$t0, $t0, 4
+	addiu	$t3, $t3, 4
+	addiu	$t2, $t2, -1
+	b	15b
+	nop
+	16:
+	li	$t0, 0xa70021f4
+	li	$t3, 0xa6820170
+	li	$t2, 4
+	17:
+	beq	$t2, $zero, 18f
+	nop
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t3)
+	addiu	$t0, $t0, 4
+	addiu	$t3, $t3, 4
+	addiu	$t2, $t2, -1
+	b	17b
+	nop
+	18:
+	li	$t0, 0xa0020000
+	li	$t3, 0xa6820180
+	li	$t2, 4
+	19:
+	beq	$t2, $zero, 20f
+	nop
+	lw	$t7, 0($t0)
+	sw	$t7, 0($t3)
+	addiu	$t0, $t0, 4
+	addiu	$t3, $t3, 4
+	addiu	$t2, $t2, -1
+	b	19b
+	nop
+	20:
 	sync
 	li	$t6, 0xa6820000
 	li	$t7, 0x5052454a	/* PREJ: the next instruction transfers control */
