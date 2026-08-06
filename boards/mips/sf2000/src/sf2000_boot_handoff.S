@@ -155,12 +155,17 @@ sf2000_boot_handoff_start:
 	li	$t7, 0x53544154	/* STAT: inherited status retained */
 	sw	$t7, 0x98($t6)
 
-	/* The fastboot contract leaves the incoming image to install its own
-	 * vectors.  Keep the retained recovery breadcrumb installed at the low
-	 * general-exception vector only: writing the ROM-selected 0x81002180
-	 * location touched the ROM window, and a fault before the target's own
-	 * vector setup is now recorded by the Linux loader / NuttX retained path
-	 * instead.  The KSEG1 write is uncached, so no cache op is needed here. */
+	/* Install the retained exception breadcrumb at both general-exception
+	 * vector locations.  The device EBase is either 0x80000000 (vector at
+	 * 0x80000180) or the ROM-selected 0x81002000 (vector at 0x81002180);
+	 * 0x01002180 is plain RAM (the vendor bootloader's own trampoline lives
+	 * there), not ROM.  Write both through KSEG1 so the target's first
+	 * exception records EXCP even if it faults before installing its own
+	 * vectors.  Record the live EBase so the next log settles which vector
+	 * the silicon actually uses. */
+	mfc0	$t7, $15, 1
+	li	$t6, 0xa6820000
+	sw	$t7, 0xac($t6)	/* diag+0xac: CP0 EBase */
 	li	$t0, 0x87ff7000
 	addiu	$t0, $t0, SF2000_BOOT_EXCEPTION_OFFSET
 	li	$t1, SF2000_BOOT_EXCEPTION_BYTES
@@ -170,11 +175,19 @@ sf2000_boot_handoff_start:
 	nop
 	lw	$t7, 0($t0)
 	sw	$t7, 0($t2)
+	sw	$t7, 0x1000($t2)	/* +0x1000 -> 0xa1002180 */
 	addiu	$t0, $t0, 4
 	addiu	$t2, $t2, 4
 	b	6b
 	addiu	$t1, $t1, -4
 	7:
+	sync
+	/* Invalidate the KSEG0 aliases of both vectors so a stale cached line
+	 * cannot hide the freshly written breadcrumb. */
+	li	$t0, 0x80000180
+	cache	0x10, 0($t0)
+	li	$t0, 0x81002180
+	cache	0x10, 0($t0)
 	sync
 	li	$t6, 0xa6820000
 	li	$t7, 0x56454354	/* VECT: retained exception vector installed */
@@ -229,11 +242,14 @@ sf2000_boot_handoff_start:
 	 * call; the rest of its code (e.g. the trace helper) is fetched from the
 	 * I-cache.  A hit-based invalidate (cache 0x10) only clears lines that are
 	 * present, which the Linux loader explicitly warns is not a sufficient
-	 * warm-boot boundary.  Use the same index invalidate the loader performs
-	 * before its kernel jump: sweep both I-cache ways across the observed
-	 * 16 KiB span so every possible alias of the replaced NuttX text is gone. */
-	li	$t0, 0x80000000
-	li	$t1, 0x80004000
+	 * warm-boot boundary.  Use the vendor index invalidate: sweep both I-cache
+	 * ways across the observed 16 KiB span.  The sweep addresses are the KSEG1
+	 * aliases of the low window (physical 0x00000000..0x00004000); the index
+	 * is derived from the physical address, so this clears every I-cache line
+	 * that could hold replaced NuttX text.  The stub itself runs from KSEG1
+	 * (uncached), so clearing index 0x100 does not disturb its own fetch. */
+	li	$t0, 0xa0000000
+	li	$t1, 0xa0004000
 	10:
 	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 0 */
 	cache	0x00, 0($t0)	/* Index_Invalidate_I, way 1 */

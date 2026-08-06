@@ -835,8 +835,13 @@ static int sf2000_boot_image(const char *path, int is_asd)
                          *stack_probe == probe ? 1u : 0u);
   }
   sf2000_boot_disable_interrupts();
+  /* Enter the handoff stub through its uncached KSEG1 alias.  The stub
+   * performs full index-based cache sweeps; running it from KSEG1 means its
+   * own instruction fetches bypass the I-cache, so the sweeps can clear every
+   * index (including the one that aliases the stub's own KSEG0 image) without
+   * disturbing the executing code. */
   handoff = (sf2000_boot_handoff_fn)(uintptr_t)
-    SF2000_BOOT_HANDOFF_ADDR;
+    (SF2000_BOOT_HANDOFF_ADDR | 0x20000000u);
   handoff(source, (uint32_t)payload_size, destination, vendor_gp);
   for (;;)
     ;
