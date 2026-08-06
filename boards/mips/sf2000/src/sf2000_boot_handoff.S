@@ -195,6 +195,16 @@ sf2000_boot_handoff_start:
 	 * subset that matches the family fastboot contract. */
 	li	$t7, 0x44434247	/* DCBG: data-cache cleanup begins */
 	sw	$t7, 0xc8($t6)
+	/* Physical bootlog084 proved the copied payload was not reaching RAM: the
+	 * retained C-entry dump at 0x800021f4 read all zeros after the jump even
+	 * though the stage was fully read.  The vendor ROM cache routine does not
+	 * reliably write the whole payload back when called from this context, so
+	 * the dirty copy lines were then discarded by a hit invalidate.  Use a
+	 * real writeback (Hit_Writeback_Inv_D) over the payload range instead:
+	 * every copied line is written to RAM and invalidated, so the incoming
+	 * image always sees the true payload bytes.  The lines are dirty with the
+	 * correct copy, never with stale NuttX data, so this cannot clobber the
+	 * image. */
 	move	$t0, $s2
 	addiu	$t1, $s1, 15
 	li	$t2, -16
@@ -204,7 +214,7 @@ sf2000_boot_handoff_start:
 	sltu	$t3, $t0, $t1
 	beq	$t3, $zero, 9f
 	nop
-	cache	0x11, 0($t0)	/* Hit_Invalidate_D */
+	cache	0x15, 0($t0)	/* Hit_Writeback_Inv_D */
 	addiu	$t0, $t0, 16
 	b	8b
 	nop
