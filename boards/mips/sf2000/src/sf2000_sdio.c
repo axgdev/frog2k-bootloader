@@ -629,7 +629,28 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
     {
       response = sf2000_sdio_native_short_response(NULL, NULL);
       (void)response;
-      up_invalidate_dcache(start, start + length);
+      /* up_invalidate_dcache is a no-op on this target, but the DMA wrote
+       * fresh card data to `start` through the bus; the CPU must not see
+       * stale cached lines.  asm volatile keeps the sweep in the binary. */
+      {
+        uintptr_t p = start & ~(uintptr_t)15u;
+        uintptr_t end = start + length;
+
+        __asm__ volatile(
+          "1:\n\t"
+          "sltu $8, %0, %1\n\t"
+          "beq $8, $zero, 2f\n\t"
+          "nop\n\t"
+          "cache 0x11, 0(%0)\n\t"
+          "addiu %0, %0, 16\n\t"
+          "b 1b\n\t"
+          "nop\n\t"
+          "2:\n\t"
+          "sync"
+          : "+r"(p)
+          : "r"(end)
+          : "$8", "memory");
+      }
     }
   if (result == 0 && count > 1u)
     result = sf2000_sdio_native_command(
@@ -835,7 +856,27 @@ static int sf2000_sdio_read_one(void *buffer, uint32_t sector)
           (dma_status & SF2000_SDIO_DMA_DONE) != 0u &&
           (dma_status & SF2000_SDIO_DMA_ERROR) == 0u)
         {
-          up_invalidate_dcache(start, start + SF2000_SDIO_SECTOR_SIZE);
+          /* up_invalidate_dcache is a no-op; invalidate the DMA destination's
+           * cached lines explicitly so the CPU reads the fresh card data. */
+          {
+            uintptr_t p = start & ~(uintptr_t)15u;
+            uintptr_t end = start + SF2000_SDIO_SECTOR_SIZE;
+
+            __asm__ volatile(
+              "1:\n\t"
+              "sltu $8, %0, %1\n\t"
+              "beq $8, $zero, 2f\n\t"
+              "nop\n\t"
+              "cache 0x11, 0(%0)\n\t"
+              "addiu %0, %0, 16\n\t"
+              "b 1b\n\t"
+              "nop\n\t"
+              "2:\n\t"
+              "sync"
+              : "+r"(p)
+              : "r"(end)
+              : "$8", "memory");
+          }
           return 0;
         }
 
