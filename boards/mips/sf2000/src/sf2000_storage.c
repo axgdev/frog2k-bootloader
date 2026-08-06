@@ -2022,7 +2022,14 @@ static int sf2000_storage_read_file_manual(const char *path,
             {
               bytes = remaining;
             }
-          memcpy((sf2000_u8 *)destination + total,
+          /* Write the staged bytes through the uncached KSEG1 alias.  The
+           * physical HC15xx does not reliably write back dirty KSEG0 lines to
+           * RAM (up_flush_dcache is a no-op without CONFIG_ARCH_DCACHE), so a
+           * cached write leaves the file only in the D-cache; the handoff and
+           * the incoming image then read stale or zero RAM.  An uncached
+           * write reaches RAM directly and is what the fastboot chain relies
+           * on for the staged file. */
+          memcpy((sf2000_u8 *)((uintptr_t)destination + 0x20000000u) + total,
                  sf2000_storage_file_buffer, bytes);
           sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_READ_DONE,
                                       (sf2000_u32)sector, bytes);

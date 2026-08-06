@@ -55,7 +55,16 @@ sf2000_boot_handoff_start:
 	move	$s3, $a3
 
 	move	$t0, $a0
-	move	$t2, $a2
+	/* Write the destination through its uncached KSEG1 alias.  The physical
+	 * HC15xx does not reliably write dirty KSEG0 lines back to RAM (the vendor
+	 * ROM cache routine is a hit-writeback that does not help from this
+	 * context, and NuttX up_flush_dcache is a no-op), so a cached copy would
+	 * leave the payload only in the D-cache and the incoming image would fetch
+	 * stale or zero RAM.  Writing the payload uncached reaches RAM directly,
+	 * which is what the fastboot chain and the stock loader rely on.  The
+	 * source is read through KSEG0 (the staged file is already in RAM). */
+	li	$t2, 0x20000000
+	or	$t2, $t2, $a2
 
 	/* The source is already the cached fastboot stage.  Copy to KSEG0 exactly
 	 * like Unifrog fastboot stage-1; the vendor cache routine then writes the
