@@ -816,7 +816,24 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
   printf("sf2000-bootloader: handoff %s bytes=%u dest=0x%08x\n",
          path, (unsigned int)payload_size, (unsigned int)destination);
-  sf2000_watchdog_handoff_arm();
+  {
+    int is_linux = 0;
+
+    /* The SF2000 linux-loader wraps an ELF payload at the ASD 0x200
+     * prefix; stock firmware and unifrog do not.  Detect it so the
+     * watchdog is handed off disabled to linux (the kernel disarms it
+     * after early boot) while everything else is armed: a stall then
+     * becomes a recoverable reset instead of a permanent hang. */
+    if (is_asd && file_size > (SF2000_BOOT_ASD_HEADER + 4u))
+      {
+        uint32_t payload_magic =
+          sf2000_boot_le32(stage + SF2000_BOOT_ASD_HEADER);
+
+        if (payload_magic == 0x464c457fu)  /* ELF */
+          is_linux = 1;
+      }
+    sf2000_watchdog_handoff_arm(!is_linux);
+  }
   sf2000_display_handoff_idle();
   sf2000_sdio_handoff_reset();
   {

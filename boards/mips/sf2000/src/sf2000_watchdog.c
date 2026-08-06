@@ -63,18 +63,29 @@ void sf2000_watchdog_stop(void)
   sf2000_watchdog_disable();
 }
 
-void sf2000_watchdog_handoff_arm(void)
+void sf2000_watchdog_handoff_arm(int arm)
 {
-  /* Match the vendor ASD-boot contract: the ROM disables WDT0 before
-   * entering a payload (the stock and fastboot chains inherit that).  An
-   * externally-armed guard would reset a payload that boots correctly but
-   * does not feed WDT0 within the guard period, and a watchdog reset is
-   * indistinguishable from a hang in the retained log.  The retained
-   * boundary marker is kept; the incoming image owns the watchdog from here. */
+  /* The ROM (and the vendor ASD-boot contract) leave WDT0 owned by the
+   * incoming payload.  Most payloads feed WDT0 themselves (stock firmware,
+   * unifrog), so arming it here turns a permanent stall into a recoverable
+   * reset: the retained journal survives the reset and is copied to log.txt
+   * on the next boot.  The linux-loader is the exception: it does not feed
+   * WDT0, so it is handed off with the watchdog disabled and the kernel
+   * disarms it after early boot instead. */
   g_watchdog_active = 0;
-  sf2000_watchdog_disable();
-  sf2000_retained_mark("nuttx-handoff-watchdog-disabled",
-                       SF2000_RETAINED_KIND_BOOT, 0u);
+  if (arm)
+    {
+      sf2000_watchdog_load(SF2000_WDT_HANDOFF_COUNT);
+      sf2000_retained_mark("nuttx-handoff-watchdog-armed",
+                           SF2000_RETAINED_KIND_BOOT,
+                           (uint32_t)SF2000_WDT_HANDOFF_COUNT);
+    }
+  else
+    {
+      sf2000_watchdog_disable();
+      sf2000_retained_mark("nuttx-handoff-watchdog-disabled",
+                           SF2000_RETAINED_KIND_BOOT, 0u);
+    }
 }
 
 void sf2000_watchdog_storage_begin(uint32_t sector)

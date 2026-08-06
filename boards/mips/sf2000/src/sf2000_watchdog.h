@@ -8,7 +8,7 @@
 void sf2000_watchdog_initialize(void);
 void sf2000_watchdog_pet(void);
 void sf2000_watchdog_stop(void);
-void sf2000_watchdog_handoff_arm(void);
+void sf2000_watchdog_handoff_arm(int arm);
 void sf2000_watchdog_storage_begin(uint32_t sector);
 void sf2000_watchdog_storage_end(uint32_t sector, int result);
 
