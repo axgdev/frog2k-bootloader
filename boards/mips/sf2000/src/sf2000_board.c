@@ -1304,6 +1304,29 @@ void sf2000_display_handoff_idle(int is_linux)
   sf2000_retained_mark("nuttx-display-handoff-idle",
                        SF2000_RETAINED_KIND_BOOT,
                        SF2000_REG32(SF2000_GMA_CTL));
+
+  /* Persistent companion to the Linux screen daemon's disp-state kmsg
+   * records: the exact GMA/VOU/SYSIO state the incoming image inherits when
+   * it starts.  Comparing these with the direct-boot baseline isolates
+   * handoff-only display corruption that QEMU cannot reproduce. */
+  sf2000_retained_mark("nuttx-handoff-gma-ctl-hw",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_GMA_CTL_HW));
+  sf2000_retained_mark("nuttx-handoff-gma-dmba-hw",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_GMA_DMBA_HW));
+  sf2000_retained_mark("nuttx-handoff-vou-mode",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_VOU_MODE));
+  sf2000_retained_mark("nuttx-handoff-vou-ctrl",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_VOU_CTRL));
+  sf2000_retained_mark("nuttx-handoff-sys-clk",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_SYSIO_CLOCK_CTRL));
+  sf2000_retained_mark("nuttx-handoff-rgb-source",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_SYSIO_RGB_SOURCE));
 }
 
 

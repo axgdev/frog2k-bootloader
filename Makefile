@@ -603,6 +603,17 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'sf2000_buildroot: userspace alive' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'sf2000-screen: disp-state inherited' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'sf2000-screen: raster-wait ok' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'sf2000-screen: te-condition done, TE streaming stopped' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'sf2000-screen: disp-state handoff-done' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	! grep -Eq 'sf2000-screen: raster-wait fail|sf2000-screen: rgb-handoff abort|sf2000-screen: te-condition fail' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
 	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
