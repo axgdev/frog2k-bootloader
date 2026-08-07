@@ -1218,14 +1218,18 @@ void sf2000_display_handoff_idle(void)
   control = SF2000_REG32(SF2000_GMA_CTL_ALT);
   SF2000_REG32(SF2000_GMA_CTL_ALT) = control & ~1u;
 
+  /* Publish the finished context expected by the handoff oracle, then reset
+   * the GE consumer so Linux does not inherit NuttX's internal queue pointer.
+   * The reset deliberately leaves the VOU/RGB/panel state untouched. */
   context = (volatile uint32_t *)SF2000_KSEG1(SF2000_GE_QUEUE_PHYS);
   context[2] = 1u; /* is_finish: no work is outstanding */
   context[6] = SF2000_REG32(SF2000_GE_HQ_LAST) + sizeof(uint32_t);
   __asm__ volatile ("sync" : : : "memory");
   SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
+  sf2000_ge_handoff_reset();
 
-  /* Give the engines a frame boundary to drain any in-flight transaction
-   * before the incoming image owns the memory bus. */
+  /* Give the reset and any in-flight bus transaction a frame boundary before
+   * the incoming image owns the memory bus. */
   up_mdelay(2u);
 
   sf2000_retained_mark("nuttx-display-handoff-idle",

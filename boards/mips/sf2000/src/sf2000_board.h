@@ -12,6 +12,7 @@ void sf2000_display_handoff_idle(void);
 
 int sf2000_ge_initialize(void);
 int sf2000_ge_copy_frame(void);
+void sf2000_ge_handoff_reset(void);
 
 struct sf2000_input;
 struct sf2000_audio;

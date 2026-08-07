@@ -225,6 +225,47 @@ static int sf2000_ge_submit_copy(void)
   return 0;
 }
 
+void sf2000_ge_handoff_reset(void)
+{
+  uint32_t reset;
+  uint32_t control;
+  volatile uint32_t *context = sf2000_ge_context();
+
+  /* Linux probes the same HCGE instance immediately after this handoff.
+   * Give an active NuttX transaction its bounded normal drain window first;
+   * if it remains busy, the reset below is the hard ownership boundary.
+   * Reset the hardware consumer, not only the software context: otherwise
+   * the old NuttX queue position can survive the MMIO pointer rewrite and
+   * surface only after several Linux submissions (run 121 failed on frame 4).
+   * Keep the clock enabled so the reset pulse is observed by the peripheral. */
+  (void)sf2000_ge_wait();
+  reset = SF2000_REG32(SF2000_GE_RESET_REG);
+  SF2000_REG32(SF2000_GE_RESET_REG) = reset | SF2000_GE_RESET_BIT;
+  up_udelay(10u);
+  SF2000_REG32(SF2000_GE_RESET_REG) = reset & ~SF2000_GE_RESET_BIT;
+
+  memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
+  context[0] = SF2000_GE_QUEUE_MIN;
+  context[1] = SF2000_GE_QUEUE_MAX;
+  context[2] = 1u;
+  context[4] = 0u;
+  context[5] = SF2000_GE_QUEUE_MAX;
+  context[6] = SF2000_GE_QUEUE_MIN;
+  __asm__ volatile ("sync" : : : "memory");
+  SF2000_REG32(SF2000_GE_HQ_FIRST) = SF2000_GE_QUEUE_MIN;
+  SF2000_REG32(SF2000_GE_HQ_LAST) = SF2000_GE_QUEUE_MIN;
+  SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
+  control = SF2000_REG32(SF2000_GE_CTRL);
+  SF2000_REG32(SF2000_GE_CTRL) = control &
+    ~(SF2000_GE_IRQ_ENABLE | SF2000_GE_SW_ACCESS);
+  SF2000_REG32(SF2000_GE_START) =
+    SF2000_REG32(SF2000_GE_START) & ~3u;
+  __asm__ volatile ("sync" : : : "memory");
+  sf2000_retained_mark("nuttx-ge-handoff-reset",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_GE_QUEUE_MIN);
+}
+
 int sf2000_ge_copy_frame(void)
 {
   sf2000_ge_trace_once(1u << 9, "nuttx-ge-copy-enter", g_ge_frames);
