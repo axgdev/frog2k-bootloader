@@ -1202,7 +1202,7 @@ void board_autoled_off(int led)
   (void)led;
 }
 
-void sf2000_display_handoff_idle(void)
+void sf2000_display_handoff_idle(int is_linux)
 {
   uint32_t control;
   volatile uint32_t *context;
@@ -1212,6 +1212,10 @@ void sf2000_display_handoff_idle(void)
    * direction bit that differs between the direct vendor boot and the
    * bootloader path in run 123/run 124. */
   sf2000_input_handoff_reset();
+  if (is_linux)
+    {
+      sf2000_input_handoff_release_panel();
+    }
 
   /* The direct handoff leaves the selected image to own the hardware, so the
    * NuttX-owned scanout and blitter must be quiesced first.  The GMA engine
@@ -1226,7 +1230,8 @@ void sf2000_display_handoff_idle(void)
 
   /* Publish the finished context expected by the handoff oracle, then reset
    * the GE consumer so Linux does not inherit NuttX's internal queue pointer.
-   * The reset deliberately leaves the VOU/RGB/panel state untouched. */
+   * The reset leaves VOU/RGB timing and panel pinmux state untouched; the
+   * Linux-only GPIO release above is the deliberate panel-bus exception. */
   context = (volatile uint32_t *)SF2000_KSEG1(SF2000_GE_QUEUE_PHYS);
   context[2] = 1u; /* is_finish: no work is outstanding */
   context[6] = SF2000_REG32(SF2000_GE_HQ_LAST) + sizeof(uint32_t);

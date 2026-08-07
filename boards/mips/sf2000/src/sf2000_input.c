@@ -17,6 +17,8 @@
 #define SF2000_PIN_L26    26u
 #define SF2000_PIN_L27    27u
 #define SF2000_PIN_R07    7u
+#define SF2000_PANEL_L_DIRECTION_MASK 0x000004feu
+#define SF2000_PANEL_T_DIRECTION_MASK 0x00007e7fu
 #define SF2000_KEY_COUNT  12u
 #define SF2000_KEY_BITS   16u
 #define SF2000_DETECT_POLLS 3u
@@ -313,6 +315,72 @@ void sf2000_input_handoff_reset(void)
                        SF2000_RETAINED_KIND_BOOT,
                        ((direction & (1u << SF2000_PIN_L24)) != 0u ? 1u : 0u) |
                        ((output & (1u << SF2000_PIN_L24)) != 0u ? 2u : 0u));
+}
+
+void sf2000_input_handoff_release_panel(void)
+{
+  uint32_t ldirection;
+  uint32_t tdirection;
+  uint32_t loutput;
+  uint32_t toutput;
+  unsigned int pin;
+
+  /* Linux starts its panel probe with the MCU bus pins released: compared
+   * with direct vendor boot, the only remaining run-125 difference was
+   * GPIO-L 0x000004fe and GPIO-T 0x00007e7f.  Release exactly those panel
+   * control/data pins (the complete observed L01-L10 delta), preserving L00,
+   * keypad, backlight, and unrelated GPIO
+   * ownership.  Pull the outputs low before making them inputs, so there is
+   * no high-to-floating handoff edge on the shared panel bus. */
+  ldirection = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_DIRECTION);
+  tdirection = SF2000_REG32(SF2000_GPIO_T_BASE + SF2000_GPIO_DIRECTION);
+  loutput = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_OUTPUT);
+  toutput = SF2000_REG32(SF2000_GPIO_T_BASE + SF2000_GPIO_OUTPUT);
+  sf2000_retained_mark("nuttx-panel-handoff-before-l-dir",
+                       SF2000_RETAINED_KIND_BOOT, ldirection);
+  sf2000_retained_mark("nuttx-panel-handoff-before-t-dir",
+                       SF2000_RETAINED_KIND_BOOT, tdirection);
+  sf2000_retained_mark("nuttx-panel-handoff-before-l-out",
+                       SF2000_RETAINED_KIND_BOOT, loutput);
+  sf2000_retained_mark("nuttx-panel-handoff-before-t-out",
+                       SF2000_RETAINED_KIND_BOOT, toutput);
+
+  loutput &= ~SF2000_PANEL_L_DIRECTION_MASK;
+  toutput &= ~SF2000_PANEL_T_DIRECTION_MASK;
+  SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_OUTPUT) = loutput;
+  SF2000_REG32(SF2000_GPIO_T_BASE + SF2000_GPIO_OUTPUT) = toutput;
+
+  for (pin = 1u; pin <= 10u; pin++)
+    {
+      pin_gpio(pin, 0);
+    }
+  for (pin = 0u; pin <= 6u; pin++)
+    {
+      pin_gpio(96u + pin, 0);
+    }
+  for (pin = 9u; pin <= 14u; pin++)
+    {
+      pin_gpio(96u + pin, 0);
+    }
+
+  ldirection = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_DIRECTION);
+  tdirection = SF2000_REG32(SF2000_GPIO_T_BASE + SF2000_GPIO_DIRECTION);
+  loutput = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_OUTPUT);
+  toutput = SF2000_REG32(SF2000_GPIO_T_BASE + SF2000_GPIO_OUTPUT);
+  sf2000_retained_mark("nuttx-panel-handoff-reset-l-dir",
+                       SF2000_RETAINED_KIND_BOOT, ldirection);
+  sf2000_retained_mark("nuttx-panel-handoff-reset-t-dir",
+                       SF2000_RETAINED_KIND_BOOT, tdirection);
+  sf2000_retained_mark("nuttx-panel-handoff-reset-l-out",
+                       SF2000_RETAINED_KIND_BOOT, loutput);
+  sf2000_retained_mark("nuttx-panel-handoff-reset-t-out",
+                       SF2000_RETAINED_KIND_BOOT, toutput);
+  /* Low 16 bits report residual L direction bits; high 16 bits report
+   * residual T direction bits.  Zero is the direct-Linux postcondition. */
+  sf2000_retained_mark("nuttx-panel-handoff-post",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (ldirection & SF2000_PANEL_L_DIRECTION_MASK) |
+                       ((tdirection & SF2000_PANEL_T_DIRECTION_MASK) << 16));
 }
 
 void sf2000_input_poll(struct sf2000_input *input)

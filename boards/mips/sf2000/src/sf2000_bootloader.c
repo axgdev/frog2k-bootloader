@@ -841,8 +841,8 @@ static int sf2000_boot_image(const char *path, int is_asd)
           }
       }
     sf2000_watchdog_handoff_arm(!is_linux);
+    sf2000_display_handoff_idle(is_linux);
   }
-  sf2000_display_handoff_idle();
   sf2000_sdio_handoff_reset();
   {
     /* The incoming Linux loader sets its transient stack at 0x879f0000

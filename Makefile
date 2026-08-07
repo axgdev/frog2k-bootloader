@@ -567,6 +567,8 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x00000000 name=nuttx-input-handoff-post' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00000000 name=nuttx-panel-handoff-post' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -qi 'handoff /media/mmcblk0/bios/linux.asd' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \

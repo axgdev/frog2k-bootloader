@@ -22,6 +22,7 @@ struct sf2000_input
 
 void sf2000_input_initialize(struct sf2000_input *input);
 void sf2000_input_handoff_reset(void);
+void sf2000_input_handoff_release_panel(void);
 void sf2000_input_poll(struct sf2000_input *input);
 uint32_t sf2000_input_buttons(const struct sf2000_input *input);
 int16_t sf2000_input_state(const struct sf2000_input *input,
