@@ -65,13 +65,10 @@ void sf2000_watchdog_stop(void)
 
 void sf2000_watchdog_handoff_arm(int arm)
 {
-  /* The ROM (and the vendor ASD-boot contract) leave WDT0 owned by the
-   * incoming payload.  Most payloads feed WDT0 themselves (stock firmware,
-   * unifrog), so arming it here turns a permanent stall into a recoverable
-   * reset: the retained journal survives the reset and is copied to log.txt
-   * on the next boot.  The linux-loader is the exception: it does not feed
-   * WDT0, so it is handed off with the watchdog disabled and the kernel
-   * disarms it after early boot instead. */
+  /* Most payloads feed WDT0 themselves (stock firmware, unifrog), so arm a
+   * bounded guard for those images.  The Linux loader is handed off with
+   * WDT0 disabled because its flat loader does not feed the NuttX watchdog;
+   * it owns watchdog setup after early kernel boot. */
   g_watchdog_active = 0;
   if (arm)
     {

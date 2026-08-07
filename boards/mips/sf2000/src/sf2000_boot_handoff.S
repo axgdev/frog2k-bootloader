@@ -64,6 +64,29 @@ sf2000_boot_handoff_start:
 	move	$s2, $a2
 	move	$s3, $a3
 
+	/* The destination still contains the running NuttX image.  Invalidate
+	 * every destination D-cache line before writing the new image through
+	 * KSEG1.  This is deliberately Hit_Invalidate_D, not writeback: RAM is
+	 * about to receive the authoritative payload and any dirty NuttX line
+	 * written back after the copy would corrupt the incoming loader/kernel.
+	 * The later Hit_Writeback_Inv_D pass is then harmless because these lines
+	 * are no longer dirty cache aliases of the old image. */
+	move	$t0, $a2
+	addiu	$t1, $a1, 15
+	li	$t2, -16
+	and	$t1, $t1, $t2
+	addu	$t1, $t0, $t1
+	0:
+	sltu	$t3, $t0, $t1
+	beq	$t3, $zero, 0f
+	nop
+	cache	0x11, 0($t0)	/* Hit_Invalidate_D */
+	addiu	$t0, $t0, 16
+	b	0b
+	nop
+	0:
+	sync
+
 	move	$t0, $a0
 	/* Write the destination through its uncached KSEG1 alias.  The physical
 	 * HC15xx does not reliably write dirty KSEG0 lines back to RAM (the vendor

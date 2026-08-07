@@ -50,6 +50,7 @@
   (SF2000_BOOT_STAGE_END_PHYS - SF2000_BOOT_STAGE_PHYS)
 #define SF2000_BOOT_FASTBOOT_PHYS 0x07fe0000u
 #define SF2000_BOOT_ASD_HEADER 0x200u
+#define SF2000_BOOT_ASD_IMAGE_OFFSET 0x1000u
 #define SF2000_BOOT_ASD_ENTRY_OFFSET 0xe00u
 #define SF2000_BOOT_ASD_DEST 0x80000200u
 #define SF2000_BOOT_BIN_DEST 0x80001000u
@@ -819,18 +820,25 @@ static int sf2000_boot_image(const char *path, int is_asd)
   {
     int is_linux = 0;
 
-    /* The SF2000 linux-loader wraps an ELF payload at the ASD 0x200
-     * prefix; stock firmware and unifrog do not.  Detect it so the
-     * watchdog is handed off disabled to linux (the kernel disarms it
-     * after early boot) while everything else is armed: a stall then
-     * becomes a recoverable reset instead of a permanent hang. */
-    if (is_asd && file_size > (SF2000_BOOT_ASD_HEADER + 4u))
+    /* The Linux ASD contains a flat loader image: its first executable words
+     * are at the fixed ASD image offset 0x1000, not at the 0x200 LCFG prefix.
+     * Keep the path check as the primary discriminator and require the
+     * loader's stable entry words as a guard against a renamed stock image.
+     * Stock ASD/unifrog payloads therefore retain the recoverable watchdog
+     * guard, while Linux receives the vendor-disabled watchdog contract. */
+    if (is_asd && file_size > SF2000_BOOT_ASD_IMAGE_OFFSET + 8u)
       {
-        uint32_t payload_magic =
-          sf2000_boot_le32(stage + SF2000_BOOT_ASD_HEADER);
+        uint32_t loader_word0 =
+          sf2000_boot_le32(stage + SF2000_BOOT_ASD_IMAGE_OFFSET);
+        uint32_t loader_word1 =
+          sf2000_boot_le32(stage + SF2000_BOOT_ASD_IMAGE_OFFSET + 4u);
 
-        if (payload_magic == 0x464c457fu)  /* ELF */
-          is_linux = 1;
+        if (sf2000_boot_ends_with_ci(path, "linux.asd") &&
+            loader_word0 == 0x3c08a682u &&
+            loader_word1 == 0x3c098682u)
+          {
+            is_linux = 1;
+          }
       }
     sf2000_watchdog_handoff_arm(!is_linux);
   }
