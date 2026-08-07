@@ -281,6 +281,40 @@ void sf2000_input_initialize(struct sf2000_input *input)
   pin_gpio(SF2000_PIN_L27, 0);
 }
 
+void sf2000_input_handoff_reset(void)
+{
+  uint32_t direction;
+  uint32_t output;
+
+  /* L24 is the SF2000 keypad clock.  NuttX leaves it as a high output after
+   * its last scan, while the vendor/Linux boot path starts with that line
+   * released.  Drive it low before changing direction so the handoff cannot
+   * leave a live clock edge or a high output latch behind.  Do not reset the
+   * whole GPIO bank: L23/L25/L26/L27 have board-specific input-scan roles. */
+  direction = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_DIRECTION);
+  output = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_OUTPUT);
+  sf2000_retained_mark("nuttx-input-handoff-before-dir",
+                       SF2000_RETAINED_KIND_BOOT, direction);
+  sf2000_retained_mark("nuttx-input-handoff-before-out",
+                       SF2000_RETAINED_KIND_BOOT, output);
+
+  gpio_set(SF2000_PIN_L24, 0);
+  pin_gpio(SF2000_PIN_L24, 0);
+
+  direction = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_DIRECTION);
+  output = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_OUTPUT);
+  sf2000_retained_mark("nuttx-input-handoff-reset-dir",
+                       SF2000_RETAINED_KIND_BOOT, direction);
+  sf2000_retained_mark("nuttx-input-handoff-reset-out",
+                       SF2000_RETAINED_KIND_BOOT, output);
+  /* A compact machine-checkable postcondition: bit 0 means L24 is still an
+   * output, bit 1 means its output latch is still high. */
+  sf2000_retained_mark("nuttx-input-handoff-post",
+                       SF2000_RETAINED_KIND_BOOT,
+                       ((direction & (1u << SF2000_PIN_L24)) != 0u ? 1u : 0u) |
+                       ((output & (1u << SF2000_PIN_L24)) != 0u ? 2u : 0u));
+}
+
 void sf2000_input_poll(struct sf2000_input *input)
 {
   uint32_t keys;

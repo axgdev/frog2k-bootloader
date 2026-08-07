@@ -1207,6 +1207,12 @@ void sf2000_display_handoff_idle(void)
   uint32_t control;
   volatile uint32_t *context;
 
+  /* Release the NuttX keypad clock before Linux reuses the same GPIO bank.
+   * This is intentionally separate from display quiescing: L24 is the only
+   * direction bit that differs between the direct vendor boot and the
+   * bootloader path in run 123/run 124. */
+  sf2000_input_handoff_reset();
+
   /* The direct handoff leaves the selected image to own the hardware, so the
    * NuttX-owned scanout and blitter must be quiesced first.  The GMA engine
    * continuously scans its descriptor and framebuffer; leaving it live lets

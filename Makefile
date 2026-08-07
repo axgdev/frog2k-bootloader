@@ -565,6 +565,8 @@ qemu-linux-handoff-smoke: FORCE
 		test $$? -eq 124
 	grep -q 'name=bootloader-asd-direct' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00000000 name=nuttx-input-handoff-post' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -qi 'handoff /media/mmcblk0/bios/linux.asd' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \
