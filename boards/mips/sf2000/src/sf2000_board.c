@@ -1202,9 +1202,70 @@ void board_autoled_off(int led)
   (void)led;
 }
 
-void sf2000_display_handoff_idle(int is_linux)
+static void sf2000_gma_disable_for_handoff(void)
 {
   uint32_t control;
+  uint32_t control_alt;
+  uint32_t mask0;
+  uint32_t mask1;
+  uint32_t control_hw = 0u;
+  unsigned int elapsed;
+  unsigned int attempt;
+
+  /* GMA_CTL and GMA_CTL_ALT are staging registers.  The HC15xx compositor
+   * applies them at a frame boundary only when the corresponding mask
+   * transaction is committed.  A bare control write can therefore leave
+   * Linux with a readable disabled staging value while the old descriptor is
+   * still live in the hardware raster. */
+  control = SF2000_REG32(SF2000_GMA_CTL);
+  control_alt = SF2000_REG32(SF2000_GMA_CTL_ALT);
+  mask0 = SF2000_REG32(SF2000_GMA_MASK);
+  mask1 = SF2000_REG32(SF2000_GMA_MASK_ALT);
+
+  /* The hardware mirror is the ownership oracle; staging readback is not.
+   * Repeat the complete transaction if the first frame-boundary window does
+   * not show the disable.  Some early silicon revisions expose the mirror
+   * late while the raster clock is being stopped, so the bounded retry is
+   * safer than either trusting staging readback or halting the boot chain. */
+  for (attempt = 0; attempt < 3u; attempt++)
+    {
+      SF2000_REG32(SF2000_GMA_MASK) = mask0 | 1u;
+      SF2000_REG32(SF2000_GMA_MASK_ALT) = mask1 | 1u;
+      SF2000_REG32(SF2000_GMA_CTL) = control & ~1u;
+      SF2000_REG32(SF2000_GMA_CTL_ALT) = control_alt & ~1u;
+      __asm__ volatile ("sync" : : : "memory");
+      SF2000_REG32(SF2000_GMA_MASK) = mask0;
+      SF2000_REG32(SF2000_GMA_MASK_ALT) = mask1;
+
+      for (elapsed = 0; elapsed < 40u; elapsed++)
+        {
+          control_hw = SF2000_REG32(SF2000_GMA_CTL_HW);
+          if ((control_hw & 1u) == 0u)
+            {
+              break;
+            }
+          up_mdelay(1u);
+        }
+
+      if ((control_hw & 1u) == 0u)
+        {
+          break;
+        }
+    }
+
+  sf2000_retained_raw_mark(0x46u, control_hw);
+  sf2000_retained_mark("nuttx-gma-handoff-disabled",
+                       SF2000_RETAINED_KIND_BOOT, control_hw);
+  if ((control_hw & 1u) != 0u)
+    {
+      sf2000_retained_mark("nuttx-gma-handoff-timeout",
+                           SF2000_RETAINED_KIND_BOOT,
+                           (attempt << 16) | elapsed);
+    }
+}
+
+void sf2000_display_handoff_idle(int is_linux)
+{
   volatile uint32_t *context;
 
   /* Release the NuttX keypad clock before Linux reuses the same GPIO bank.
@@ -1223,10 +1284,7 @@ void sf2000_display_handoff_idle(int is_linux)
    * it keep reading low RAM while the incoming image is copied and started.
    * Match the vendor power path: disable layer 0 on both compositor banks,
    * then publish a finished GE command context so the blitter drains. */
-  control = SF2000_REG32(SF2000_GMA_CTL);
-  SF2000_REG32(SF2000_GMA_CTL) = control & ~1u;
-  control = SF2000_REG32(SF2000_GMA_CTL_ALT);
-  SF2000_REG32(SF2000_GMA_CTL_ALT) = control & ~1u;
+  sf2000_gma_disable_for_handoff();
 
   /* Publish the finished context expected by the handoff oracle, then reset
    * the GE consumer so Linux does not inherit NuttX's internal queue pointer.
@@ -1247,6 +1305,7 @@ void sf2000_display_handoff_idle(int is_linux)
                        SF2000_RETAINED_KIND_BOOT,
                        SF2000_REG32(SF2000_GMA_CTL));
 }
+
 
 void sf2000_boardinitialize(void)
 {
