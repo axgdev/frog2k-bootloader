@@ -1273,9 +1273,26 @@ void sf2000_display_handoff_idle(int is_linux)
    * direction bit that differs between the direct vendor boot and the
    * bootloader path in run 123/run 124. */
   sf2000_input_handoff_reset();
+
+  /*
+   * Linux handoff is different from the normal frontend return: the panel
+   * RGB pads are about to be released, so never leave the VOU clock/data
+   * source driving a live raster into pads that are becoming GPIO inputs.
+   * Runs 155..167 showed the resulting frequency-like scrambled pixels even
+   * after Linux replayed every panel command and reset the GMA descriptor.
+   * Stop the RGB output before changing pad ownership; SYS_LCD_SETUP remains
+   * set as the handoff discriminator and Linux will establish the stream
+   * again after its panel/GMA transaction.
+   */
   if (is_linux)
     {
-      sf2000_input_handoff_release_panel();
+      SF2000_REG32(SF2000_VOU_RGB_ENABLE) = 0u;
+      __asm__ volatile ("sync" : : : "memory");
+      /* Allow the output gate to cross a complete panel timing interval
+       * before any RGB pad becomes GPIO.  There is no reliable public frame
+       * counter on all HC15 revisions; the existing 2 ms handoff barrier is
+       * the conservative vendor timing used elsewhere in this path. */
+      up_mdelay(2u);
     }
 
   /* The direct handoff leaves the selected image to own the hardware, so the
@@ -1285,6 +1302,12 @@ void sf2000_display_handoff_idle(int is_linux)
    * Match the vendor power path: disable layer 0 on both compositor banks,
    * then publish a finished GE command context so the blitter drains. */
   sf2000_gma_disable_for_handoff();
+
+  if (is_linux)
+    {
+      /* Release only after VOU and GMA are quiet. */
+      sf2000_input_handoff_release_panel();
+    }
 
   /* Publish the finished context expected by the handoff oracle, then reset
    * the GE consumer so Linux does not inherit NuttX's internal queue pointer.

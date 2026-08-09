@@ -567,7 +567,16 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x00000000 name=nuttx-input-handoff-post' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -q 'value=0x00000000 name=nuttx-panel-handoff-post' \
+	# Linux handoff parks RGB/data/control pads as GPIO outputs, keeps L08/TE
+	# as an input, and leaves reset/strobes deasserted. It must not leave the
+	# RGB/column bus floating as inputs.
+	grep -q 'value=0x7e7f04fe name=nuttx-panel-handoff-post' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00030402 name=nuttx-panel-handoff-latch-post' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00010001 name=nuttx-panel-handoff-parked-v1' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00000000 name=nuttx-panel-handoff-te-post' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -qi 'handoff /media/mmcblk0/bios/linux.asd' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
@@ -603,13 +612,17 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'sf2000_buildroot: userspace alive' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -q 'sf2000-screen: disp-state inherited' \
+	# Register dumps are gated behind SF2000_DISPLAY_DIAG=1 and are not part
+	# of the default QEMU command line. Assert the always-on completion path
+	# instead: TE conditioning, first GE frame, service readiness, and the
+	# first visible frontend frame.
+	grep -q 'name=nuttx-panel-te-conditioned' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -q 'sf2000-screen: raster-wait ok' \
+	grep -q 'sf2000: uart: .*sf2000-screen: first GE frame complete' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -q 'sf2000-screen: te-condition done, TE streaming stopped' \
+	grep -q 'sf2000: uart: .*sf2000-perf: screen-service-ready-us=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -q 'sf2000-screen: disp-state handoff-done' \
+	grep -q 'sf2000: uart: .*sf2000-powerd: frontend first frame visible' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	! grep -Eq 'sf2000-screen: raster-wait fail|sf2000-screen: rgb-handoff abort|sf2000-screen: te-condition fail' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \

@@ -345,22 +345,42 @@ void sf2000_input_handoff_release_panel(void)
   sf2000_retained_mark("nuttx-panel-handoff-before-t-out",
                        SF2000_RETAINED_KIND_BOOT, toutput);
 
+  /*
+   * Park the shared bus as a quiet, driven idle instead of disconnecting it.
+   * The previous release changed L07 (DOTCLK), RGB data, and sync/control
+   * pads to GPIO inputs.  That left the rotated panel's column/data axis
+   * floating during the loader-to-Linux interval; a 2 ms VOU delay cannot
+   * repair the resulting electrical state.  Linux will explicitly retake
+   * these pads, so keep them GPIO-owned but driven at a benign level until
+   * that happens.  The latches are cleared before direction changes to avoid
+   * a high-to-low edge on the shared bus.
+   */
   loutput &= ~SF2000_PANEL_L_DIRECTION_MASK;
   toutput &= ~SF2000_PANEL_T_DIRECTION_MASK;
+  /* Park inactive strobes high, deassert panel reset, and keep DOTCLK/data
+   * low. L08 is TE (panel output), so its latch is irrelevant while it is
+   * left as an input below. */
+  loutput |= (1u << 1) | (1u << 10);
+  toutput |= (1u << 0) | (1u << 1);
   SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_OUTPUT) = loutput;
   SF2000_REG32(SF2000_GPIO_T_BASE + SF2000_GPIO_OUTPUT) = toutput;
 
-  for (pin = 1u; pin <= 10u; pin++)
+  for (pin = 1u; pin <= 7u; pin++)
     {
-      pin_gpio(pin, 0);
+      pin_gpio(pin, 1);
+    }
+  pin_gpio(8u, 0); /* L08: panel TE input */
+  for (pin = 9u; pin <= 10u; pin++)
+    {
+      pin_gpio(pin, 1);
     }
   for (pin = 0u; pin <= 6u; pin++)
     {
-      pin_gpio(96u + pin, 0);
+      pin_gpio(96u + pin, 1);
     }
   for (pin = 9u; pin <= 14u; pin++)
     {
-      pin_gpio(96u + pin, 0);
+      pin_gpio(96u + pin, 1);
     }
 
   ldirection = SF2000_REG32(SF2000_GPIO_L_BASE + SF2000_GPIO_DIRECTION);
@@ -376,11 +396,25 @@ void sf2000_input_handoff_release_panel(void)
   sf2000_retained_mark("nuttx-panel-handoff-reset-t-out",
                        SF2000_RETAINED_KIND_BOOT, toutput);
   /* Low 16 bits report residual L direction bits; high 16 bits report
-   * residual T direction bits.  Zero is the direct-Linux postcondition. */
+   * residual T direction bits.  L08 deliberately remains set because TE is
+   * a panel output and must stay an input; all RGB/data/control pads are
+   * driven outputs and reset is deasserted high. */
   sf2000_retained_mark("nuttx-panel-handoff-post",
                        SF2000_RETAINED_KIND_BOOT,
                        (ldirection & SF2000_PANEL_L_DIRECTION_MASK) |
                        ((tdirection & SF2000_PANEL_T_DIRECTION_MASK) << 16));
+  sf2000_retained_mark("nuttx-panel-handoff-latch-post",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (loutput & SF2000_PANEL_L_DIRECTION_MASK) |
+                       ((toutput & SF2000_PANEL_T_DIRECTION_MASK) << 16));
+  /* Unique provenance marker for the physical test image.  The generic
+   * -dirty loader tag cannot identify which uncommitted handoff source was
+   * installed; this marker identifies the defined parked-bus contract. */
+  sf2000_retained_mark("nuttx-panel-handoff-parked-v1",
+                       SF2000_RETAINED_KIND_BOOT, 0x00010001u);
+  sf2000_retained_mark("nuttx-panel-handoff-te-post",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (ldirection >> 8) & 1u);
 }
 
 void sf2000_input_poll(struct sf2000_input *input)
