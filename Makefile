@@ -288,8 +288,12 @@ qemu-smoke: $(QEMU_DIRECT_ASD) sdcard-log
 	grep -q 'sf2000: panel H3 RGB handoff complete' $(QEMU_LOG)
 	grep -q 'sf2000: VOU RGB compositor latch complete' $(QEMU_CONSOLE)
 	grep -q 'sf2000-bootloader: file explorer application' $(QEMU_LOG)
-	grep -q 'value=0x81002000 name=nuttx-vector-base' $(QEMU_LOG)
-	grep -q 'value=0xa1002180 name=nuttx-vector-write' $(QEMU_LOG)
+	# QEMU boots the no-handoff configuration, so CP0 EBase is 0x80000000
+	# (see sf2000.c reset: the physical ROM leaves 0x81002000 only when the
+	# ROM call table handoff state is live).  The guest installs its vector
+	# window at whatever EBase the CPU reports, so assert the QEMU values.
+	grep -q 'value=0x80000000 name=nuttx-vector-base' $(QEMU_LOG)
+	grep -q 'value=0xa0000180 name=nuttx-vector-write' $(QEMU_LOG)
 	grep -q 'name=nuttx-build-' $(QEMU_LOG)
 	grep -q 'value=0x00000400 name=nuttx-vectors-installed' $(QEMU_LOG)
 	grep -q 'name=nuttx-irq-ready' $(QEMU_LOG)
