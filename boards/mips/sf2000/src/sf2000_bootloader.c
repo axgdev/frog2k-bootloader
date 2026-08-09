@@ -150,7 +150,7 @@ static void sf2000_boot_draw_header(struct sf2000_nuttx_frontend *frontend,
   sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, SF2000_BOOT_HEADER_H,
                              panel);
   sf2000_nuttx_frontend_draw_text_scaled(frontend, 10u, 6u, title,
-                                         header_color, panel, 300u, 2u);
+                                         header_color, panel, 300u, 3u, 2u);
   if (subtitle != NULL)
     {
       sf2000_nuttx_frontend_draw_text(frontend, 10u, 24u, subtitle, muted,
@@ -179,9 +179,11 @@ static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
     {
       snprintf(line, sizeof(line), "%s", name);
     }
+  /* 1.5x glyphs are 10px tall; the card is 20px starting at y-3, so the
+   * text sits at y+2 to center it vertically. */
   sf2000_nuttx_frontend_draw_text_scaled(
-    frontend, 14u, y + 3u, line, index == selected ? selected_text : text,
-    index == selected ? accent : background, 286u, 2u);
+    frontend, 14u, y + 2u, line, index == selected ? selected_text : text,
+    index == selected ? accent : background, 286u, 3u, 2u);
 }
 
 static void sf2000_boot_draw_scrollbar(struct sf2000_nuttx_frontend *frontend,
@@ -328,10 +330,10 @@ static void sf2000_boot_draw_countdown(
                           header_color, muted);
   snprintf(message, sizeof(message), "Booting %.78s", option);
   sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 80u, message, text,
-                                         background, 294u, 2u);
+                                         background, 294u, 3u, 2u);
   snprintf(message, sizeof(message), "in %u seconds", seconds);
   sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 110u, message, text,
-                                         background, 294u, 2u);
+                                         background, 294u, 3u, 2u);
   sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
                                   "Press any button to interrupt", muted,
                                   background, 294u);
@@ -1117,6 +1119,18 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   sf2000_boot_draw(frontend, count, selected, first);
   (void)sf2000_boot_reload(&count);
   sf2000_boot_draw(frontend, count, selected, first);
+
+  /* A button still held when the explorer is entered - the A press that
+   * selected "explore" in the options menu, or the B press that left it -
+   * must not fire an edge on the first frame (which would immediately enter
+   * the first directory, e.g. bios/, or bounce back out).  Seeding the
+   * edge history with the held buttons resumes edge detection after
+   * release, mirroring sf2000_boot_option_menu, and does not affect the
+   * repeat or navigation smoothness of fresh presses.  previous_directional
+   * stays 0 so a directional held at entry arms the normal 200ms repeat
+   * delay instead of stepping immediately. */
+  sf2000_input_poll(input);
+  previous = sf2000_input_buttons(input);
 
   for (;;)
     {
