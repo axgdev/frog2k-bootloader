@@ -24,9 +24,17 @@
 #define SF2000_BOOT_CONFIG_MAX 4096u
 #define SF2000_BOOT_OPTION_TEXT_MAX 255u
 #define SF2000_BOOT_CONFIG_PATH "/media/mmcblk0/bios/boot.cfg"
-#define SF2000_BOOT_ROW_HEIGHT 10u
-#define SF2000_BOOT_LIST_Y 30u
-#define SF2000_BOOT_STATUS_Y 222u
+/* Layout mirrors the sf2000_linux_frontend browser menu: a panel header
+ * strip with title/subtitle, rounded accent-highlighted list rows, a
+ * right-edge scrollbar and a panel footer with button hints.  The 5x7
+ * bitmap font is drawn at 2x for titles and rows so the proportions match
+ * the frontend's 15px TTF menu. */
+#define SF2000_BOOT_HEADER_H 38u
+#define SF2000_BOOT_ROW_HEIGHT 22u
+#define SF2000_BOOT_LIST_Y 45u
+#define SF2000_BOOT_FOOTER_Y 211u
+#define SF2000_BOOT_FOOTER_H 29u
+#define SF2000_BOOT_STATUS_Y 218u
 #define SF2000_BOOT_INPUT_INTERVAL_MS 5u
 #define SF2000_BOOT_STORAGE_RETRY_TICKS (1000u / \
                                          SF2000_BOOT_INPUT_INTERVAL_MS)
@@ -134,115 +142,167 @@ static int sf2000_boot_reload(size_t *count)
   return 0;
 }
 
+static void sf2000_boot_draw_header(struct sf2000_nuttx_frontend *frontend,
+                                    const char *title, const char *subtitle,
+                                    uint16_t panel, uint16_t header_color,
+                                    uint16_t muted)
+{
+  sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, SF2000_BOOT_HEADER_H,
+                             panel);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 10u, 6u, title,
+                                         header_color, panel, 300u, 2u);
+  if (subtitle != NULL)
+    {
+      sf2000_nuttx_frontend_draw_text(frontend, 10u, 24u, subtitle, muted,
+                                      panel, 300u);
+    }
+}
+
+static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
+                                 size_t index, size_t selected, size_t y,
+                                 const char *name, unsigned int directory,
+                                 uint16_t background, uint16_t text,
+                                 uint16_t accent, uint16_t selected_text)
+{
+  char line[SF2000_BOOT_OPTION_TEXT_MAX + 2u];
+
+  if (index == selected)
+    {
+      sf2000_nuttx_frontend_fill_round(frontend, 7u, y - 3u, 306u, 20u, 5u,
+                                       accent, background);
+    }
+  if (directory)
+    {
+      snprintf(line, sizeof(line), ">%s", name);
+    }
+  else
+    {
+      snprintf(line, sizeof(line), "%s", name);
+    }
+  sf2000_nuttx_frontend_draw_text_scaled(
+    frontend, 14u, y + 3u, line, index == selected ? selected_text : text,
+    index == selected ? accent : background, 286u, 2u);
+}
+
+static void sf2000_boot_draw_scrollbar(struct sf2000_nuttx_frontend *frontend,
+                                       size_t count, size_t visible,
+                                       size_t first, uint16_t panel,
+                                       uint16_t accent)
+{
+  size_t track = SF2000_BOOT_FOOTER_Y - 44u;
+  size_t thumb;
+  size_t position;
+
+  if (count <= visible || track == 0u)
+    {
+      return;
+    }
+  thumb = track * visible / count;
+  if (thumb < 8u)
+    {
+      thumb = 8u;
+    }
+  position = track * first / count;
+  if (position + thumb > track)
+    {
+      position = track > thumb ? track - thumb : 0u;
+    }
+  sf2000_nuttx_frontend_fill(frontend, 314u, 44u, 2u, track, panel);
+  sf2000_nuttx_frontend_fill(frontend, 314u, 44u + position, 2u, thumb,
+                             accent);
+}
+
+static void sf2000_boot_draw_footer(struct sf2000_nuttx_frontend *frontend,
+                                    const char *hint, const char *status,
+                                    uint16_t panel, uint16_t muted)
+{
+  sf2000_nuttx_frontend_fill(frontend, 0u, SF2000_BOOT_FOOTER_Y, 320u,
+                             SF2000_BOOT_FOOTER_H, panel);
+  sf2000_nuttx_frontend_draw_text(frontend, 10u, SF2000_BOOT_STATUS_Y,
+                                  status != NULL && status[0] != '\0' ?
+                                  status : hint, muted, panel, 300u);
+}
+
 static void sf2000_boot_draw(struct sf2000_nuttx_frontend *frontend,
                              size_t count, size_t selected, size_t first)
 {
-  uint16_t background = sf2000_frontend_rgb565(8u, 13u, 24u);
-  uint16_t header = sf2000_frontend_rgb565(24u, 75u, 116u);
-  uint16_t selected_background = sf2000_frontend_rgb565(25u, 106u, 150u);
-  uint16_t text = sf2000_frontend_rgb565(235u, 240u, 244u);
-  uint16_t muted = sf2000_frontend_rgb565(130u, 160u, 180u);
-  uint16_t selected_text = sf2000_frontend_rgb565(255u, 255u, 255u);
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults:
+   * background 0x0862, panel 0x10c4, header 0xffff, text 0xef7d,
+   * muted 0x94b2, accent 0x35df, selected_text 0x0000. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
+  uint16_t accent = sf2000_frontend_rgb565(49u, 186u, 255u);
+  uint16_t selected_text = sf2000_frontend_rgb565(0u, 0u, 0u);
   size_t visible = (SF2000_BOOT_STATUS_Y - SF2000_BOOT_LIST_Y) /
                    SF2000_BOOT_ROW_HEIGHT;
   size_t row;
 
   sf2000_nuttx_frontend_clear(frontend, background);
-  sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, 11u, header);
-  sf2000_nuttx_frontend_draw_text(frontend, 6u, 2u, "SF2000 EXPLORER",
-                                  selected_text, header, 314u);
-  sf2000_nuttx_frontend_draw_text(frontend, 6u, 14u, g_boot_path,
-                                  muted, background, 314u);
+  sf2000_boot_draw_header(frontend, "SF2000 EXPLORER", g_boot_path, panel,
+                          header_color, muted);
 
   for (row = 0; row < visible && first + row < count; row++)
     {
       size_t index = first + row;
       size_t y = SF2000_BOOT_LIST_Y + row * SF2000_BOOT_ROW_HEIGHT;
-      uint16_t foreground = index == selected ? selected_text : text;
-      uint16_t row_background = index == selected ? selected_background :
-                                background;
-      const char *name = g_boot_entries[index].name;
 
-      sf2000_nuttx_frontend_fill(frontend, 0u, y - 1u, 320u,
-                                  SF2000_BOOT_ROW_HEIGHT, row_background);
-      sf2000_nuttx_frontend_draw_text(frontend, 3u, y,
-                                      index == selected ? ">" : " ",
-                                      foreground, row_background, 10u);
-      sf2000_nuttx_frontend_draw_text(frontend, 13u, y, name,
-                                      foreground, row_background, 314u);
+      sf2000_boot_draw_row(frontend, index, selected, y,
+                           g_boot_entries[index].name,
+                           g_boot_entries[index].directory, background,
+                           text, accent, selected_text);
     }
 
   if (count == 0u)
     {
       sf2000_nuttx_frontend_draw_text(
-        frontend, 13u, SF2000_BOOT_LIST_Y,
+        frontend, 14u, 100u,
         g_boot_status[0] != '\0' ? g_boot_status : "Directory empty",
-        text, background, 314u);
+        muted, background, 292u);
     }
-  if (g_boot_status[0] != '\0' && count != 0u)
-    {
-      sf2000_nuttx_frontend_draw_text(frontend, 6u, SF2000_BOOT_STATUS_Y,
-                                      g_boot_status, muted, background,
-                                      314u);
-    }
-  else
-    {
-      sf2000_nuttx_frontend_draw_text(
-        frontend, 6u, SF2000_BOOT_STATUS_Y,
-        "A:open/boot file  B:back  L/R:page", muted, background, 314u);
-    }
+  sf2000_boot_draw_scrollbar(frontend, count, visible, first, panel, accent);
+  sf2000_boot_draw_footer(frontend, "A:open/boot  B:back  L/R:page",
+                          g_boot_status, panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
 
 static void sf2000_boot_draw_options(
   struct sf2000_nuttx_frontend *frontend, size_t selected, size_t first)
 {
-  uint16_t background = sf2000_frontend_rgb565(8u, 13u, 24u);
-  uint16_t header = sf2000_frontend_rgb565(24u, 75u, 116u);
-  uint16_t selected_background = sf2000_frontend_rgb565(25u, 106u, 150u);
-  uint16_t text = sf2000_frontend_rgb565(235u, 240u, 244u);
-  uint16_t muted = sf2000_frontend_rgb565(130u, 160u, 180u);
-  uint16_t selected_text = sf2000_frontend_rgb565(255u, 255u, 255u);
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults:
+   * background 0x0862, panel 0x10c4, header 0xffff, text 0xef7d,
+   * muted 0x94b2, accent 0x35df, selected_text 0x0000. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
+  uint16_t accent = sf2000_frontend_rgb565(49u, 186u, 255u);
+  uint16_t selected_text = sf2000_frontend_rgb565(0u, 0u, 0u);
   size_t visible = (SF2000_BOOT_STATUS_Y - SF2000_BOOT_LIST_Y) /
                    SF2000_BOOT_ROW_HEIGHT;
   size_t row;
 
   sf2000_nuttx_frontend_clear(frontend, background);
-  sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, 11u, header);
-  sf2000_nuttx_frontend_draw_text(frontend, 6u, 2u, "BOOT OPTIONS",
-                                  selected_text, header, 314u);
-  sf2000_nuttx_frontend_draw_text(frontend, 6u, 14u,
-                                  "/media/mmcblk0/bios/boot.cfg", muted,
-                                  background, 314u);
+  sf2000_boot_draw_header(frontend, "BOOT OPTIONS",
+                          "/media/mmcblk0/bios/boot.cfg", panel,
+                          header_color, muted);
+
   for (row = 0; row < visible && first + row < g_boot_option_count; row++)
     {
       size_t index = first + row;
       size_t y = SF2000_BOOT_LIST_Y + row * SF2000_BOOT_ROW_HEIGHT;
-      uint16_t foreground = index == selected ? selected_text : text;
-      uint16_t row_background = index == selected ? selected_background :
-                                background;
 
-      sf2000_nuttx_frontend_fill(frontend, 0u, y - 1u, 320u,
-                                  SF2000_BOOT_ROW_HEIGHT, row_background);
-      sf2000_nuttx_frontend_draw_text(frontend, 3u, y,
-                                      index == selected ? ">" : " ",
-                                      foreground, row_background, 10u);
-      sf2000_nuttx_frontend_draw_text(frontend, 13u, y,
-                                      g_boot_options[index].text, foreground,
-                                      row_background, 314u);
+      sf2000_boot_draw_row(frontend, index, selected, y,
+                           g_boot_options[index].text, 0u, background,
+                           text, accent, selected_text);
     }
-  if (g_boot_status[0] != '\0')
-    {
-      sf2000_nuttx_frontend_draw_text(frontend, 6u, SF2000_BOOT_STATUS_Y,
-                                      g_boot_status, muted, background,
-                                      314u);
-    }
-  else
-    {
-      sf2000_nuttx_frontend_draw_text(frontend, 6u, SF2000_BOOT_STATUS_Y,
-                                      "A:boot  B:explore  UP/DOWN:move",
-                                      muted, background, 314u);
-    }
+  sf2000_boot_draw_scrollbar(frontend, g_boot_option_count, visible, first,
+                             panel, accent);
+  sf2000_boot_draw_footer(frontend, "A:boot  B:explore  UP/DOWN:move",
+                          g_boot_status, panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
 
@@ -250,28 +310,31 @@ static void sf2000_boot_draw_countdown(
   struct sf2000_nuttx_frontend *frontend, unsigned int seconds,
   const char *option)
 {
-  uint16_t background = sf2000_frontend_rgb565(8u, 13u, 24u);
-  uint16_t header = sf2000_frontend_rgb565(24u, 75u, 116u);
-  uint16_t text = sf2000_frontend_rgb565(235u, 240u, 244u);
-  uint16_t selected_text = sf2000_frontend_rgb565(255u, 255u, 255u);
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults:
+   * background 0x0862, panel 0x10c4, header 0xffff, text 0xef7d,
+   * muted 0x94b2, accent 0x35df, selected_text 0x0000. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
   /* The boot task stack is shared with nested storage and graphics calls.
    * The display is only 320 pixels wide, so retaining a full path here has
    * no visual benefit and needlessly increases the first-frame stack use. */
   char message[96];
 
   sf2000_nuttx_frontend_clear(frontend, background);
-  sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, 11u, header);
-  sf2000_nuttx_frontend_draw_text(frontend, 6u, 2u, "BOOT OPTIONS",
-                                  selected_text, header, 314u);
+  sf2000_boot_draw_header(frontend, "BOOT OPTIONS", NULL, panel,
+                          header_color, muted);
   snprintf(message, sizeof(message), "Booting %.78s", option);
-  sf2000_nuttx_frontend_draw_text(frontend, 13u, 70u, message, text,
-                                  background, 314u);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 80u, message, text,
+                                         background, 294u, 2u);
   snprintf(message, sizeof(message), "in %u seconds", seconds);
-  sf2000_nuttx_frontend_draw_text(frontend, 13u, 100u, message, text,
-                                  background, 314u);
-  sf2000_nuttx_frontend_draw_text(frontend, 13u, 140u,
-                                  "Press any button to interrupt", text,
-                                  background, 314u);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 110u, message, text,
+                                         background, 294u, 2u);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
+                                  "Press any button to interrupt", muted,
+                                  background, 294u);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
 
