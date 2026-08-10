@@ -72,9 +72,6 @@
 #define SF2000_BOOT_HANDOFF_ENTRY0_OFFSET 0xdcu
 #define SF2000_BOOT_HANDOFF_ENTRY1_OFFSET 0xe0u
 #define SF2000_BOOT_HANDOFF_PATH_OFFSET 0xe4u
-#define SF2000_BOOT_HANDOFF_ROM_SKIP_OFFSET 0x148u
-#define SF2000_BOOT_HANDOFF_ROM_PATH_ADDR 0xa6820200u
-#define SF2000_BOOT_HANDOFF_ROM_PATH_BYTES 256u
 #define SF2000_BOOT_HANDOFF_MODE_GENERIC 0u
 #define SF2000_BOOT_HANDOFF_MODE_STOCK 1u
 #define SF2000_BOOT_STOCK_ENTRY_WORD 0x40088000u
@@ -731,32 +728,6 @@ static void sf2000_boot_restore_vendor_state(uint32_t vendor_gp)
                        SF2000_RETAINED_KIND_BOOT, vendor_gp);
 }
 
-static int sf2000_boot_prepare_rom_path(const char *path, int is_asd)
-{
-  static const char root[] = "/media/mmcblk0/";
-  char *destination = (char *)(uintptr_t)SF2000_BOOT_HANDOFF_ROM_PATH_ADDR;
-  const char *relative = path;
-  size_t length;
-
-  if (strncmp(relative, root, sizeof(root) - 1u) == 0)
-    relative += sizeof(root) - 1u;
-  while (*relative == '/')
-    relative++;
-  length = strlen(relative);
-  if (length == 0u || length >= SF2000_BOOT_HANDOFF_ROM_PATH_BYTES)
-    return -1;
-
-  memset(destination, 0, SF2000_BOOT_HANDOFF_ROM_PATH_BYTES);
-  memcpy(destination, relative, length + 1u);
-  ((volatile uint32_t *)(uintptr_t)SF2000_BOOT_HANDOFF_DIAG_ADDR)
-    [SF2000_BOOT_HANDOFF_ROM_SKIP_OFFSET / sizeof(uint32_t)] =
-      is_asd ? SF2000_BOOT_ASD_HEADER : 0u;
-  sf2000_retained_mark("bootloader-rom-reload-path",
-                       SF2000_RETAINED_KIND_BOOT,
-                       sf2000_storage_path_hash(relative));
-  return 0;
-}
-
 static int sf2000_boot_image(const char *path, int is_asd)
 {
   uint8_t *stage = (uint8_t *)(uintptr_t)SF2000_BOOT_STAGE_ADDR;
@@ -915,15 +886,6 @@ static int sf2000_boot_image(const char *path, int is_asd)
       sf2000_boot_restore_vendor_state(vendor_gp);
       sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
                                   (uint32_t)handoff_size, 4u);
-      sf2000_retained_image_end();
-      return -1;
-    }
-  if (sf2000_boot_prepare_rom_path(path, is_asd) != 0)
-    {
-      strcpy(g_boot_status, "ROM reload path is invalid");
-      sf2000_boot_restore_vendor_state(vendor_gp);
-      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
-                                  sf2000_storage_path_hash(path), 5u);
       sf2000_retained_image_end();
       return -1;
     }

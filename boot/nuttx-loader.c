@@ -578,10 +578,6 @@ static void bootlog_dump_raw_diag(void)
 	bootlog_hex(diag[0x144u / sizeof(u32)]);
 	bootlog_puts("/");
 	bootlog_hex(diag[0x140u / sizeof(u32)]);
-	bootlog_puts(" RLOD=");
-	bootlog_hex(diag[0x1c0u / sizeof(u32)]);
-	bootlog_puts("/");
-	bootlog_hex(diag[0x1c8u / sizeof(u32)]);
 	bootlog_puts("\n");
 }
 
@@ -727,12 +723,6 @@ static const char *unifrog_trace_name(u32 event)
 	case 125u: return "unifrog.ge_sync.done";
 	case 126u: return "unifrog.ui_present.begin";
 	case 127u: return "unifrog.ui_present.done";
-	case 128u: return "unifrog.input.local_done";
-	case 129u: return "unifrog.input.wireless_done";
-	case 130u: return "unifrog.input.clear_done";
-	case 131u: return "unifrog.boot_ok.begin";
-	case 132u: return "unifrog.boot_ok.write_done";
-	case 133u: return "unifrog.ui_open.begin";
 	default: return "unknown";
 	}
 }
