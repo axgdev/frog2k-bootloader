@@ -589,6 +589,10 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-timer5-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-begin' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-reset-done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-reset' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-queue' \
@@ -654,6 +658,10 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-timer5-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-begin' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-reset-done' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-reset' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log

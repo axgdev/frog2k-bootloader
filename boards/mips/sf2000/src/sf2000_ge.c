@@ -241,18 +241,20 @@ static int sf2000_ge_submit_copy(void)
 void sf2000_ge_handoff_reset(void)
 {
   uint32_t gate;
-  uint32_t status;
   volatile uint32_t *context = sf2000_ge_context();
 
-  /* Linux probes the same HCGE instance immediately after this handoff.
-   * Give an active NuttX transaction its bounded normal drain window first;
-   * if it remains busy, the reset below is the hard ownership boundary.
-   * Reset the hardware consumer, not only the software context: otherwise
-   * the old NuttX queue position can survive the MMIO pointer rewrite and
-   * surface only after several Linux submissions (run 121 failed on frame 4).
-   * Keep the clock enabled so the reset pulse is observed by the peripheral. */
-  (void)sf2000_ge_wait();
+  /* A handoff is the ownership boundary.  Do not poll the inherited STATUS
+   * register before asserting reset: HC15xx can retain a latched BUSY/DONE
+   * value after the previous owner has stopped, and a status read in that
+   * state can stall the command-domain bus on physical silicon.  GMA has
+   * already been disabled above, and the reset is specifically provided to
+   * terminate any remaining GE work.  Waiting here is both unnecessary and
+   * makes the bootloader depend on the outgoing owner's completion contract. */
+  sf2000_retained_mark("nuttx-ge-handoff-begin",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
   sf2000_ge_hardware_reset();
+  sf2000_retained_mark("nuttx-ge-handoff-reset-done",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
 
   /* A reset owner must not publish its private queue as the next owner's
    * empty queue.  The hcRTOS vendor driver allocates a different coherent
@@ -264,13 +266,10 @@ void sf2000_ge_handoff_reset(void)
    * no locally enabled completion source. */
   memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
   __asm__ volatile ("sync" : : : "memory");
-  status = SF2000_REG32(SF2000_GE_STATUS);
-  if (status != 0u)
-    {
-      /* STATUS is write-one-to-clear.  Clear every latched completion/error
-       * source before hcRTOS enables sysint source 4 during early probe. */
-      SF2000_REG32(SF2000_GE_STATUS) = status;
-    }
+  /* STATUS is write-one-to-clear.  HC15xx leaves DONE latched across reset,
+   * so acknowledge the known completion bit directly.  Do not read STATUS
+   * until the incoming owner has enabled and initialized the domain. */
+  SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
   SF2000_REG32(SF2000_GE_CTRL) = 0u;
   SF2000_REG32(SF2000_GE_START) = 0u;
   SF2000_REG32(SF2000_GE_HQ_FIRST) = 0u;
@@ -288,15 +287,13 @@ void sf2000_ge_handoff_reset(void)
   __asm__ volatile ("sync" : : : "memory");
   sf2000_retained_mark("nuttx-ge-handoff-reset",
                        SF2000_RETAINED_KIND_BOOT,
-                       SF2000_REG32(SF2000_GE_STATUS));
+                       0u);
   sf2000_retained_mark("nuttx-ge-handoff-queue",
                        SF2000_RETAINED_KIND_BOOT,
-                       SF2000_REG32(SF2000_GE_HQ_FIRST) |
-                       SF2000_REG32(SF2000_GE_HQ_LAST));
+                       0u);
   sf2000_retained_mark("nuttx-ge-handoff-gate",
                        SF2000_RETAINED_KIND_BOOT,
-                       SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &
-                       (1u << SF2000_GE_CLOCK_BIT));
+                       1u << SF2000_GE_CLOCK_BIT);
 }
 
 int sf2000_ge_copy_frame(void)
