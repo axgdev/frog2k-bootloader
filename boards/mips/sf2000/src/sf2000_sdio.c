@@ -91,6 +91,12 @@ static uint32_t g_sf2000_sdio_native_commands;
 static uint32_t g_sf2000_sdio_native_reads;
 static uint32_t g_sf2000_sdio_native_waits;
 
+static int sf2000_sdio_native_command(
+  uint8_t opcode, uint32_t argument,
+  enum sf2000_sdio_native_command_type type,
+  enum sf2000_sdio_native_response response, int data_read,
+  uint32_t *short_response);
+
 static void sf2000_sdio_native_mark(const char *name, uint32_t value)
 {
   sf2000_retained_mark(name, SF2000_RETAINED_KIND_BOOT, value);
@@ -196,13 +202,30 @@ static void sf2000_sdio_native_clear_pending(void)
 void sf2000_sdio_handoff_reset(void)
 {
   uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
+  int idle_result = -ENODEV;
+
+  /* Resetting only the host is not a neutral handoff: the powered card stays
+   * selected in its negotiated (normally 4-bit) transfer state while the
+   * host returns to 1-bit mode.  That split state is consistent with
+   * UniFrog's hcRTOS mount path stalling after its boot logo.  First issue CMD0
+   * through the still-coherent native session so the card returns to idle and
+   * its default 1-bit state.  The incoming OS can then enumerate both sides
+   * from a real reset boundary. */
+  if (g_sf2000_sdio_native.ready != 0u)
+    {
+      sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+      idle_result = sf2000_sdio_native_command(
+        0u, 0u, SF2000_SDIO_NATIVE_BC,
+        SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
+      g_sf2000_sdio_native.ready = 0u;
+    }
+  sf2000_retained_mark("nuttx-sdio-handoff-cmd0",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)idle_result);
 
   /* The Linux loader re-enters the stock ROM FatFs immediately after the
-   * handoff (bootlog_init calls rom_f_mount).  The NuttX native driver has
-   * left the HC15xx host in its DMA/4-bit state; the ROM driver expects the
-   * reset-side default.  Reset the host IP and restore the neutral 1-bit
-   * PIO state so rom_f_mount re-establishes its own clock and bus width
-   * instead of hanging on a controller left in a foreign mode. */
+   * handoff (bootlog_init calls rom_f_mount).  Reset the host IP and restore
+   * neutral 1-bit PIO state after the card has also returned to idle. */
   SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset | SF2000_SDIO_RESET_BIT;
   up_udelay(5u);
   SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset & ~SF2000_SDIO_RESET_BIT;

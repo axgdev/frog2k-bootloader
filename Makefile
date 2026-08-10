@@ -579,6 +579,8 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'fastboot: loaded .* bytes' \
@@ -607,6 +609,8 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'dest=0x80001000' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
