@@ -1266,8 +1266,6 @@ static void sf2000_gma_disable_for_handoff(void)
 
 void sf2000_display_handoff_idle(int is_linux)
 {
-  volatile uint32_t *context;
-
   /* Release the NuttX keypad clock before Linux reuses the same GPIO bank.
    * This is intentionally separate from display quiescing: L24 is the only
    * direction bit that differs between the direct vendor boot and the
@@ -1309,15 +1307,10 @@ void sf2000_display_handoff_idle(int is_linux)
       sf2000_input_handoff_release_panel();
     }
 
-  /* Publish the finished context expected by the handoff oracle, then reset
-   * the GE consumer so Linux does not inherit NuttX's internal queue pointer.
-   * The reset leaves VOU/RGB timing and panel pinmux state untouched; the
-   * Linux-only GPIO release above is the deliberate panel-bus exception. */
-  context = (volatile uint32_t *)SF2000_KSEG1(SF2000_GE_QUEUE_PHYS);
-  context[2] = 1u; /* is_finish: no work is outstanding */
-  context[6] = SF2000_REG32(SF2000_GE_HQ_LAST) + sizeof(uint32_t);
-  __asm__ volatile ("sync" : : : "memory");
-  SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
+  /* Reset and release the GE clock domain.  The handoff routine clears both
+   * NuttX's retained software queue and the hardware producer/consumer
+   * registers; the incoming kernel must publish its own queue after claiming
+   * the clock.  VOU/RGB timing and panel pinmux remain untouched here. */
   sf2000_ge_handoff_reset();
 
   /* Give the reset and any in-flight bus transaction a frame boundary before

@@ -240,7 +240,8 @@ static int sf2000_ge_submit_copy(void)
 
 void sf2000_ge_handoff_reset(void)
 {
-  uint32_t control;
+  uint32_t gate;
+  uint32_t status;
   volatile uint32_t *context = sf2000_ge_context();
 
   /* Linux probes the same HCGE instance immediately after this handoff.
@@ -253,26 +254,49 @@ void sf2000_ge_handoff_reset(void)
   (void)sf2000_ge_wait();
   sf2000_ge_hardware_reset();
 
+  /* A reset owner must not publish its private queue as the next owner's
+   * empty queue.  The hcRTOS vendor driver allocates a different coherent
+   * arena and installs its IRQ before that arena is ready.  Leaving NuttX's
+   * retained addresses in HQ_FIRST/HQ_LAST makes the first incoming
+   * doorbell re-enter an inherited command-domain state on physical HC15xx.
+   * Linux and every vendor image explicitly allocate and publish their own
+   * queue, so hand over the reset state itself: no producer, no consumer and
+   * no locally enabled completion source. */
   memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
-  context[0] = SF2000_GE_QUEUE_MIN;
-  context[1] = SF2000_GE_QUEUE_MAX;
-  context[2] = 1u;
-  context[4] = 0u;
-  context[5] = SF2000_GE_QUEUE_MAX;
-  context[6] = SF2000_GE_QUEUE_MIN;
   __asm__ volatile ("sync" : : : "memory");
-  SF2000_REG32(SF2000_GE_HQ_FIRST) = SF2000_GE_QUEUE_MIN;
-  SF2000_REG32(SF2000_GE_HQ_LAST) = SF2000_GE_QUEUE_MIN;
-  SF2000_REG32(SF2000_GE_STATUS) = SF2000_GE_STATUS_DONE;
-  control = SF2000_REG32(SF2000_GE_CTRL);
-  SF2000_REG32(SF2000_GE_CTRL) = control &
-    ~(SF2000_GE_IRQ_ENABLE | SF2000_GE_SW_ACCESS);
-  SF2000_REG32(SF2000_GE_START) =
-    SF2000_REG32(SF2000_GE_START) & ~3u;
+  status = SF2000_REG32(SF2000_GE_STATUS);
+  if (status != 0u)
+    {
+      /* STATUS is write-one-to-clear.  Clear every latched completion/error
+       * source before hcRTOS enables sysint source 4 during early probe. */
+      SF2000_REG32(SF2000_GE_STATUS) = status;
+    }
+  SF2000_REG32(SF2000_GE_CTRL) = 0u;
+  SF2000_REG32(SF2000_GE_START) = 0u;
+  SF2000_REG32(SF2000_GE_HQ_FIRST) = 0u;
+  SF2000_REG32(SF2000_GE_HQ_LAST) = 0u;
+  __asm__ volatile ("sync" : : : "memory");
+
+  /* Release the active-low GE clock gate after all GE MMIO is complete.
+   * The next owner must cross a disabled-to-enabled clock boundary through
+   * hc_clk_enable() or the Linux clock helper before touching its queue.
+   * This mirrors the proven RGB clock ownership repair without changing the
+   * VOU or panel state. */
+  gate = SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1);
+  SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) =
+    gate | (1u << SF2000_GE_CLOCK_BIT);
   __asm__ volatile ("sync" : : : "memory");
   sf2000_retained_mark("nuttx-ge-handoff-reset",
                        SF2000_RETAINED_KIND_BOOT,
-                       SF2000_GE_QUEUE_MIN);
+                       SF2000_REG32(SF2000_GE_STATUS));
+  sf2000_retained_mark("nuttx-ge-handoff-queue",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_GE_HQ_FIRST) |
+                       SF2000_REG32(SF2000_GE_HQ_LAST));
+  sf2000_retained_mark("nuttx-ge-handoff-gate",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &
+                       (1u << SF2000_GE_CLOCK_BIT));
 }
 
 int sf2000_ge_copy_frame(void)

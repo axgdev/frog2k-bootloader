@@ -568,7 +568,8 @@ qemu-unifrog-handoff-smoke: FORCE
 	mmd -i '$(QEMU_UNIFROG_ASD_PARTITION)' ::unifrog ::unifrog/firmware
 	mcopy -i '$(QEMU_UNIFROG_ASD_PARTITION)' $(UNIFROG_BIN) \
 		::unifrog/firmware/unifrog.bin
-	SF2000_TRACE_PC=1 timeout 25s $(QEMU_BIN) -M sf2000 \
+	SF2000_TRACE_PC=1 timeout 25s $(QEMU_BIN) \
+		-M sf2000,ge-strict-handoff=on \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_UNIFROG_ASD_SD_IMAGE),format=raw \
 		-display none -serial none -monitor none -d guest_errors,unimp \
@@ -587,6 +588,12 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-timer5-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-reset' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-queue' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
@@ -614,7 +621,7 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'watchdog timeout reset|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
 	! grep -q 'GE reset pulse too short' \
@@ -626,7 +633,8 @@ qemu-unifrog-handoff-smoke: FORCE
 	mmd -i '$(QEMU_UNIFROG_BIN_PARTITION)' ::unifrog ::unifrog/firmware
 	mcopy -i '$(QEMU_UNIFROG_BIN_PARTITION)' $(UNIFROG_BIN) \
 		::unifrog/firmware/unifrog.bin
-	SF2000_TRACE_PC=1 timeout 25s $(QEMU_BIN) -M sf2000 \
+	SF2000_TRACE_PC=1 timeout 25s $(QEMU_BIN) \
+		-M sf2000,ge-strict-handoff=on \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_UNIFROG_BIN_SD_IMAGE),format=raw \
 		-display none -serial none -monitor none -d guest_errors,unimp \
@@ -647,6 +655,12 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-timer5-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-reset' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-queue' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=unifrog.main.start' \
@@ -673,7 +687,7 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'watchdog timeout reset|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 	! grep -q 'GE reset pulse too short' \
