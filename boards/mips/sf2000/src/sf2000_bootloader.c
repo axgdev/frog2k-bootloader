@@ -158,22 +158,6 @@ static void sf2000_boot_draw_header(struct sf2000_nuttx_frontend *frontend,
     }
 }
 
-static size_t sf2000_boot_text_width_1x(const char *text)
-{
-  size_t width = 0u;
-
-  while (text != NULL && *text != '\0')
-    {
-      unsigned char character = (unsigned char)*text++;
-
-      /* Match draw_text_scaled(): UTF-8 continuation bytes are skipped,
-       * while other non-ASCII bytes render as one replacement '?' glyph. */
-      if ((character & 0xc0u) != 0x80u)
-        width += 6u;
-    }
-  return width;
-}
-
 static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
                                  size_t index, size_t selected, size_t y,
                                  const char *name, unsigned int directory,
@@ -198,18 +182,12 @@ static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
   /* 1x glyphs are 7px tall; the card is 16px starting at y-2, so the
    * text sits at y+2 to center it vertically.  Center the complete rendered
    * line in the card as well; at 1x each character advances by six pixels. */
-  {
-    size_t text_width = sf2000_boot_text_width_1x(line);
-    size_t text_x = 7u +
-      (text_width < 306u ? (306u - text_width) / 2u : 0u);
-
-    if (text_x > 313u)
-      text_x = 313u;
-    sf2000_nuttx_frontend_draw_text_scaled(
-      frontend, text_x, y + 2u, line,
-      index == selected ? selected_text : text,
-      index == selected ? accent : background, 313u, 1u, 1u);
-  }
+  /* Keep rows left aligned like the frontend browser.  The y offset remains
+   * centered within the 16px highlight card for the native 7px glyphs. */
+  sf2000_nuttx_frontend_draw_text_scaled(
+    frontend, 14u, y + 2u, line,
+    index == selected ? selected_text : text,
+    index == selected ? accent : background, 313u, 1u, 1u);
 }
 
 static void sf2000_boot_draw_scrollbar(struct sf2000_nuttx_frontend *frontend,
