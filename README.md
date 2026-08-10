@@ -102,8 +102,12 @@ payload is copied to `0x80000200`; this preserves the standard 0xe00-byte
 header-to-entry gap and starts execution at `0x80001000`. The direct fastboot
 path follows the vendor stage-1 behavior and does not recompute the container
 CRC. A raw BIN is copied directly to `0x80001000`. The handoff stub is
-position-independent and is copied into the vendor fastboot-reserved window
-(`0x87ff7000`, physical `0x07ff7000`) before it overwrites the running image.
+position-independent and is copied to the start of the vendor
+fastboot-reserved window (`0x87fe0000`, physical `0x07fe0000`) before it
+overwrites the running image. This deliberately differs from UniFrog's fixed
+stage-1 address at `0x87ff7000`: sharing that address lets stale outgoing
+instructions survive in the physical CPU's I-cache when UniFrog installs and
+enters its own stage without invalidating that alias.
 The complete fastboot chunk is available for large stock ASD files. The
 NuttX retained journal and handoff diagnostics therefore live separately at
 physical `0x06800000`, `0x06810000`, and `0x06820000`; a large image cannot

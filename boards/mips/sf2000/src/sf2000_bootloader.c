@@ -51,7 +51,7 @@
 #define SF2000_BOOT_STAGE_END_PHYS 0x07fe0000u
 #define SF2000_BOOT_STAGE_ADDR 0x87000000u
 #define SF2000_BOOT_STAGE_END_ADDR 0x87fe0000u
-#define SF2000_BOOT_HANDOFF_ADDR 0x87ff7000u
+#define SF2000_BOOT_HANDOFF_ADDR 0x87fe0000u
 #define SF2000_BOOT_HANDOFF_PHYS \
   (SF2000_BOOT_HANDOFF_ADDR & 0x1fffffffu)
 #define SF2000_BOOT_STAGE_BYTES \
@@ -91,8 +91,8 @@ _Static_assert((SF2000_BOOT_STAGE_END_ADDR & 0x1fffffffu) ==
                "boot stage end virtual and physical addresses disagree");
 _Static_assert(SF2000_BOOT_STAGE_END_PHYS == SF2000_BOOT_FASTBOOT_PHYS,
                "boot stage must end at the vendor fastboot chunk");
-_Static_assert(SF2000_BOOT_HANDOFF_ADDR == 0x87ff7000u,
-               "boot handoff must match vendor fastboot stage address");
+_Static_assert(SF2000_BOOT_HANDOFF_PHYS == SF2000_BOOT_FASTBOOT_PHYS,
+               "boot handoff must begin after the payload staging window");
 _Static_assert(SF2000_BOOT_HANDOFF_PHYS >= SF2000_BOOT_FASTBOOT_PHYS,
                "boot handoff is outside vendor fastboot memory");
 _Static_assert(SF2000_BOOT_HANDOFF_PHYS + 0x1000u <= 0x08000000u,

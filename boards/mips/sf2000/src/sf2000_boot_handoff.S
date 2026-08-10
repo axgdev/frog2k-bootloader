@@ -16,8 +16,8 @@
  * vendor ROM cache routine, and transfer control.  The full index sweep that
  * older revisions performed between the ROM flush and the jump is not part of
  * that contract and operates on the same cache sets as this routine's own
- * executing code and stack (with a 16 KiB two-way cache, 0x87ff7000 and
- * 0x87fff000 alias the 0x80001000-area indices).  TCG does not simulate HC15xx
+ * executing code and stack (with a 16 KiB two-way cache, the high handoff
+ * and stack aliases share the 0x80001000-area indices).  TCG does not simulate HC15xx
  * cache residency, so QEMU cannot reproduce the resulting physical hang; keep
  * the diagnostic markers for the oracle but do only the bounded hit-based
  * payload cleanup on hardware.
@@ -55,7 +55,7 @@ sf2000_boot_handoff_start:
 	/* Memory-ownership facts consumed by the QEMU handoff oracle.  These are
 	 * the cached virtual addresses used by the vendor fastboot stage. */
 	sw	$a0, 0x70($t6)
-	li	$t7, 0x87ff7000
+	li	$t7, 0x87fe0000
 	sw	$t7, 0x74($t6)
 	li	$t7, 0x87fe0000
 	sw	$t7, 0x78($t6)
@@ -208,7 +208,7 @@ sf2000_boot_handoff_start:
 	mfc0	$t7, $15, 1
 	li	$t6, 0xa6820000
 	sw	$t7, 0xac($t6)	/* diag+0xac: CP0 EBase */
-	li	$t0, 0x87ff7000
+	li	$t0, 0x87fe0000
 	addiu	$t0, $t0, SF2000_BOOT_EXCEPTION_OFFSET
 	li	$t1, SF2000_BOOT_EXCEPTION_BYTES
 	li	$t2, 0xa1000180
