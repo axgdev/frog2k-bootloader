@@ -631,6 +631,9 @@ qemu-unifrog-handoff-smoke: FORCE
 	! grep -q 'GE reset pulse too short' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
+	! grep -Eq 'GE invalid clock selector|GE invalid unmarked ring rewind|ge-start empty' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_UNIFROG_BIN_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_UNIFROG_BIN_PARTITION)' \
 		testdata/qemu-unifrog-bin-boot.cfg ::bios/boot.cfg
@@ -699,6 +702,9 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 	! grep -q 'GE reset pulse too short' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
+	! grep -Eq 'GE invalid clock selector|GE invalid unmarked ring rewind|ge-start empty' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 
