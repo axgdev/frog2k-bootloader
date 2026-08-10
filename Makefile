@@ -602,7 +602,11 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=unifrog.frontend.begin' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	grep -q 'event=123 name=unifrog.ui.begin .*arg1=0x00000000' \
+	grep -q 'event=123 name=unifrog.ui.begin .*arg1=0x00000001' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'event=124 name=unifrog.ge_fill.done .*arg0=0x00000000' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'event=125 name=unifrog.ge_sync.done .*arg0=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'event=134 name=unifrog.ui_fill.done' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
@@ -611,6 +615,9 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
+	! grep -q 'GE reset pulse too short' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_UNIFROG_BIN_SD_IMAGE) fat32
@@ -654,7 +661,11 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=unifrog.frontend.begin' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	grep -q 'event=123 name=unifrog.ui.begin .*arg1=0x00000000' \
+	grep -q 'event=123 name=unifrog.ui.begin .*arg1=0x00000001' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'event=124 name=unifrog.ge_fill.done .*arg0=0x00000000' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'event=125 name=unifrog.ge_sync.done .*arg0=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'event=134 name=unifrog.ui_fill.done' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
@@ -663,6 +674,9 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
+	! grep -q 'GE reset pulse too short' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 

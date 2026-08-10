@@ -17,6 +17,7 @@
 #define SF2000_GE_IRQ_ENABLE (1u << 17)
 #define SF2000_GE_RESET_REG SF2000_AUDIO_SYS_APLL_RESET
 #define SF2000_GE_RESET_BIT (1u << 4)
+#define SF2000_GE_RESET_HOLD_MS 10u
 
 static uint32_t g_ge_next;
 static unsigned int g_ge_frames;
@@ -41,6 +42,22 @@ static volatile uint32_t *sf2000_ge_context(void)
 static volatile uint32_t *sf2000_ge_node(uint32_t physical)
 {
   return (volatile uint32_t *)SF2000_KSEG1(physical);
+}
+
+static void sf2000_ge_hardware_reset(void)
+{
+  uint32_t reset = SF2000_REG32(SF2000_GE_RESET_REG);
+
+  /* HCGE_RESET in the hcRTOS GE driver holds SYS_RESET[4] for 10 ms.  This
+   * is an ownership boundary, not a short clock-domain synchronizer: a 10 us
+   * pulse can leave the old command consumer alive after its software queue
+   * has been replaced.  Keep this sequence shared by initialisation and OS
+   * handoff so every next owner receives the same reset hardware state. */
+  SF2000_REG32(SF2000_GE_RESET_REG) = reset | SF2000_GE_RESET_BIT;
+  __asm__ volatile ("sync" : : : "memory");
+  up_mdelay(SF2000_GE_RESET_HOLD_MS);
+  SF2000_REG32(SF2000_GE_RESET_REG) = reset & ~SF2000_GE_RESET_BIT;
+  __asm__ volatile ("sync" : : : "memory");
 }
 
 static int sf2000_ge_wait(void)
@@ -74,7 +91,6 @@ static int sf2000_ge_wait(void)
 int sf2000_ge_initialize(void)
 {
   volatile uint32_t *context = sf2000_ge_context();
-  uint32_t reset;
   uint32_t control;
   uint32_t clock;
 
@@ -100,10 +116,7 @@ int sf2000_ge_initialize(void)
    * context memset alone therefore leaves HQ_FIRST pointing at the old
    * tail.  Match the vendor/Linux reset sequence before publishing the new
    * queue context. */
-  reset = SF2000_REG32(SF2000_GE_RESET_REG);
-  SF2000_REG32(SF2000_GE_RESET_REG) = reset | SF2000_GE_RESET_BIT;
-  up_udelay(10u);
-  SF2000_REG32(SF2000_GE_RESET_REG) = reset & ~SF2000_GE_RESET_BIT;
+  sf2000_ge_hardware_reset();
 
   memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
   context[0] = SF2000_GE_QUEUE_MIN;
@@ -227,7 +240,6 @@ static int sf2000_ge_submit_copy(void)
 
 void sf2000_ge_handoff_reset(void)
 {
-  uint32_t reset;
   uint32_t control;
   volatile uint32_t *context = sf2000_ge_context();
 
@@ -239,10 +251,7 @@ void sf2000_ge_handoff_reset(void)
    * surface only after several Linux submissions (run 121 failed on frame 4).
    * Keep the clock enabled so the reset pulse is observed by the peripheral. */
   (void)sf2000_ge_wait();
-  reset = SF2000_REG32(SF2000_GE_RESET_REG);
-  SF2000_REG32(SF2000_GE_RESET_REG) = reset | SF2000_GE_RESET_BIT;
-  up_udelay(10u);
-  SF2000_REG32(SF2000_GE_RESET_REG) = reset & ~SF2000_GE_RESET_BIT;
+  sf2000_ge_hardware_reset();
 
   memset((void *)context, 0, SF2000_GE_CONTEXT_BYTES);
   context[0] = SF2000_GE_QUEUE_MIN;
