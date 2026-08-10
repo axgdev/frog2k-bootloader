@@ -165,11 +165,31 @@ sf2000_boot_handoff_start:
 	li	$t7, 0x56414249	/* VABI: vendor state restored */
 	sw	$t7, 0x7c($t6)
 
-	/* Run with the same high stack and invoke the same ROM cache contract used
-	 * by Unifrog fastboot after its cached payload copy.  The handoff itself
-	 * is above the destination and remains resident while the low image is
-	 * flushed. */
+	/* Direct fastboot does not merely leave a FatFs object in RAM: stage-1
+	 * calls the ROM f_mount entry with opt=1 immediately before reading and
+	 * entering the selected image.  Recreate that live ROM-managed storage
+	 * session after restoring the object.  Calling it any earlier would let
+	 * the object overlap and corrupt a large staged ASD.  The empty path lives
+	 * on the high handoff stack, so this remains position-independent. */
 	li	$sp, 0x87fff000
+	addiu	$sp, $sp, -16
+	sw	$zero, 0($sp)
+	li	$a0, 0xa7f02000
+	move	$a1, $sp
+	li	$a2, 1
+	move	$gp, $s3
+	li	$t9, 0x8101f044
+	jalr	$t9
+	nop
+	li	$t6, 0xa6820000
+	sw	$v0, 0x140($t6)
+	li	$t7, 0x524d4e54	/* RMNT: ROM mount returned */
+	sw	$t7, 0x144($t6)
+	addiu	$sp, $sp, 16
+
+	/* Invoke the same ROM cache contract used by Unifrog fastboot after its
+	 * cached payload copy.  The handoff itself is above the destination and
+	 * remains resident while the low image is flushed. */
 	move	$a0, $s2
 	move	$a1, $s1
 	move	$gp, $s3

@@ -66,10 +66,13 @@ typedef unsigned long uintptr;
  * next boot even when UniFrog never mounted the card and wrote log.txt. */
 #define UNIFROG_EXCEPTION_ADDR 0xa7fff700u
 #define UNIFROG_TRACE_ADDR 0xa7fff780u
+#define UNIFROG_ACTIVITY_ADDR 0xa7fffdc0u
 #define UNIFROG_EXCEPTION_MAGIC 0x55464245u
 #define UNIFROG_TRACE_MAGIC 0x55464254u
 #define UNIFROG_TRACE_VERSION 1u
 #define UNIFROG_TRACE_ENTRIES 64u
+#define UNIFROG_ACTIVITY_MAGIC 0x55464241u
+#define UNIFROG_ACTIVITY_VERSION 1u
 
 #ifndef LOADER_BUILD_TAG
 #define LOADER_BUILD_TAG "unknown"
@@ -168,6 +171,19 @@ struct unifrog_trace {
 	u32 count;
 	u32 dropped;
 	struct unifrog_trace_entry entries[UNIFROG_TRACE_ENTRIES];
+};
+
+struct unifrog_activity {
+	u32 magic;
+	u32 version;
+	u32 flags;
+	u32 phase;
+	u32 marker;
+	u32 heartbeat;
+	u32 detail0;
+	u32 detail1;
+	u32 count;
+	u32 checksum;
 };
 
 typedef int (*rom_f_mount_fn)(struct fatfs *fs, const char *path, u8 opt);
@@ -558,6 +574,10 @@ static void bootlog_dump_raw_diag(void)
 	bootlog_hex(diag[0x118u / sizeof(u32)]);
 	bootlog_puts("/");
 	bootlog_hex(diag[0x11cu / sizeof(u32)]);
+	bootlog_puts(" RMNT=");
+	bootlog_hex(diag[0x144u / sizeof(u32)]);
+	bootlog_puts("/");
+	bootlog_hex(diag[0x140u / sizeof(u32)]);
 	bootlog_puts("\n");
 }
 
@@ -707,11 +727,37 @@ static const char *unifrog_trace_name(u32 event)
 	}
 }
 
+static u32 unifrog_checksum_mix(u32 checksum, u32 value)
+{
+	return checksum ^ (value + 0x9e3779b9u +
+		(checksum << 6) + (checksum >> 2));
+}
+
+static u32 unifrog_activity_checksum(
+	volatile const struct unifrog_activity *activity)
+{
+	u32 checksum = 0x41435456u;
+
+	checksum = unifrog_checksum_mix(checksum, activity->magic);
+	checksum = unifrog_checksum_mix(checksum, activity->version);
+	checksum = unifrog_checksum_mix(checksum, activity->flags);
+	checksum = unifrog_checksum_mix(checksum, activity->phase);
+	checksum = unifrog_checksum_mix(checksum, activity->marker);
+	checksum = unifrog_checksum_mix(checksum, activity->heartbeat);
+	checksum = unifrog_checksum_mix(checksum, activity->detail0);
+	checksum = unifrog_checksum_mix(checksum, activity->detail1);
+	checksum = unifrog_checksum_mix(checksum, activity->count);
+	return checksum;
+}
+
 static void bootlog_dump_unifrog_state(void)
 {
 	volatile struct unifrog_trace *trace =
 		(volatile struct unifrog_trace *)UNIFROG_TRACE_ADDR;
+	volatile struct unifrog_activity *activity =
+		(volatile struct unifrog_activity *)UNIFROG_ACTIVITY_ADDR;
 	volatile u32 *exception = (volatile u32 *)UNIFROG_EXCEPTION_ADDR;
+	u32 activity_checksum;
 	u32 count;
 	u32 i;
 
@@ -741,6 +787,35 @@ static void bootlog_dump_unifrog_state(void)
 		bootlog_puts(" marker=");
 		bootlog_hex(exception[12]);
 	}
+	bootlog_puts("\n");
+
+	activity_checksum = unifrog_activity_checksum(activity);
+	bootlog_puts("unifrog activity magic=");
+	bootlog_hex(activity->magic);
+	bootlog_puts(" version=");
+	bootlog_hex(activity->version);
+	bootlog_puts(" flags=");
+	bootlog_hex(activity->flags);
+	bootlog_puts(" phase=");
+	bootlog_hex(activity->phase);
+	bootlog_puts(" marker=");
+	bootlog_hex(activity->marker);
+	bootlog_puts(" heartbeat=");
+	bootlog_hex(activity->heartbeat);
+	bootlog_puts(" detail0=");
+	bootlog_hex(activity->detail0);
+	bootlog_puts(" detail1=");
+	bootlog_hex(activity->detail1);
+	bootlog_puts(" count=");
+	bootlog_hex(activity->count);
+	bootlog_puts(" checksum=");
+	bootlog_hex(activity->checksum);
+	bootlog_puts(" expected=");
+	bootlog_hex(activity_checksum);
+	bootlog_puts(" valid=");
+	bootlog_hex(activity->magic == UNIFROG_ACTIVITY_MAGIC &&
+		activity->version == UNIFROG_ACTIVITY_VERSION &&
+		activity->checksum == activity_checksum ? 1u : 0u);
 	bootlog_puts("\n");
 
 	bootlog_puts("unifrog trace addr=");

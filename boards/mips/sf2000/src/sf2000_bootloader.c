@@ -941,15 +941,12 @@ static int sf2000_boot_image(const char *path, int is_asd)
       }
     sf2000_display_handoff_idle(is_linux);
   }
-  /* The Linux stage immediately re-enters the ROM FAT driver, which needs a
-   * cold controller/card boundary.  Other payloads inherit a live SD session
-   * in the stock and UniFrog fastboot ABIs; preserve that negotiated state so
-   * their RTOS drivers do not start from an environment they never receive
-   * during a direct boot. */
-  if (is_linux)
-    sf2000_sdio_handoff_reset();
-  else
-    sf2000_sdio_handoff_preserve();
+  /* Give every incoming image a coherent card/controller reset boundary.
+   * The high-RAM handoff stub subsequently remounts the card through the ROM
+   * FatFs ABI after it has copied the staged image and restored the vendor
+   * object.  That reproduces the stock/direct fastboot storage state without
+   * teaching this loader the identity of each incoming RTOS or application. */
+  sf2000_sdio_handoff_reset();
   {
     /* The incoming Linux loader sets its transient stack at 0x879f0000
      * (external/app memory).  Prove that region is CPU-visible before the

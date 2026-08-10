@@ -579,10 +579,9 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	grep -q 'value=0x00000001 name=nuttx-sdio-handoff-preserve' \
+	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	! grep -q 'name=nuttx-sdio-handoff-cmd0' \
-		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'rom_mount=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
@@ -626,10 +625,9 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'dest=0x80001000' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	grep -q 'value=0x00000001 name=nuttx-sdio-handoff-preserve' \
+	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	! grep -q 'name=nuttx-sdio-handoff-cmd0' \
-		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'rom_mount=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
