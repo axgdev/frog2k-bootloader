@@ -688,6 +688,21 @@ static const char *unifrog_trace_name(u32 event)
 	case 110u: return "unifrog.fb_open.begin";
 	case 111u: return "unifrog.fb_clear.done";
 	case 112u: return "unifrog.boot_logo.done";
+	case 113u: return "unifrog.native.begin";
+	case 114u: return "unifrog.dirs.done";
+	case 115u: return "unifrog.settings.done";
+	case 116u: return "unifrog.theme.done";
+	case 117u: return "unifrog.input.done";
+	case 118u: return "unifrog.boot_ok.done";
+	case 119u: return "unifrog.ui_open.done";
+	case 120u: return "unifrog.launch.done";
+	case 121u: return "unifrog.loop.begin";
+	case 122u: return "unifrog.loop.done";
+	case 123u: return "unifrog.ui.begin";
+	case 124u: return "unifrog.ge_fill.done";
+	case 125u: return "unifrog.ge_sync.done";
+	case 126u: return "unifrog.ui_present.begin";
+	case 127u: return "unifrog.ui_present.done";
 	default: return "unknown";
 	}
 }

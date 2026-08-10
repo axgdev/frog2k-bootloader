@@ -601,6 +601,8 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=unifrog.frontend.begin' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
@@ -643,6 +645,8 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'name=unifrog.storage.done .*arg2=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=unifrog.frontend.begin' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
