@@ -173,6 +173,10 @@ and `make qemu-family-input-smoke` checks the input routes.
 `make qemu-loader-smoke` exercises the embedded loader relocation and cache
 handoff. `make qemu-linux-handoff-smoke` boots the real `sf2000_linux` ASD from
 the NuttX menu and proves that its loader reaches the Linux kernel jump.
+`make qemu-unifrog-handoff-smoke` boots both the UniFrog fastboot ASD chain and
+the raw UniFrog firmware, and proves that each reaches the UniFrog frontend
+with the outgoing NuttX watchdog disabled. Set `UNIFROG_ASD` and
+`UNIFROG_BIN` when the images are not in the default UniFrog build locations.
 `make qemu-stock-chain-smoke` exercises the generated stock-loader /
 FAT32 chain and the raw-sector VFAT reader, including long names.
 `make qemu-boot-config-smoke` checks the countdown, any-button interruption,

@@ -886,15 +886,13 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
   printf("sf2000-bootloader: handoff %s bytes=%u dest=0x%08x\n",
          path, (unsigned int)payload_size, (unsigned int)destination);
+  sf2000_watchdog_handoff_stop();
   {
     int is_linux = 0;
 
-    /* The Linux ASD contains a flat loader image: its first executable words
-     * are at the fixed ASD image offset 0x1000, not at the 0x200 LCFG prefix.
-     * Keep the path check as the primary discriminator and require the
-     * loader's stable entry words as a guard against a renamed stock image.
-     * Stock ASD/unifrog payloads therefore retain the recoverable watchdog
-     * guard, while Linux receives the vendor-disabled watchdog contract. */
+    /* Linux alone needs the panel bus parked before its userspace display
+     * service takes ownership.  This is a hardware handoff distinction, not
+     * a watchdog policy: every selected payload receives WDT0 disabled. */
     if (is_asd && file_size > SF2000_BOOT_ASD_IMAGE_OFFSET + 8u)
       {
         uint32_t loader_word0 =
@@ -909,7 +907,6 @@ static int sf2000_boot_image(const char *path, int is_asd)
             is_linux = 1;
           }
       }
-    sf2000_watchdog_handoff_arm(!is_linux);
     sf2000_display_handoff_idle(is_linux);
   }
   sf2000_sdio_handoff_reset();

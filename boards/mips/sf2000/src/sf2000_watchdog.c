@@ -63,26 +63,17 @@ void sf2000_watchdog_stop(void)
   sf2000_watchdog_disable();
 }
 
-void sf2000_watchdog_handoff_arm(int arm)
+void sf2000_watchdog_handoff_stop(void)
 {
-  /* Most payloads feed WDT0 themselves (stock firmware, unifrog), so arm a
-   * bounded guard for those images.  The Linux loader is handed off with
-   * WDT0 disabled because its flat loader does not feed the NuttX watchdog;
-   * it owns watchdog setup after early kernel boot. */
+  /* A recovery watchdog is valid only while this loader owns execution.
+   * The vendor ASD contract enters payloads with WDT0 disabled; an incoming
+   * OS, bootloader, or standalone application owns its own watchdog policy.
+   * Carrying our deadline across the irreversible jump can reset a correct
+   * payload while it performs a slow second-stage load. */
   g_watchdog_active = 0;
-  if (arm)
-    {
-      sf2000_watchdog_load(SF2000_WDT_HANDOFF_COUNT);
-      sf2000_retained_mark("nuttx-handoff-watchdog-armed",
-                           SF2000_RETAINED_KIND_BOOT,
-                           (uint32_t)SF2000_WDT_HANDOFF_COUNT);
-    }
-  else
-    {
-      sf2000_watchdog_disable();
-      sf2000_retained_mark("nuttx-handoff-watchdog-disabled",
-                           SF2000_RETAINED_KIND_BOOT, 0u);
-    }
+  sf2000_watchdog_disable();
+  sf2000_retained_mark("nuttx-handoff-watchdog-disabled",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
 }
 
 void sf2000_watchdog_storage_begin(uint32_t sector)

@@ -87,6 +87,12 @@ QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
 LINUX_ASD ?= /root/sf2000_linux/build/sdcard/firmware/linux.asd
 LINUX_BIN ?= /root/sf2000_linux/build/sdcard/firmware/unifrog.bin
 STOCK_ASD ?= /root/host-frogdev/universal/orig_firmware/bisrv_08_03.asd
+UNIFROG_ASD ?= /root/UniFrog/bisrv.asd
+UNIFROG_BIN ?= /root/UniFrog/output/unifrog.bin
+QEMU_UNIFROG_ASD_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-unifrog-asd.sd.img
+QEMU_UNIFROG_BIN_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-unifrog-bin.sd.img
+QEMU_UNIFROG_ASD_PARTITION := $(QEMU_UNIFROG_ASD_SD_IMAGE)@@1048576
+QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 
 .PHONY: all config kernel raw loader asd sdcard-log sdcard-config \
 	sdcard-boot-config check elf-audit \
@@ -96,7 +102,7 @@ STOCK_ASD ?= /root/host-frogdev/universal/orig_firmware/bisrv_08_03.asd
 	qemu-stock-chain-legacy-smoke \
 	qemu-stock-chain-malformed-cmd8-smoke \
 	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
-	qemu-linux-handoff-smoke clean
+	qemu-linux-handoff-smoke qemu-unifrog-handoff-smoke clean
 .PHONY: FORCE
 
 all: asd sdcard-log sdcard-config sdcard-boot-config
@@ -544,6 +550,74 @@ qemu-boot-config-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.console
 
+qemu-unifrog-handoff-smoke: FORCE
+	@test -x "$(QEMU_MKSD)" || \
+		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
+	@test -r "$(UNIFROG_ASD)" || \
+		{ echo "missing UniFrog ASD: $(UNIFROG_ASD)" >&2; exit 2; }
+	@test -r "$(UNIFROG_BIN)" || \
+		{ echo "missing UniFrog BIN: $(UNIFROG_BIN)" >&2; exit 2; }
+	$(MAKE) -C $(NUTTX_DIR) clean
+	$(MAKE) SF2000_NUTTX_STORAGE_TEST=1 asd
+	@mkdir -p $(BUILD_DIR)/qemu
+	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_UNIFROG_ASD_SD_IMAGE) fat32
+	mcopy -i '$(QEMU_UNIFROG_ASD_PARTITION)' \
+		testdata/qemu-unifrog-asd-boot.cfg ::bios/boot.cfg
+	mcopy -i '$(QEMU_UNIFROG_ASD_PARTITION)' $(UNIFROG_ASD) \
+		::bios/unifrog.asd
+	mmd -i '$(QEMU_UNIFROG_ASD_PARTITION)' ::unifrog ::unifrog/firmware
+	mcopy -i '$(QEMU_UNIFROG_ASD_PARTITION)' $(UNIFROG_BIN) \
+		::unifrog/firmware/unifrog.bin
+	SF2000_TRACE_PC=1 timeout 25s $(QEMU_BIN) -M sf2000 \
+		-bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(QEMU_UNIFROG_ASD_SD_IMAGE),format=raw \
+		-display none -serial none -monitor none -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
+		>$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console 2>&1 || \
+		test $$? -eq 124
+	grep -qi 'handoff /media/mmcblk0/bios/unifrog.asd' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=nuttx-handoff-watchdog-disabled' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	! grep -q 'name=nuttx-handoff-watchdog-armed' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'fastboot: loaded .* bytes' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=unifrog.main.start' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=unifrog.boot_logo.done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
+	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_UNIFROG_BIN_SD_IMAGE) fat32
+	mcopy -i '$(QEMU_UNIFROG_BIN_PARTITION)' \
+		testdata/qemu-unifrog-bin-boot.cfg ::bios/boot.cfg
+	mmd -i '$(QEMU_UNIFROG_BIN_PARTITION)' ::unifrog ::unifrog/firmware
+	mcopy -i '$(QEMU_UNIFROG_BIN_PARTITION)' $(UNIFROG_BIN) \
+		::unifrog/firmware/unifrog.bin
+	SF2000_TRACE_PC=1 timeout 25s $(QEMU_BIN) -M sf2000 \
+		-bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(QEMU_UNIFROG_BIN_SD_IMAGE),format=raw \
+		-display none -serial none -monitor none -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
+		>$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console 2>&1 || \
+		test $$? -eq 124
+	grep -qi 'handoff /media/mmcblk0/unifrog/firmware/unifrog.bin' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'dest=0x80001000' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=nuttx-handoff-watchdog-disabled' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	! grep -q 'name=nuttx-handoff-watchdog-armed' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=unifrog.main.start' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=unifrog.boot_logo.done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
+
 qemu-linux-handoff-smoke: FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
@@ -721,6 +795,7 @@ clean:
 		$(QEMU_LOADER_ENTRY) $(QEMU_LOADER_OBJECT) \
 		$(QEMU_LOADER_BLOBS) $(QEMU_LOADER_BLOBS_OBJECT) \
 		$(QEMU_LOADER_ELF) $(QEMU_LOADER_BIN) $(QEMU_LOADER_ASD) \
-		$(QEMU_STOCK_SD_IMAGE) \
+		$(QEMU_STOCK_SD_IMAGE) $(QEMU_UNIFROG_ASD_SD_IMAGE) \
+		$(QEMU_UNIFROG_BIN_SD_IMAGE) \
 		$(LOADER_ENTRY) $(LOADER_OBJECT) $(LOADER_BLOBS) \
 		$(LOADER_BLOBS_OBJECT) $(LOADER_ELF) $(LOADER_BIN)
