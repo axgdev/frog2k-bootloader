@@ -718,7 +718,7 @@ qemu-linux-handoff-smoke: FORCE
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
 		testdata/qemu-linux-boot.cfg ::bios/boot.cfg
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(LINUX_ASD) ::bios/linux.asd
-	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000 \
+	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000,ge-strict-handoff=on \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
 		-display none -serial none -monitor none -d guest_errors,unimp \
@@ -789,14 +789,14 @@ qemu-linux-handoff-smoke: FORCE
 	! grep -Eq 'sf2000-screen: raster-wait fail|sf2000-screen: rgb-handoff abort|sf2000-screen: te-condition fail' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
-	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
 		testdata/qemu-linux-bin-boot.cfg ::bios/boot.cfg
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(LINUX_BIN) ::linux.bin
-	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000 \
+	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000,ge-strict-handoff=on \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
 		-display none -serial none -monitor none -d guest_errors,unimp \
@@ -839,14 +839,14 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'sf2000_buildroot: userspace alive' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
-	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
 		testdata/qemu-stock-boot.cfg ::bios/boot.cfg
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(STOCK_ASD) ::stock.asd
-	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000 \
+	SF2000_TRACE_PC=1 timeout 35s $(QEMU_BIN) -M sf2000,ge-strict-handoff=on \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
 		-display none -serial none -monitor none -d guest_errors,unimp \
@@ -869,7 +869,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'sf2000: pc-landmark create_main_task' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
-	! grep -Eq 'boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
 
