@@ -118,6 +118,7 @@ static sf2000_u8 g_storage_fs_snapshot_valid;
 #ifdef SF2000_NUTTX_STORAGE_NATIVE
 static sf2000_u8 g_storage_native_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+static sf2000_u32 g_storage_native_mount_failure;
 #endif
 #ifdef SF2000_NUTTX_STORAGE_COMPARE
 static sf2000_u8 g_storage_compare_sector[SF2000_STORAGE_SECTOR]
@@ -249,6 +250,7 @@ static int sf2000_storage_native_mount(
   int identity_changed;
   int found = 0;
 
+  g_storage_native_mount_failure = 0u;
   if (snapshot == NULL)
     return -1;
   if (g_storage_fs_snapshot_valid)
@@ -433,6 +435,7 @@ static int sf2000_storage_native_mount(
   return 0;
 
 fail:
+  g_storage_native_mount_failure = failure;
   g_storage_fs_snapshot_valid = 0u;
   sf2000_storage_cache_reset();
   sf2000_retained_mark("nuttx-native-mount-stage",
@@ -493,7 +496,27 @@ static int sf2000_storage_snapshot_fs(
   const struct sf2000_fatfs **snapshot)
 {
 #ifdef SF2000_NUTTX_STORAGE_NATIVE
-  return sf2000_storage_native_mount(snapshot);
+  int result = sf2000_storage_native_mount(snapshot);
+
+  /* Run 229 exposed a controller state in which CMD17 and DMA both reported
+   * completion while LBA0's destination retained unrelated old bytes.  An
+   * invalid boot sector after a successful read (mount stage 2) is the only
+   * generic evidence available to a filesystem-independent loader.  Restart
+   * host and card identification once, then parse a newly sourced sector.
+   * Do not weaken BPB validation or retry later structural failures. */
+  if (result != 0 && g_storage_native_mount_failure == 2u)
+    {
+      sf2000_retained_mark("nuttx-native-mount-retry",
+                           SF2000_RETAINED_KIND_BOOT,
+                           g_storage_native_mount_failure);
+      sf2000_storage_cache_reset();
+      if (sf2000_sdio_reinitialize() == 0)
+        result = sf2000_storage_native_mount(snapshot);
+      sf2000_retained_mark("nuttx-native-mount-retry-result",
+                           SF2000_RETAINED_KIND_BOOT,
+                           result == 0 ? 0u : g_storage_native_mount_failure);
+    }
+  return result;
 #else
   const struct sf2000_fatfs *vendor =
     (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;

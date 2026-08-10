@@ -739,6 +739,23 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
   return 0;
 }
 
+int sf2000_sdio_reinitialize(void)
+{
+  int result;
+
+  /* A physical HC15xx transfer can report terminal success without updating
+   * its DMA destination.  A normal command retry cannot distinguish that
+   * state from valid card data, so give the filesystem validator a bounded
+   * way to restart both host and card identification from CMD0. */
+  sf2000_sdio_native_mark("native-sdio-mount-reinit",
+                          g_sf2000_sdio_native_reads);
+  g_sf2000_sdio_native.ready = 0u;
+  result = sf2000_sdio_native_card_init();
+  sf2000_sdio_native_mark("native-sdio-mount-reinit-result",
+                          result == 0 ? 0u : (uint32_t)-result);
+  return result;
+}
+
 #else
 
 #define SF2000_SDIO_SECTOR_SIZE       512u
