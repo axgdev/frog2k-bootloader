@@ -1307,10 +1307,11 @@ void sf2000_display_handoff_idle(int is_linux)
       sf2000_input_handoff_release_panel();
     }
 
-  /* Reset and release the GE clock domain.  The handoff routine clears both
-   * NuttX's retained software queue and the hardware producer/consumer
-   * registers; the incoming kernel must publish its own queue after claiming
-   * the clock.  VOU/RGB timing and panel pinmux remain untouched here. */
+  /* Reset and release the GE command domain.  The handoff routine clears
+   * both NuttX's retained software queue and the hardware producer/consumer
+   * registers, cycles the active-low clock gate, and leaves the clock in its
+   * cold-boot enabled state.  The incoming image must publish its own queue;
+   * VOU/RGB timing and panel pinmux remain untouched here. */
   sf2000_ge_handoff_reset();
 
   /* Give the reset and any in-flight bus transaction a frame boundary before

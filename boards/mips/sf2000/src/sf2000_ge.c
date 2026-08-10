@@ -276,14 +276,24 @@ void sf2000_ge_handoff_reset(void)
   SF2000_REG32(SF2000_GE_HQ_LAST) = 0u;
   __asm__ volatile ("sync" : : : "memory");
 
-  /* Release the active-low GE clock gate after all GE MMIO is complete.
-   * The next owner must cross a disabled-to-enabled clock boundary through
-   * hc_clk_enable() or the Linux clock helper before touching its queue.
-   * This mirrors the proven RGB clock ownership repair without changing the
-   * VOU or panel state. */
+  /* Terminate the old clock-domain owner after all GE MMIO is complete, but
+   * do not leave the device gated across the image boundary.  The HC15xx ROM
+   * reset state and the proven direct-boot path both enter the next image
+   * with this active-low gate open.  Some incoming drivers (Linux) perform a
+   * complete clock/reset claim, while vendor programs may only issue the
+   * idempotent hc_clk_enable() write before their first GE MMIO transaction.
+   *
+   * Give the gate a real disabled interval, then restore the cold-compatible
+   * enabled state.  This keeps the ownership edge that invalidates NuttX's
+   * command consumer without making correctness depend on a particular next
+   * OS knowing that a previous OS deliberately left GE disabled. */
   gate = SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1);
   SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) =
     gate | (1u << SF2000_GE_CLOCK_BIT);
+  __asm__ volatile ("sync" : : : "memory");
+  up_udelay(10u);
+  SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) =
+    gate & ~(1u << SF2000_GE_CLOCK_BIT);
   __asm__ volatile ("sync" : : : "memory");
   sf2000_retained_mark("nuttx-ge-handoff-reset",
                        SF2000_RETAINED_KIND_BOOT,
@@ -291,9 +301,13 @@ void sf2000_ge_handoff_reset(void)
   sf2000_retained_mark("nuttx-ge-handoff-queue",
                        SF2000_RETAINED_KIND_BOOT,
                        0u);
-  sf2000_retained_mark("nuttx-ge-handoff-gate",
+  sf2000_retained_mark("nuttx-ge-handoff-gate-cycle",
                        SF2000_RETAINED_KIND_BOOT,
                        1u << SF2000_GE_CLOCK_BIT);
+  sf2000_retained_mark("nuttx-ge-handoff-gate",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &
+                       (1u << SF2000_GE_CLOCK_BIT));
 }
 
 int sf2000_ge_copy_frame(void)

@@ -597,7 +597,9 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-queue' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate' \
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
@@ -670,7 +672,9 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-queue' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate' \
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
@@ -734,6 +738,10 @@ qemu-linux-handoff-smoke: FORCE
 	grep -q 'name=bootloader-asd-direct' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x00000000 name=nuttx-input-handoff-post' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	# Linux handoff parks RGB/data/control pads as GPIO outputs, keeps L08/TE
 	# as an input, and leaves reset/strobes deasserted. It must not leave the
@@ -813,6 +821,10 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'dest=0x80001000' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
+		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
@@ -860,6 +872,10 @@ qemu-linux-handoff-smoke: FORCE
 		>$(BUILD_DIR)/qemu/nuttx-stock-handoff.console 2>&1 || \
 		test $$? -eq 124
 	grep -qi 'handoff /media/mmcblk0/stock.asd' \
+		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
+	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
+		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
+	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'boot handoff ROM cache flush returned' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
