@@ -243,6 +243,28 @@ void sf2000_sdio_handoff_reset(void)
                        SF2000_RETAINED_KIND_BOOT, reset);
 }
 
+void sf2000_sdio_handoff_preserve(void)
+{
+  /* RTOS payloads such as UniFrog start in the same environment as their
+   * own fastboot stage: the card is selected in transfer state and the host
+   * still has the negotiated divider and bus width.  Do not manufacture a
+   * cold boundary here.  UniFrog's hcRTOS driver successfully adopts this
+   * state after its ROM reader, whereas resetting both card and controller
+   * lets it mount but later stalls on ordinary filesystem traffic.
+   *
+   * The final native read is synchronous, so no transfer remains in flight.
+   * Record the inherited contract without touching shared registers. */
+  sf2000_retained_mark("nuttx-sdio-handoff-preserve",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)g_sf2000_sdio_native.ready);
+  sf2000_retained_mark("nuttx-sdio-handoff-clock",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)g_sf2000_sdio_native.divider);
+  sf2000_retained_mark("nuttx-sdio-handoff-bus",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)g_sf2000_sdio_native.bus_width);
+}
+
 static uint8_t sf2000_sdio_native_command_control(
   enum sf2000_sdio_native_command_type type,
   enum sf2000_sdio_native_response response, int data_read)

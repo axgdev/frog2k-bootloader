@@ -739,6 +739,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
   uint32_t handoff_mode = SF2000_BOOT_HANDOFF_MODE_GENERIC;
   uint32_t entry0 = 0u;
   uint32_t entry1 = 0u;
+  int is_linux = 0;
   int read_result;
   volatile uint32_t *handoff_diag =
     (volatile uint32_t *)(uintptr_t)SF2000_BOOT_HANDOFF_DIAG_ADDR;
@@ -921,8 +922,6 @@ static int sf2000_boot_image(const char *path, int is_asd)
          path, (unsigned int)payload_size, (unsigned int)destination);
   sf2000_watchdog_handoff_stop();
   {
-    int is_linux = 0;
-
     /* Linux alone needs the panel bus parked before its userspace display
      * service takes ownership.  This is a hardware handoff distinction, not
      * a watchdog policy: every selected payload receives WDT0 disabled. */
@@ -942,7 +941,15 @@ static int sf2000_boot_image(const char *path, int is_asd)
       }
     sf2000_display_handoff_idle(is_linux);
   }
-  sf2000_sdio_handoff_reset();
+  /* The Linux stage immediately re-enters the ROM FAT driver, which needs a
+   * cold controller/card boundary.  Other payloads inherit a live SD session
+   * in the stock and UniFrog fastboot ABIs; preserve that negotiated state so
+   * their RTOS drivers do not start from an environment they never receive
+   * during a direct boot. */
+  if (is_linux)
+    sf2000_sdio_handoff_reset();
+  else
+    sf2000_sdio_handoff_preserve();
   {
     /* The incoming Linux loader sets its transient stack at 0x879f0000
      * (external/app memory).  Prove that region is CPU-visible before the
