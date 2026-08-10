@@ -729,6 +729,7 @@ static const char *unifrog_trace_name(u32 event)
 	case 131u: return "unifrog.boot_ok.begin";
 	case 132u: return "unifrog.boot_ok.write_done";
 	case 133u: return "unifrog.ui_open.begin";
+	case 134u: return "unifrog.ui_fill.done";
 	default: return "unknown";
 	}
 }
