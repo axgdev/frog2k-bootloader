@@ -625,7 +625,7 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	! grep -Eq 'watchdog timeout reset|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'watchdog timeout reset|GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
 	! grep -q 'GE reset pulse too short' \
@@ -695,7 +695,7 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'event=122 name=unifrog.loop.done .*arg1=0x00000000' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	! grep -Eq 'watchdog timeout reset|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'watchdog timeout reset|GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 	! grep -q 'GE reset pulse too short' \
