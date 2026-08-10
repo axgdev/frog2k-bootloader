@@ -789,7 +789,7 @@ qemu-linux-handoff-smoke: FORCE
 	! grep -Eq 'sf2000-screen: raster-wait fail|sf2000-screen: rgb-handoff abort|sf2000-screen: te-condition fail' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
-	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|GE reset pulse too short|boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
@@ -839,7 +839,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'sf2000_buildroot: userspace alive' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
-	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|GE reset pulse too short|boot handoff memory layout invalid|boot handoff entry mismatch|boot handoff target exception|invalid embedded kernel|cannot map embedded kernel|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
@@ -869,7 +869,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'sf2000: pc-landmark create_main_task' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
-	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
+	! grep -Eq 'GE status read before clock-domain ownership release|GE doorbell before clock-domain ownership release|GE reset pulse too short|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
 
