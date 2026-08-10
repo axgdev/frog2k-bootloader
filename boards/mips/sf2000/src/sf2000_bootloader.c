@@ -27,10 +27,10 @@
 /* Layout mirrors the sf2000_linux_frontend browser menu: a panel header
  * strip with title/subtitle, rounded accent-highlighted list rows, a
  * right-edge scrollbar and a panel footer with button hints.  The 5x7
- * bitmap font is drawn at 2x for titles and rows so the proportions match
- * the frontend's 15px TTF menu. */
+ * bitmap font is drawn at 1x (native) with a compact row pitch to match the
+ * frontend's compact browser menu. */
 #define SF2000_BOOT_HEADER_H 38u
-#define SF2000_BOOT_ROW_HEIGHT 22u
+#define SF2000_BOOT_ROW_HEIGHT 16u
 #define SF2000_BOOT_LIST_Y 45u
 #define SF2000_BOOT_FOOTER_Y 211u
 #define SF2000_BOOT_FOOTER_H 29u
@@ -149,13 +149,29 @@ static void sf2000_boot_draw_header(struct sf2000_nuttx_frontend *frontend,
 {
   sf2000_nuttx_frontend_fill(frontend, 0u, 0u, 320u, SF2000_BOOT_HEADER_H,
                              panel);
-  sf2000_nuttx_frontend_draw_text_scaled(frontend, 10u, 6u, title,
-                                         header_color, panel, 300u, 3u, 2u);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 10u, 15u, title,
+                                         header_color, panel, 300u, 1u, 1u);
   if (subtitle != NULL)
     {
       sf2000_nuttx_frontend_draw_text(frontend, 10u, 24u, subtitle, muted,
                                       panel, 300u);
     }
+}
+
+static size_t sf2000_boot_text_width_1x(const char *text)
+{
+  size_t width = 0u;
+
+  while (text != NULL && *text != '\0')
+    {
+      unsigned char character = (unsigned char)*text++;
+
+      /* Match draw_text_scaled(): UTF-8 continuation bytes are skipped,
+       * while other non-ASCII bytes render as one replacement '?' glyph. */
+      if ((character & 0xc0u) != 0x80u)
+        width += 6u;
+    }
+  return width;
 }
 
 static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
@@ -168,7 +184,7 @@ static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
 
   if (index == selected)
     {
-      sf2000_nuttx_frontend_fill_round(frontend, 7u, y - 3u, 306u, 20u, 5u,
+      sf2000_nuttx_frontend_fill_round(frontend, 7u, y - 2u, 306u, 16u, 5u,
                                        accent, background);
     }
   if (directory)
@@ -179,11 +195,21 @@ static void sf2000_boot_draw_row(struct sf2000_nuttx_frontend *frontend,
     {
       snprintf(line, sizeof(line), "%s", name);
     }
-  /* 1.5x glyphs are 10px tall; the card is 20px starting at y-3, so the
-   * text sits at y+2 to center it vertically. */
-  sf2000_nuttx_frontend_draw_text_scaled(
-    frontend, 14u, y + 2u, line, index == selected ? selected_text : text,
-    index == selected ? accent : background, 286u, 3u, 2u);
+  /* 1x glyphs are 7px tall; the card is 16px starting at y-2, so the
+   * text sits at y+2 to center it vertically.  Center the complete rendered
+   * line in the card as well; at 1x each character advances by six pixels. */
+  {
+    size_t text_width = sf2000_boot_text_width_1x(line);
+    size_t text_x = 7u +
+      (text_width < 306u ? (306u - text_width) / 2u : 0u);
+
+    if (text_x > 313u)
+      text_x = 313u;
+    sf2000_nuttx_frontend_draw_text_scaled(
+      frontend, text_x, y + 2u, line,
+      index == selected ? selected_text : text,
+      index == selected ? accent : background, 313u, 1u, 1u);
+  }
 }
 
 static void sf2000_boot_draw_scrollbar(struct sf2000_nuttx_frontend *frontend,
@@ -329,11 +355,11 @@ static void sf2000_boot_draw_countdown(
   sf2000_boot_draw_header(frontend, "BOOT OPTIONS", NULL, panel,
                           header_color, muted);
   snprintf(message, sizeof(message), "Booting %.78s", option);
-  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 80u, message, text,
-                                         background, 294u, 3u, 2u);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 70u, message, text,
+                                         background, 294u, 1u, 1u);
   snprintf(message, sizeof(message), "in %u seconds", seconds);
-  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 110u, message, text,
-                                         background, 294u, 3u, 2u);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 86u, message, text,
+                                         background, 294u, 1u, 1u);
   sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
                                   "Press any button to interrupt", muted,
                                   background, 294u);
