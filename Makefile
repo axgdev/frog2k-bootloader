@@ -582,6 +582,7 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'rom_mount=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'rom_reload=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
@@ -628,6 +629,7 @@ qemu-unifrog-handoff-smoke: FORCE
 	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'rom_mount=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'rom_reload=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \

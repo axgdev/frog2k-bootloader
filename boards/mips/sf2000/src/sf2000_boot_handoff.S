@@ -185,6 +185,123 @@ sf2000_boot_handoff_start:
 	sw	$v0, 0x140($t6)
 	li	$t7, 0x524d4e54	/* RMNT: ROM mount returned */
 	sw	$t7, 0x144($t6)
+	bne	$v0, $zero, 30f
+	nop
+
+	/* Complete the direct-fastboot storage contract by reopening and reading
+	 * the selected file through ROM FatFs.  A mount alone did not reproduce
+	 * the physical state left by stage-1: runs 207/208 got substantially
+	 * further, but later filesystem traffic still stopped.  The native copy
+	 * already made the destination safe to overwrite, and this second read is
+	 * the exact final I/O owner used by direct boot. */
+	li	$t0, 0xa6820800	/* clear retained FIL before ROM initializes it */
+	li	$t1, 0xa6820b00
+	29:
+	sw	$zero, 0($t0)
+	addiu	$t0, $t0, 4
+	bne	$t0, $t1, 29b
+	nop
+	li	$a0, 0xa6820800	/* retained FIL object */
+	li	$a1, 0xa6820200	/* normalized ROM-relative path */
+	li	$a2, 1		/* FA_READ */
+	move	$gp, $s3
+	li	$t9, 0x8101f0d4
+	jalr	$t9
+	nop
+	li	$t6, 0xa6820000
+	sw	$v0, 0x1c4($t6)
+	bne	$v0, $zero, 30f
+	nop
+
+	/* ASD containers have the same fixed 0x200-byte prefix skipped by stock
+	 * and UniFrog stage-1.  Consume it through f_read before reloading the
+	 * payload; BIN files record a zero skip and enter the main loop directly. */
+	lw	$t0, 0x148($t6)
+	beq	$t0, $zero, 31f
+	nop
+	li	$a0, 0xa6820800
+	li	$a1, 0xa6820c00
+	move	$a2, $t0
+	move	$a3, $sp
+	sw	$zero, 0($sp)
+	move	$gp, $s3
+	li	$t9, 0x8101f548
+	jalr	$t9
+	nop
+	bne	$v0, $zero, 30f
+	nop
+	lw	$t1, 0($sp)
+	li	$t0, 0x200
+	beq	$t1, $t0, 31f
+	nop
+	li	$v0, -2		/* short ASD-header read */
+	b	30f
+	nop
+
+	31:
+	move	$s4, $s2	/* current destination */
+	move	$s5, $s1	/* bytes remaining */
+	32:
+	beq	$s5, $zero, 34f
+	nop
+	li	$t0, 0x10000
+	sltu	$t1, $s5, $t0
+	beq	$t1, $zero, 33f
+	nop
+	move	$t0, $s5
+	33:
+	move	$s6, $t0	/* requested bytes survive ROM call */
+	li	$a0, 0xa6820800
+	move	$a1, $s4
+	move	$a2, $s6
+	move	$a3, $sp
+	sw	$zero, 0($sp)
+	move	$gp, $s3
+	li	$t9, 0x8101f548
+	jalr	$t9
+	nop
+	li	$t6, 0xa6820000
+	sw	$v0, 0x1c8($t6)
+	bne	$v0, $zero, 30f
+	nop
+	lw	$t0, 0($sp)
+	beq	$t0, $s6, 37f
+	nop
+	li	$v0, -3		/* short payload read */
+	b	30f
+	nop
+	37:
+	addu	$s4, $s4, $s6
+	subu	$s5, $s5, $s6
+	b	32b
+	nop
+
+	34:
+	li	$a0, 0xa6820800
+	move	$gp, $s3
+	li	$t9, 0x8101fa70
+	jalr	$t9
+	nop
+	li	$t6, 0xa6820000
+	sw	$v0, 0x1cc($t6)
+	bne	$v0, $zero, 30f
+	nop
+	li	$t7, 0x524c4f44	/* RLOD: ROM reload complete */
+	sw	$t7, 0x1c0($t6)
+	b	35f
+	nop
+
+	30:
+	li	$t6, 0xa6820000
+	li	$t7, 0x5246414c	/* RFAL: do not enter a partial image */
+	sw	$t7, 0x1c0($t6)
+	sw	$v0, 0x1c8($t6)
+	sync
+	36:
+	b	36b
+	nop
+
+	35:
 	addiu	$sp, $sp, 16
 
 	/* Invoke the same ROM cache contract used by Unifrog fastboot after its
