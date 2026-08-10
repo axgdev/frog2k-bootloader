@@ -60,6 +60,17 @@ typedef unsigned long uintptr;
 #define HANDOFF_VENDOR_GP_ADDR 0xa7f01800u
 #define HANDOFF_FATFS_ADDR 0xa7f02000u
 
+/* UniFrog deliberately keeps its boot trace and exception record in the
+ * final 4 KiB of RAM.  Recover those records before NuttX reuses RAM so a
+ * chain-boot failure after the display comes up remains diagnosable on the
+ * next boot even when UniFrog never mounted the card and wrote log.txt. */
+#define UNIFROG_EXCEPTION_ADDR 0xa7fff700u
+#define UNIFROG_TRACE_ADDR 0xa7fff780u
+#define UNIFROG_EXCEPTION_MAGIC 0x55464245u
+#define UNIFROG_TRACE_MAGIC 0x55464254u
+#define UNIFROG_TRACE_VERSION 1u
+#define UNIFROG_TRACE_ENTRIES 64u
+
 #ifndef LOADER_BUILD_TAG
 #define LOADER_BUILD_TAG "unknown"
 #endif
@@ -140,6 +151,23 @@ struct progress_log {
 	u32 wrapped;
 	u32 reserved[3];
 	struct progress_entry entries[PROGRESS_ENTRIES];
+};
+
+struct unifrog_trace_entry {
+	u32 seq;
+	u32 event;
+	u32 arg0;
+	u32 arg1;
+	u32 arg2;
+	u32 r05_state;
+};
+
+struct unifrog_trace {
+	u32 magic;
+	u32 version;
+	u32 count;
+	u32 dropped;
+	struct unifrog_trace_entry entries[UNIFROG_TRACE_ENTRIES];
 };
 
 typedef int (*rom_f_mount_fn)(struct fatfs *fs, const char *path, u8 opt);
@@ -633,6 +661,111 @@ static void bootlog_dump_linux_progress(void)
 			(start + i) % PROGRESS_ENTRIES]);
 }
 
+static const char *unifrog_trace_name(u32 event)
+{
+	switch (event) {
+	case 1u: return "fastboot.stub.backlight_off";
+	case 10u: return "fastboot.stage1.start";
+	case 11u: return "fastboot.stage1.backlight_off";
+	case 12u: return "fastboot.stage1.mount_result";
+	case 13u: return "fastboot.stage1.handoff_result";
+	case 14u: return "fastboot.stage1.load_start";
+	case 15u: return "fastboot.stage1.load_done";
+	case 16u: return "fastboot.stage1.asd_start";
+	case 17u: return "fastboot.stage1.asd_done";
+	case 18u: return "fastboot.stage1.jump";
+	case 19u: return "fastboot.stage1.fail";
+	case 100u: return "unifrog.main.start";
+	case 101u: return "unifrog.app_main.start";
+	case 102u: return "unifrog.module_init.begin";
+	case 103u: return "unifrog.module_init.done";
+	case 104u: return "unifrog.frontend_thread.start";
+	case 105u: return "unifrog.board_init.begin";
+	case 106u: return "unifrog.board_init.done";
+	case 107u: return "unifrog.storage.done";
+	case 108u: return "unifrog.log_reset.done";
+	case 109u: return "unifrog.frontend.begin";
+	case 110u: return "unifrog.fb_open.begin";
+	case 111u: return "unifrog.fb_clear.done";
+	case 112u: return "unifrog.boot_logo.done";
+	default: return "unknown";
+	}
+}
+
+static void bootlog_dump_unifrog_state(void)
+{
+	volatile struct unifrog_trace *trace =
+		(volatile struct unifrog_trace *)UNIFROG_TRACE_ADDR;
+	volatile u32 *exception = (volatile u32 *)UNIFROG_EXCEPTION_ADDR;
+	u32 count;
+	u32 i;
+
+	bootlog_puts("unifrog exception magic=");
+	bootlog_hex(exception[0]);
+	if (exception[0] == UNIFROG_EXCEPTION_MAGIC) {
+		bootlog_puts(" version=");
+		bootlog_hex(exception[1]);
+		bootlog_puts(" cause=");
+		bootlog_hex(exception[2]);
+		bootlog_puts(" epc=");
+		bootlog_hex(exception[3]);
+		bootlog_puts(" badvaddr=");
+		bootlog_hex(exception[4]);
+		bootlog_puts(" ra=");
+		bootlog_hex(exception[5]);
+		bootlog_puts(" count=");
+		bootlog_hex(exception[6]);
+		bootlog_puts(" status=");
+		bootlog_hex(exception[7]);
+		bootlog_puts(" sp=");
+		bootlog_hex(exception[8]);
+		bootlog_puts(" task=");
+		bootlog_hex(exception[9]);
+		bootlog_puts(" phase=");
+		bootlog_hex(exception[11]);
+		bootlog_puts(" marker=");
+		bootlog_hex(exception[12]);
+	}
+	bootlog_puts("\n");
+
+	bootlog_puts("unifrog trace addr=");
+	bootlog_hex(UNIFROG_TRACE_ADDR);
+	bootlog_puts(" magic=");
+	bootlog_hex(trace->magic);
+	bootlog_puts(" version=");
+	bootlog_hex(trace->version);
+	bootlog_puts(" count=");
+	bootlog_hex(trace->count);
+	bootlog_puts(" dropped=");
+	bootlog_hex(trace->dropped);
+	bootlog_puts("\n");
+	if (trace->magic != UNIFROG_TRACE_MAGIC ||
+		trace->version != UNIFROG_TRACE_VERSION)
+		return;
+	count = trace->count;
+	if (count > UNIFROG_TRACE_ENTRIES)
+		count = UNIFROG_TRACE_ENTRIES;
+	for (i = 0; i < count; i++) {
+		volatile struct unifrog_trace_entry *entry = &trace->entries[i];
+
+		bootlog_puts("unifrog trace seq=");
+		bootlog_hex(entry->seq);
+		bootlog_puts(" event=");
+		bootlog_hex(entry->event);
+		bootlog_puts(" name=");
+		bootlog_puts(unifrog_trace_name(entry->event));
+		bootlog_puts(" arg0=");
+		bootlog_hex(entry->arg0);
+		bootlog_puts(" arg1=");
+		bootlog_hex(entry->arg1);
+		bootlog_puts(" arg2=");
+		bootlog_hex(entry->arg2);
+		bootlog_puts(" r05=");
+		bootlog_hex(entry->r05_state);
+		bootlog_puts("\n");
+	}
+}
+
 static void bootlog_dump_previous_live_sector(void)
 {
 	u32 sector_index;
@@ -761,6 +894,7 @@ static void bootlog_init(void)
 	bootlog_dump_previous_live_sector();
 	bootlog_dump_previous_progress();
 	bootlog_dump_linux_progress();
+	bootlog_dump_unifrog_state();
 	bootlog_flush();
 }
 

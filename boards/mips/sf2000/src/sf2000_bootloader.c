@@ -669,6 +669,39 @@ static void sf2000_boot_disable_interrupts(void)
     : "=&r"(status) : : "$8", "memory");
 }
 
+static void sf2000_boot_quiesce_interrupts(void)
+{
+  uint32_t enable1;
+  uint32_t enable2;
+
+  /* CPU IE alone is not an ownership boundary.  NuttX's scheduler leaves
+   * Timer 5 armed and EIRQ22 enabled in the SoC controller.  An RTOS which
+   * builds the controller masks incrementally can then receive that stale
+   * source without having installed a handler for it.  Stop and acknowledge
+   * the one timer NuttX owns, then hand over empty controller masks; incoming
+   * kernels explicitly enable every source they install. */
+  sf2000_boot_disable_interrupts();
+  enable1 = SF2000_REG32(SF2000_IRQ_ENABLE1);
+  enable2 = SF2000_REG32(SF2000_IRQ_ENABLE2);
+  SF2000_REG32(SF2000_TIMER5 + 8u) = SF2000_TIMER_CTRL_INT;
+  SF2000_REG32(SF2000_IRQ_ENABLE1) = 0u;
+  SF2000_REG32(SF2000_IRQ_ENABLE2) = 0u;
+  __asm__ volatile("sync" : : : "memory");
+  sf2000_retained_mark("nuttx-handoff-irq-enable1-before",
+                       SF2000_RETAINED_KIND_BOOT, enable1);
+  sf2000_retained_mark("nuttx-handoff-irq-enable2-before",
+                       SF2000_RETAINED_KIND_BOOT, enable2);
+  sf2000_retained_mark("nuttx-handoff-irq-enable1-after",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_IRQ_ENABLE1));
+  sf2000_retained_mark("nuttx-handoff-irq-enable2-after",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_IRQ_ENABLE2));
+  sf2000_retained_mark("nuttx-handoff-timer5-after",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_TIMER5 + 8u));
+}
+
 typedef void (*sf2000_boot_handoff_fn)(const uint8_t *source,
                                        uint32_t size, uint32_t destination,
                                        uint32_t vendor_gp);
@@ -925,7 +958,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
                          SF2000_RETAINED_KIND_BOOT,
                          *stack_probe == probe ? 1u : 0u);
   }
-  sf2000_boot_disable_interrupts();
+  sf2000_boot_quiesce_interrupts();
   /* Enter the handoff stub through its KSEG0 address.  The stub's full
    * index-based cache sweeps use KSEG1 address encodings (the index is the
    * physical address), and the executing stub survives its own index being

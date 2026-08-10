@@ -71,7 +71,11 @@ the ambient vendor ABI for images which use ROM entry points before setting up
 their own runtime. Physical `logn051` proved that restoring `$gp` alone was not
 sufficient: the copied image also needs the vendor fastboot cache protocol
 described above. The NuttX storage watchdog is stopped at the same boundary
-and the selected OS becomes responsible for arming its own watchdog.
+and the selected OS becomes responsible for arming its own watchdog. The
+handoff also stops and acknowledges NuttX's Timer 5 tick and clears both SoC
+interrupt-enable banks. Disabling the CPU interrupt bit alone is insufficient:
+an incoming RTOS may enable the CPU before it has replaced a stale peripheral
+source and handler.
 
 After the vendor data-cache flush returns, the handoff makes the freshly
 copied payload visible through its cached aliases with the bounded hit-based
@@ -86,8 +90,8 @@ physical-device contract for the payload cleanup rather than an emulated
 sweep.
 
 The handoff also records the inherited CP0 status, Cause, EPC, and BadVAddr,
-then starts the incoming image with that state preserved and interrupts
-disabled, exactly as the vendor fastboot stage-1 leaves it.  Before the jump it
+then starts the incoming image with interrupts disabled and empty peripheral
+interrupt masks, exactly as an ownership boundary requires. Before the jump it
 installs a small MIPS32 retained exception vector at the low general-exception
 vector `0x80000180`; the ROM-selected `0x81002180` location is left untouched
 because it lives in the ROM window.  If the target faults before it can
@@ -177,9 +181,10 @@ and `make qemu-family-input-smoke` checks the input routes.
 `make qemu-loader-smoke` exercises the embedded loader relocation and cache
 handoff. `make qemu-linux-handoff-smoke` boots the real `sf2000_linux` ASD from
 the NuttX menu and proves that its loader reaches the Linux kernel jump.
-`make qemu-unifrog-handoff-smoke` boots both the UniFrog fastboot ASD chain and
-the raw UniFrog firmware, and proves that each reaches the UniFrog frontend
-with the outgoing NuttX watchdog disabled. Set `UNIFROG_ASD` and
+`make qemu-unifrog-handoff-smoke` boots both the packaged UniFrog ASD and the
+raw UniFrog firmware, and proves that each mounts storage and reaches the
+UniFrog frontend with the outgoing NuttX watchdog disabled, Timer 5 stopped,
+and both interrupt banks masked. Set `UNIFROG_ASD` and
 `UNIFROG_BIN` when the images are not in the default UniFrog build locations.
 `make qemu-stock-chain-smoke` exercises the generated stock-loader /
 FAT32 chain and the raw-sector VFAT reader, including long names.
@@ -222,6 +227,9 @@ staging step creates a 262,144-byte `bootlog.txt`; copy it to
 the SD root unchanged when using retained-log recovery.  The name is distinct
 from `log.txt` so the NuttX bootloader recovery never collides with the
 `sf2000_linux` loader, which uses `log.txt` for its own retained recovery.
+For UniFrog v0.5.2, the next boot also copies its retained exception record and
+named boot-trace events into `bootlog.txt`; this identifies the last completed
+stage even when UniFrog did not mount the card or reset its own `log.txt`.
 
 ## HCRTOS boundary
 

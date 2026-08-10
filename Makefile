@@ -581,13 +581,25 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	! grep -q 'name=nuttx-handoff-watchdog-armed' \
+	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	grep -q 'fastboot: loaded .* bytes' \
+	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'value=0x00000000 name=nuttx-handoff-timer5-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=unifrog.main.start' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=unifrog.boot_logo.done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=unifrog.frontend_thread.start' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=unifrog.board_init.done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=unifrog.storage.done .*arg2=0x00000000' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
+	grep -q 'name=unifrog.frontend.begin' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
@@ -612,11 +624,25 @@ qemu-unifrog-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable2-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000000 name=nuttx-handoff-timer5-after' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -q 'name=nuttx-handoff-watchdog-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=unifrog.main.start' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=unifrog.boot_logo.done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=unifrog.frontend_thread.start' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=unifrog.board_init.done' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=unifrog.storage.done .*arg2=0x00000000' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'name=unifrog.frontend.begin' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	! grep -Eq 'watchdog timeout reset|boot handoff memory layout invalid|boot handoff entry mismatch|unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
