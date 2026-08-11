@@ -203,9 +203,14 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x6c($t6)
 	li	$t7, 0x43414348	/* CACH */
 	sw	$t7, 0x50($t6)
-	/* Retain the CPU state inherited from NuttX.  The vendor warm-boot ABI is
-	 * preserved for every image, exactly as fastboot stage-1 leaves it; the
-	 * selected OS is responsible for its own exception vectors and Status. */
+	/* Retain the CPU state inherited from NuttX for diagnosis, but do not
+	 * carry its vectored-interrupt mode into the next image.  NuttX sets
+	 * Cause.IV and a non-zero IntCtl vector-spacing field for its own IRQ
+	 * table.  HCRTOS and the Linux MIPS32r1 path install the ordinary general
+	 * exception vector; with IV inherited, the first GE IRQ can branch to a
+	 * different vector before the new OS has installed its handlers.  Linux
+	 * explicitly normalizes this boundary in per_cpu_trap_init; do it here for
+	 * every image so UniFrog does not depend on a Linux-only cleanup path.  */
 	mfc0	$t7, $12
 	sw	$t7, 0x88($t6)
 	mfc0	$t7, $13
@@ -216,6 +221,25 @@ sf2000_boot_handoff_start:
 	sw	$t7, 0x94($t6)
 	li	$t7, 0x53544154	/* STAT: inherited status retained */
 	sw	$t7, 0x98($t6)
+
+	/* Cause.IV is bit 23.  IntCtl.VS is bits 9:5.  These CP0 writes are
+	 * performed while interrupts are already masked by the C handoff and are
+	 * followed by the MIPS32 hazard delay required by the family toolchain.
+	 * Do not use ehb/synci: this is a strict MIPS32r1 image boundary. */
+	mfc0	$t7, $13
+	li	$t0, 0xff7fffff
+	and	$t7, $t7, $t0
+	mtc0	$t7, $13
+	nop
+	nop
+	nop
+	mfc0	$t7, $12, 1
+	li	$t0, 0xfffffc1f
+	and	$t7, $t7, $t0
+	mtc0	$t7, $12, 1
+	nop
+	nop
+	nop
 
 	/* Install the retained exception breadcrumb at both general-exception
 	 * vector locations.  The device EBase is either 0x80000000 (vector at

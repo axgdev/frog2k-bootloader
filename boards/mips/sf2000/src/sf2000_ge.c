@@ -241,7 +241,25 @@ static int sf2000_ge_submit_copy(void)
 void sf2000_ge_handoff_reset(void)
 {
   uint32_t gate;
+  uint32_t clock;
   volatile uint32_t *context = sf2000_ge_context();
+
+  /* The handoff path does not call sf2000_ge_initialize(), and hcRTOS only
+   * opens the GE gate during probe.  Its vendor reset reads GE_STATUS before
+   * issuing HCGE_SET_CLOCK, so establish the same stable selector-3 source
+   * before that first incoming status access. */
+  gate = SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1);
+  SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) =
+    gate & ~(1u << SF2000_GE_CLOCK_BIT);
+  __asm__ volatile ("sync" : : : "memory");
+  clock = SF2000_REG32(SF2000_GE_SYS_CLOCK);
+  sf2000_retained_mark("nuttx-ge-handoff-clock-before",
+                       SF2000_RETAINED_KIND_BOOT, clock);
+  clock = (clock & ~SF2000_GE_SYS_CLOCK_MASK) | SF2000_GE_SYS_CLOCK_198;
+  SF2000_REG32(SF2000_GE_SYS_CLOCK) = clock;
+  sf2000_retained_mark("nuttx-ge-handoff-clock-after",
+                       SF2000_RETAINED_KIND_BOOT,
+                       SF2000_REG32(SF2000_GE_SYS_CLOCK));
 
   /* A handoff is the ownership boundary.  Do not poll the inherited STATUS
    * register before asserting reset: HC15xx can retain a latched BUSY/DONE

@@ -735,6 +735,7 @@ static const char *unifrog_trace_name(u32 event)
 	case 137u: return "unifrog.ge_state.done";
 	case 138u: return "unifrog.ge_submit.begin";
 	case 139u: return "unifrog.ge_submit.done";
+	case 140u: return "unifrog.ge_clock";
 	default: return "unknown";
 	}
 }
