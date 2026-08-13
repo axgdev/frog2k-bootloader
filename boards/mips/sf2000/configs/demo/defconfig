@@ -32,6 +32,13 @@ CONFIG_BOARD_CRASHDUMP_NONE=y
 CONFIG_DEBUG_FEATURES=y
 CONFIG_DEBUG_FS_ERROR=y
 CONFIG_DEBUG_FS_WARN=y
+# The MIPS32r1 target is a production-style image rather than a debug
+# monitor.  The architecture toolchain otherwise emits no -O flag, leaving
+# every NuttX C translation unit at GCC's -O0 default.  Keep the debug
+# diagnostics enabled, but use the normal size/speed balanced optimizer so
+# the first framebuffer and storage traversal do not run as unoptimized C.
+CONFIG_DEBUG_CUSTOMOPT=y
+CONFIG_DEBUG_OPTLEVEL="-O2"
 CONFIG_DEV_CONSOLE=y
 CONFIG_DEV_OPTEE_NONE=y
 CONFIG_DISABLE_MQUEUE=y

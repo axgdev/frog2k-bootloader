@@ -1154,9 +1154,15 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
     }
 
   strcpy(g_boot_status, "Waiting for storage...");
-  sf2000_boot_draw(frontend, count, selected, first);
+  /* Resolve the first directory before presenting it.  The old sequence
+   * painted a placeholder frame and immediately painted the same screen
+   * again after the directory scan.  Storage failures still take the same
+   * retry path and produce the waiting frame; a healthy card now needs one
+   * CPU render, one GE submission and one panel latch to reach the menu. */
   (void)sf2000_boot_reload(&count);
   sf2000_boot_draw(frontend, count, selected, first);
+  sf2000_retained_mark("bootloader-menu-ready", SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)count);
 
   /* A button still held when the explorer is entered - the A press that
    * selected "explore" in the options menu, or the B press that left it -

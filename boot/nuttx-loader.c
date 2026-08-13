@@ -36,6 +36,7 @@ typedef unsigned long uintptr;
 
 #define LOG_SECTOR_SIZE 512u
 #define LOG_LIMIT 262144u
+#define LOG_BATCH_SECTORS 8u
 #define FA_READ 0x01u
 #define MOUNT_TRIES 4u
 
@@ -213,10 +214,20 @@ extern const u8 nuttx_payload_handoff_end[];
 static struct fatfs * const log_fs =
 	(struct fatfs *)(uintptr)HANDOFF_FATFS_ADDR;
 static struct fil log_file;
-static u8 log_sector[LOG_SECTOR_SIZE];
+/* A retained log is written before NuttX can service the UI.  Keep several
+ * completed sectors together so a contiguous FAT run uses one ROM
+ * disk_write transaction.  The file remains correct when fragmented: the
+ * flush routine splits a batch at every non-contiguous LBA and falls back to
+ * single-sector writes if a ROM rejects a multi-sector request. */
+static u8 log_sector[LOG_SECTOR_SIZE * LOG_BATCH_SECTORS]
+	__attribute__((aligned(LOG_SECTOR_SIZE)));
 static u8 log_fat_sector[LOG_SECTOR_SIZE];
 static u8 log_live_sector[LOG_SECTOR_SIZE];
 static u32 log_fat_lba = 0xffffffffu;
+static u32 log_cluster_index = 0xffffffffu;
+static u32 log_cluster = 0xffffffffu;
+static u32 log_batch_start = 0xffffffffu;
+static u32 log_batch_count;
 static u32 log_sector_index = 0xffffffffu;
 static u32 log_pos;
 static u32 log_limit;
@@ -353,47 +364,134 @@ static int log_file_lba(u32 file_sector, u32 *lba)
 	u32 cluster = log_file.obj.sclust;
 	u32 cluster_index;
 	u32 sector_in_cluster;
+	u32 walked;
 
 	if (log_fs->csize == 0 || cluster < 2)
 		return -1;
 
 	cluster_index = file_sector / log_fs->csize;
 	sector_in_cluster = file_sector % log_fs->csize;
-	while (cluster_index-- != 0) {
+	/* Most callers walk the log forwards one sector at a time.  Preserve the
+	 * last FAT-chain position so a large retained dump is O(sectors), rather
+	 * than traversing the chain from the first cluster for every sector.  A
+	 * backwards lookup (the previous-live-sector probe at mount is one) simply
+	 * restarts from the file start. */
+	if (log_cluster_index != 0xffffffffu &&
+		cluster_index >= log_cluster_index && log_cluster >= 2u) {
+		cluster = log_cluster;
+		walked = log_cluster_index;
+	} else {
+		walked = 0u;
+	}
+	while (walked < cluster_index) {
 		u32 next = 0;
 		int ret = log_fat_next(cluster, &next);
 
 		if (ret != 0)
 			return -1;
 		cluster = next;
+		walked++;
 	}
 
 	if (cluster < 2 || cluster >= log_fs->n_fatent)
 		return -1;
+	log_cluster_index = cluster_index;
+	log_cluster = cluster;
 	*lba = log_fs->database + (cluster - 2u) * log_fs->csize +
 		sector_in_cluster;
 	return 0;
 }
 
-static void bootlog_flush_current(void)
+static void bootlog_flush_batch(void)
 {
-	u32 lba;
+	u32 completed = 0u;
+
+	if (!log_ready || log_batch_start == 0xffffffffu ||
+		log_batch_count == 0u)
+		return;
+
+	while (completed < log_batch_count) {
+		u32 lba;
+		u32 run = 1u;
+		u32 i;
+		int result;
+
+		if (log_file_lba(log_batch_start + completed, &lba) != 0)
+			break;
+		while (completed + run < log_batch_count) {
+			u32 next_lba;
+
+			if (log_file_lba(log_batch_start + completed + run,
+					&next_lba) != 0 || next_lba != lba + run)
+				break;
+			run++;
+		}
+		if (rom_call_present(ROM_CACHE_FLUSH_ADDR)) {
+			/* Keep the per-sector flush contract used by the proven single
+			 * sector path; only the SD command is coalesced. */
+			for (i = 0u; i < run; i++)
+				rom_cache_flush(log_sector +
+					(i + completed) * LOG_SECTOR_SIZE,
+					LOG_SECTOR_SIZE);
+		}
+		result = rom_disk_write(log_fs->pdrv,
+			log_sector + completed * LOG_SECTOR_SIZE, lba, run);
+		if (result != 0 && run > 1u) {
+			/* A few early ROMs implemented only the count=1 subset of the
+			 * FatFs ABI.  Preserve their behavior without sacrificing the
+			 * fast path on ROMs which support a real multi-sector write. */
+			for (i = 0u; i < run; i++)
+				(void)rom_disk_write(log_fs->pdrv,
+					log_sector + (completed + i) * LOG_SECTOR_SIZE,
+					lba + i, 1u);
+		}
+		completed += run;
+	}
+
+	log_batch_start = 0xffffffffu;
+	log_batch_count = 0u;
+}
+
+static void bootlog_finalize_sector(void)
+{
+	u32 off;
 
 	if (!log_ready || log_sector_index == 0xffffffffu)
 		return;
-	if (log_file_lba(log_sector_index, &lba) != 0)
-		return;
-	if (rom_call_present(ROM_CACHE_FLUSH_ADDR))
-		rom_cache_flush(log_sector, LOG_SECTOR_SIZE);
-	rom_disk_write(log_fs->pdrv, log_sector, lba, 1);
+	if (log_batch_start == 0xffffffffu ||
+		log_sector_index != log_batch_start + log_batch_count) {
+		if (log_batch_start != 0xffffffffu)
+			bootlog_flush_batch();
+		log_batch_start = log_sector_index;
+		log_batch_count = 0u;
+	}
+	off = log_pos % LOG_SECTOR_SIZE;
+	if (off != 0u)
+		log_sector[(log_sector_index - log_batch_start) *
+			LOG_SECTOR_SIZE + off] = 0;
+	log_batch_count++;
+	log_sector_index = 0xffffffffu;
+}
+
+static void bootlog_flush_current(void)
+{
+	bootlog_finalize_sector();
+	bootlog_flush_batch();
 }
 
 static void bootlog_open_sector(u32 sector_index)
 {
 	if (sector_index == log_sector_index)
 		return;
-	bootlog_flush_current();
-	zero_sector(log_sector);
+	bootlog_finalize_sector();
+	if (log_batch_start == 0xffffffffu)
+		log_batch_start = sector_index;
+	if (sector_index != log_batch_start + log_batch_count ||
+		log_batch_count >= LOG_BATCH_SECTORS) {
+		bootlog_flush_batch();
+		log_batch_start = sector_index;
+	}
+	zero_sector(log_sector + log_batch_count * LOG_SECTOR_SIZE);
 	log_sector_index = sector_index;
 }
 
@@ -405,13 +503,16 @@ static void bootlog_putc(char ch)
 		return;
 	bootlog_open_sector(log_pos / LOG_SECTOR_SIZE);
 	off = log_pos % LOG_SECTOR_SIZE;
-	log_sector[off] = (u8)ch;
+	log_sector[(log_sector_index - log_batch_start) * LOG_SECTOR_SIZE + off] =
+		(u8)ch;
 	log_pos++;
 	if (log_pos % LOG_SECTOR_SIZE == 0) {
-		bootlog_flush_current();
-		log_sector_index = 0xffffffffu;
+		bootlog_finalize_sector();
+		if (log_batch_count >= LOG_BATCH_SECTORS)
+			bootlog_flush_batch();
 	} else if (off + 1u < LOG_SECTOR_SIZE) {
-		log_sector[off + 1u] = 0;
+		log_sector[(log_sector_index - log_batch_start) *
+			LOG_SECTOR_SIZE + off + 1u] = 0;
 	}
 }
 
@@ -419,11 +520,18 @@ static void bootlog_flush(void)
 {
 	u32 off;
 
-	if (!log_ready || log_sector_index == 0xffffffffu)
+	if (!log_ready)
 		return;
-	off = log_pos % LOG_SECTOR_SIZE;
-	if (off < LOG_SECTOR_SIZE)
-		log_sector[off] = 0;
+	/* A flush is also a journal checkpoint.  Finish the current sector with
+	 * NUL padding before writing it, so a later checkpoint starts at a new
+	 * sector instead of re-opening and zeroing the sector just persisted. */
+	while (log_sector_index != 0xffffffffu && log_pos < log_limit &&
+		log_pos % LOG_SECTOR_SIZE != 0u) {
+		off = log_pos % LOG_SECTOR_SIZE;
+		log_sector[(log_sector_index - log_batch_start) *
+			LOG_SECTOR_SIZE + off] = 0;
+		log_pos++;
+	}
 	bootlog_flush_current();
 }
 
@@ -736,6 +844,23 @@ static const char *unifrog_trace_name(u32 event)
 	case 138u: return "unifrog.ge_submit.begin";
 	case 139u: return "unifrog.ge_submit.done";
 	case 140u: return "unifrog.ge_clock";
+	/* Disposable vanilla-v0.5.2 GE diagnostic events.  Keep these
+	 * deliberately outside the established 100-140 trace ABI. */
+	case 150u: return "unifrog.ge_open.begin";
+	case 151u: return "unifrog.ge_open.done";
+	case 152u: return "unifrog.ge_clock.before";
+	case 153u: return "unifrog.ge_clock.after";
+	case 154u: return "unifrog.ui_open.begin";
+	case 155u: return "unifrog.ui_open.done";
+	case 156u: return "unifrog.native.begin";
+	case 157u: return "unifrog.dirs.done";
+	case 158u: return "unifrog.settings.done";
+	case 159u: return "unifrog.theme.done";
+	case 160u: return "unifrog.input.done";
+	case 161u: return "unifrog.boot_ok.begin";
+	case 162u: return "unifrog.boot_ok.write_done";
+	case 163u: return "unifrog.ui_call.begin";
+	case 164u: return "unifrog.ui_call.done";
 	default: return "unknown";
 	}
 }
@@ -986,6 +1111,10 @@ static void bootlog_init(void)
 	log_ready = 1;
 	log_pos = 0;
 	log_fat_lba = 0xffffffffu;
+	log_cluster_index = 0xffffffffu;
+	log_cluster = 0xffffffffu;
+	log_batch_start = 0xffffffffu;
+	log_batch_count = 0u;
 	log_sector_index = 0xffffffffu;
 	bootlog_puts("loader mount=ok attempts=");
 	bootlog_hex(attempts);

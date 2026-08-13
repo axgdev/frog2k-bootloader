@@ -76,6 +76,7 @@ QEMU_LOADER_CONSOLE := $(BUILD_DIR)/qemu/nuttx-loader-smoke.console
 QEMU_STOCK_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-stock.sd.img
 QEMU_STOCK_CHAIN_LOG := $(BUILD_DIR)/qemu/nuttx-stock-chain.log
 QEMU_STOCK_CHAIN_CONSOLE := $(BUILD_DIR)/qemu/nuttx-stock-chain.console
+QEMU_STOCK_LOG_EXTRACT := $(BUILD_DIR)/qemu/nuttx-stock-log.txt
 QEMU_STOCK_PARTITION_IMAGE := $(QEMU_STOCK_SD_IMAGE)@@1048576
 QEMU_STOCK_FS ?= fat32
 QEMU_STOCK_STALL_LBA ?= 6688
@@ -427,6 +428,14 @@ qemu-stock-chain-smoke: FORCE
 		-d guest_errors,unimp -D $(QEMU_STOCK_CHAIN_LOG) \
 		>$(QEMU_STOCK_CHAIN_CONSOLE) 2>&1 || test $$? -eq 124
 	grep -q 'sf2000: loaded' $(QEMU_STOCK_CHAIN_CONSOLE)
+	# Verify the loader's retained-log writes in the emulated FAT image, not
+	# only the later NuttX progress stream.  This catches a bad coalesced SD
+	# transaction while retaining the preallocated-file recovery contract.
+	mcopy -o -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::LOG.TXT \
+		$(QEMU_STOCK_LOG_EXTRACT)
+	grep -q 'loader mount=ok' $(QEMU_STOCK_LOG_EXTRACT)
+	grep -q 'stage loader-entry' $(QEMU_STOCK_LOG_EXTRACT)
+	grep -q 'stage loader-handoff' $(QEMU_STOCK_LOG_EXTRACT)
 	# The retained journal is intentionally stressed below; the startup marker
 	# may be overwritten before the QEMU process exits.  The final directory
 	# marker is the durable assertion that the explorer reached the card.
