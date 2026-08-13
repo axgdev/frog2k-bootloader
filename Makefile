@@ -655,7 +655,7 @@ qemu-unifrog-asd-handoff-smoke:
 	! grep -q 'GE reset pulse too short' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
-	! grep -Eq 'GE invalid clock selector|GE invalid unmarked ring rewind|ge-start empty' \
+	! grep -Eq 'GE (doorbell after live clock selector transition|invalid clock selector|invalid unmarked ring rewind)|ge-start empty' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
 
@@ -733,7 +733,7 @@ qemu-unifrog-bin-handoff-smoke:
 	! grep -q 'GE reset pulse too short' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
-	! grep -Eq 'GE invalid clock selector|GE invalid unmarked ring rewind|ge-start empty' \
+	! grep -Eq 'GE (doorbell after live clock selector transition|invalid clock selector|invalid unmarked ring rewind)|ge-start empty' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 

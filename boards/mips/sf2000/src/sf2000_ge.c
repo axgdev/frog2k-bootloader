@@ -99,14 +99,16 @@ int sf2000_ge_initialize(void)
    * the HCRTOS GE driver having probed first. */
   SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) &= ~(1u << SF2000_GE_CLOCK_BIT);
 
-  /* The GE clock gate is not the complete clock contract.  The vendor and
-   * Linux drivers also select the 198 MHz GE source at SYS_SFCLK[19:18].
-   * Leaving the inherited value in place can make the first GE status access
-   * hang on physical HC15xx silicon even though the gate is open. */
+  /* The GE clock gate is not the complete clock contract.  NuttX uses the
+   * fastest recovered source, raw selector 3 / 238 MHz, while it owns the
+   * engine.  Leaving the inherited value in place can make the first GE
+   * status access hang on physical HC15xx silicon even though the gate is
+   * open.  The selector names follow the vendor HCGE ABI: 0,1,2,3 map to
+   * 198,148,225,238 MHz respectively. */
   clock = SF2000_REG32(SF2000_GE_SYS_CLOCK);
   sf2000_retained_mark("nuttx-ge-clock-before", SF2000_RETAINED_KIND_BOOT,
                        clock);
-  clock = (clock & ~SF2000_GE_SYS_CLOCK_MASK) | SF2000_GE_SYS_CLOCK_198;
+  clock = (clock & ~SF2000_GE_SYS_CLOCK_MASK) | SF2000_GE_SYS_CLOCK_238;
   SF2000_REG32(SF2000_GE_SYS_CLOCK) = clock;
   sf2000_retained_mark("nuttx-ge-clock-after", SF2000_RETAINED_KIND_BOOT,
                        SF2000_REG32(SF2000_GE_SYS_CLOCK));
@@ -247,7 +249,8 @@ void sf2000_ge_handoff_reset(void)
   /* The handoff path does not call sf2000_ge_initialize(), and hcRTOS only
    * opens the GE gate during probe.  Its vendor reset reads GE_STATUS before
    * issuing HCGE_SET_CLOCK, so establish the same stable selector-3 source
-   * before that first incoming status access. */
+   * before that first incoming status access.  Selector 3 is the vendor ABI's
+   * 238 MHz source; the old constant name incorrectly called it 198 MHz. */
   gate = SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1);
   SF2000_REG32(SF2000_SYSIO_CLOCK_GATE1) =
     gate & ~(1u << SF2000_GE_CLOCK_BIT);
@@ -255,7 +258,7 @@ void sf2000_ge_handoff_reset(void)
   clock = SF2000_REG32(SF2000_GE_SYS_CLOCK);
   sf2000_retained_mark("nuttx-ge-handoff-clock-before",
                        SF2000_RETAINED_KIND_BOOT, clock);
-  clock = (clock & ~SF2000_GE_SYS_CLOCK_MASK) | SF2000_GE_SYS_CLOCK_198;
+  clock = (clock & ~SF2000_GE_SYS_CLOCK_MASK) | SF2000_GE_SYS_CLOCK_238;
   SF2000_REG32(SF2000_GE_SYS_CLOCK) = clock;
   sf2000_retained_mark("nuttx-ge-handoff-clock-after",
                        SF2000_RETAINED_KIND_BOOT,
