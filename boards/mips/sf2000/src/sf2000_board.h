@@ -10,6 +10,8 @@ void sf2000_boardinitialize(void);
 void sf2000_panel_service(void);
 void sf2000_display_handoff_idle(int is_linux);
 
+void sf2000_delay_stop(void);
+
 int sf2000_ge_initialize(void);
 int sf2000_ge_copy_frame(void);
 void sf2000_ge_handoff_reset(void);
