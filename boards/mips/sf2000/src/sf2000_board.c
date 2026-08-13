@@ -1443,19 +1443,32 @@ void sf2000_boardinitialize(void)
       if (sf2000_gma_wait_latched() < 0)
         {
           return;
-        }
+        }      /* Complete the panel's TE/RAMWR ownership conditioning before making
+       * the scanout visible.  The explorer resolves its first directory before
+       * its first present callback, so a successful panel boundary must expose
+       * the primed frame before storage negotiation can stall. */
       if (sf2000_panel_condition_rgb() == 0)
         {
           sf2000_gma_live_scanout = 1;
+          sf2000_backlight_enable();
+          sf2000_retained_mark("nuttx-backlight-ready",
+                               SF2000_RETAINED_KIND_BOOT, 1u);
           sf2000_retained_mark("nuttx-gma-live", SF2000_RETAINED_KIND_BOOT,
                                1u);
         }
-      /* Keep the backlight held for both panel variants.  The descriptor just
-       * latched points at the bootloader-owned scanout surface, whose contents
-       * are intentionally unspecified while storage is negotiated.  The first
-       * successful sf2000_present() publishes a verified GE copy and enables
-       * the backlight; this removes the SF2000-only random-frame flash without
-       * adding a full-frame CPU clear or delaying panel/GE setup. */
+      else
+        {
+          /* Do not illuminate a scanout whose ownership boundary was not
+           * proven.  Preserve an explicit terminal marker so a timeout cannot
+           * be confused with storage blocking before the first frame. */
+          sf2000_retained_mark("nuttx-panel-display-fail",
+                               SF2000_RETAINED_KIND_BOOT,
+                               sf2000_panel_te_rearms);
+        }
+      /* The successful branch exposes a valid bootloader-owned scanout before
+       * storage negotiation.  The first successful sf2000_present() still
+       * publishes the normal verified GE frame and records
+       * nuttx-backlight-on. */
       sf2000_retained_mark("nuttx-vou-final-ctrl",
                            SF2000_RETAINED_KIND_BOOT,
                            SF2000_REG32(SF2000_VOU_CTRL));

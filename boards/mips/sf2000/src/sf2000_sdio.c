@@ -11,6 +11,7 @@
  */
 
 #include "sf2000_sdio.h"
+#include "sf2000_watchdog.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -53,7 +54,10 @@
 #define SF2000_SDIO_NATIVE_INIT_SETTLE_US 1000u
 #define SF2000_SDIO_NATIVE_HOST_RESET_US 20u
 #define SF2000_SDIO_NATIVE_TIMEOUT     20000u /* 200 ms at 10 us/poll */
-#define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 1000u /* 1 s at 1 ms/poll */
+/* A ready card normally completes this window in <=1 s.  Individual
+ * controller command waits remain bounded by SF2000_SDIO_NATIVE_TIMEOUT and
+ * are intentionally still covered by the storage watchdog. */
+#define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 200u /* 1 s at 5 ms/poll */
 #define SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US 5000u
 #define SF2000_SDIO_NATIVE_OCR_COMMAND_RETRIES 2u
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
@@ -497,6 +501,23 @@ static int sf2000_sdio_native_command(
   return result;
 }
 
+static int sf2000_sdio_native_restart_identification(void)
+{
+  int result;
+
+  /* A completed but malformed CMD8 is still a controller/card state
+   * transition.  Restart the host before probing CMD55; otherwise the HC15xx
+   * can retain the malformed R7 framing and never launch the next command. */
+  sf2000_sdio_native_host_reset(20u);
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+  sf2000_sdio_native_set_bus(1u);
+  up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
+  result = sf2000_sdio_native_command(
+    0u, 0u, SF2000_SDIO_NATIVE_BC,
+    SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
+  return result;
+}
+
 static int sf2000_sdio_native_card_init(void)
 {
   uint32_t response = 0u;
@@ -526,13 +547,7 @@ static int sf2000_sdio_native_card_init(void)
   if (result != 0)
     {
       legacy = 1;
-      sf2000_sdio_native_host_reset(20u);
-      sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
-      sf2000_sdio_native_set_bus(1u);
-      up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
-      result = sf2000_sdio_native_command(
-        0u, 0u, SF2000_SDIO_NATIVE_BC,
-        SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
+      result = sf2000_sdio_native_restart_identification();
       if (result != 0)
         return result;
     }
@@ -549,6 +564,9 @@ static int sf2000_sdio_native_card_init(void)
        * physical card. */
       legacy = 1;
       sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
+      result = sf2000_sdio_native_restart_identification();
+      if (result != 0)
+        return result;
     }
 
   /* The safe zero-argument probe also handles SDHC cards whose CMD8 response
@@ -604,7 +622,10 @@ static int sf2000_sdio_native_card_init(void)
       up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
     }
   if (attempt == SF2000_SDIO_NATIVE_OCR_ATTEMPTS)
-    return -ETIMEDOUT;
+    {
+      sf2000_sdio_native_mark("native-sdio-ocr-timeout", attempt);
+      return -ETIMEDOUT;
+    }
   g_sf2000_sdio_native.high_capacity =
     (response & 0x40000000u) != 0u;
 
@@ -781,6 +802,14 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
               sf2000_sdio_native_card_init() != 0)
             {
               g_sf2000_sdio_native.ready = 0u;
+              /* Card identification is bounded to one second, but a failed
+               * identification may be retried once.  Give each retry its own
+               * storage-watchdog window instead of letting two valid bounded
+               * attempts add up to the two-second deadline. */
+              sf2000_watchdog_storage_begin(
+                sector + completed);
+              sf2000_retained_mark("native-sdio-card-retry",
+                                   SF2000_RETAINED_KIND_BOOT, attempt + 1u);
               continue;
             }
           result = sf2000_sdio_native_transfer(
@@ -790,6 +819,7 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
             break;
           sf2000_sdio_native_mark("native-sdio-reinit", (uint32_t)-result);
           g_sf2000_sdio_native.ready = 0u;
+          sf2000_watchdog_storage_begin(sector + completed);
         }
       if (attempt == 2u)
         return -EIO;

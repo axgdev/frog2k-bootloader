@@ -75,10 +75,12 @@ nuttx_payload_handoff_start:
 	 * copied NuttX text before the first instruction fetch. */
 #ifndef NUTTX_LOADER_SKIP_CACHE_OPS
 	li	$t0, 0x80001000
-	/* The payload begins immediately after the loader.  Only this range can
-	 * contain stale loader instructions; sweeping by payload length was both
-	 * unnecessary and too slow on the physical cache. */
-	move	$t1, $a0
+	/* Invalidate exactly the destination image.  The source address is in the
+	 * loader's high-RAM payload section and is unrelated to the cache range at
+	 * which the new image will execute; using a0 here made the sweep endpoint
+	 * depend on the loader layout instead of the payload size. The final bound
+	 * is rounded up to the enclosing 16-byte cache line deliberately. */
+	addu	$t1, $t0, $a1
 	addiu	$t1, $t1, 15
 	li	$t2, -16
 	and	$t1, $t1, $t2
