@@ -479,7 +479,10 @@ qemu-stock-chain-smoke: FORCE
 
 qemu-stock-chain-legacy-smoke: FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_CMD8_LEGACY=1
-	grep -q 'name=native-sdio-cmd8-legacy' $(QEMU_STOCK_CHAIN_LOG)
+	# The retained journal is intentionally wrapped by the directory stress
+	# pass.  QEMU's controller trace is not wrapped and is the durable
+	# assertion that the legacy CMD8 response was injected.
+	grep -q 'SDIO native CMD8 legacy response' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 

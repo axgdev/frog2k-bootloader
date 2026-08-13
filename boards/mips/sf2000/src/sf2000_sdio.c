@@ -540,29 +540,20 @@ static int sf2000_sdio_native_card_init(void)
     {
       /* CMD8 is not implemented by SD v1.x cards.  They commonly complete
        * the command with an R1 illegal-command response instead of timing
-       * out.  A controller can also return a completed but malformed R7;
-       * that is not proof that the card is SD-v1.  Only the explicit illegal
-       * command bit selects the legacy OCR argument.  This matters for the
-       * SDHC cards commonly used in the SF2000: their HC15xx R7 can be
-       * malformed (0x900/0x920) while ACMD41 still requires HCS. */
-      if ((response & 0x00400000u) != 0u)
-        {
-          legacy = 1;
-          sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
-        }
-      else
-        {
-          sf2000_sdio_native_mark("native-sdio-cmd8-invalid", response);
-        }
+       * out.  The HC15xx can also return a completed but malformed R7 such as
+       * 0x900/0x920.  Do not send an HCS OCR on that ambiguous result: run the
+       * SD-v1-safe zero-argument probe first, then promote only if ACMD41
+       * explicitly advertises HCS.  Run 278 showed that treating 0x900 as
+       * modern made CMD55 return a framed illegal response and left ACMD41
+       * timing out, whereas the older safe probe reached ready on the same
+       * physical card. */
+      legacy = 1;
+      sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
     }
 
-  /* A malformed CMD8 is not enough evidence that the card is SD-v1.  The
-   * physical SF2000 controller has been observed to return a completed but
-   * malformed R7 and then expose the SD-v2 HCS bit in the OCR exchange.  Start
-   * with the safe zero argument, but promote the probe to the modern OCR as
-   * soon as the card advertises high-capacity support.  This handles both
-   * real SD-v1 cards and cards whose CMD8 response is damaged by HC15xx
-   * response framing. */
+  /* The safe zero-argument probe also handles SDHC cards whose CMD8 response
+   * is damaged by HC15xx framing: promote to the modern OCR as soon as
+   * ACMD41 advertises high-capacity support. */
   ocr_argument = legacy ? 0u : SF2000_SDIO_NATIVE_OCR;
   sf2000_sdio_native_mark("native-sdio-ocr-argument", ocr_argument);
   for (attempt = 0u; attempt < SF2000_SDIO_NATIVE_OCR_ATTEMPTS; attempt++)

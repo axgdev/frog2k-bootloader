@@ -1362,9 +1362,15 @@ void sf2000_boardinitialize(void)
 
   sf2000_gma_live_scanout = 0;
   sf2000_panel_visible = 0;
-  sf2000_backlight_disable();
-  sf2000_retained_mark("nuttx-backlight-held",
-                       SF2000_RETAINED_KIND_BOOT, 0u);
+  /* The stock loader normally leaves the backlight on when it transfers
+   * control to NuttX.  Establish that state explicitly so a storage retry or
+   * a slow panel probe does not look like a reboot loop.  It is disabled just
+   * before panel reset/MCU-GRAM setup below, then enabled after the first
+   * verified GE frame; the brief dark interval prevents the panel from
+   * displaying an uninitialized scanout surface. */
+  sf2000_backlight_enable();
+  sf2000_retained_mark("nuttx-backlight-boot",
+                       SF2000_RETAINED_KIND_BOOT, 1u);
   sf2000_watchdog_initialize();
   sf2000_retained_mark("nuttx-board-init", SF2000_RETAINED_KIND_BOOT, 1u);
   if (sf2000_ge_initialize() != 0)
@@ -1397,6 +1403,9 @@ void sf2000_boardinitialize(void)
     sf2000_audio_stop(&g_audio);
   }
 #endif
+  sf2000_backlight_disable();
+  sf2000_retained_mark("nuttx-backlight-held",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
   sf2000_panel_prepare();
   sf2000_retained_mark("nuttx-device-variant", SF2000_RETAINED_KIND_BOOT,
                        (g_input.gb300 ? 2u : 1u) << 16 |
