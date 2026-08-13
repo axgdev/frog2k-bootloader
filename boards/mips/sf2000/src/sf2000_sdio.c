@@ -141,6 +141,36 @@ static void sf2000_sdio_native_host_reset(unsigned int delay_us)
   up_udelay(delay_us);
 }
 
+/* Mirror the vendor Linux hc15_recover_controller() for the case where the
+ * HC15xx command engine is left with its start bit latched (a command that
+ * never launched or never terminated, observed as CMD55 returning no
+ * terminal event on physical SF2000 silicon).  Reset only the host IP, then
+ * restore the clock divider, bus width, and terminal acknowledgement so the
+ * next command starts from a clean engine.  The powered card keeps its own
+ * state; card-level reset remains the caller's bounded CMD0 path. */
+static void sf2000_sdio_native_recover_controller(void)
+{
+  uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
+
+  sf2000_sdio_native_mark("native-sdio-recover-entry",
+                          (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
+  SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset | SF2000_SDIO_RESET_BIT;
+  up_udelay(SF2000_SDIO_NATIVE_HOST_RESET_US);
+  SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset & ~SF2000_SDIO_RESET_BIT;
+  up_udelay(SF2000_SDIO_NATIVE_HOST_RESET_US);
+  SF2000_REG8(SF2000_SDIO_BASE + 0x03u) =
+    (uint8_t)g_sf2000_sdio_native.divider;
+  SF2000_REG8(SF2000_SDIO_CLKDIV_HI) =
+    (uint8_t)(g_sf2000_sdio_native.divider >> 8);
+  SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+    (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) |
+    (g_sf2000_sdio_native.bus_width == 4u ? 0x08u : 0x04u);
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0x40u;
+  sf2000_sdio_native_io_barrier();
+  sf2000_sdio_native_mark("native-sdio-recover-done",
+                          (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
+}
+
 static void sf2000_sdio_native_prepare_soc(void)
 {
   unsigned int pin;
@@ -472,6 +502,14 @@ static int sf2000_sdio_native_command(
    * with the previous command; run 287 reproduced that as CMD55 returning the
    * stale CMD8 response followed by an ACMD41 timeout. */
   sf2000_sdio_native_clear_pending();
+  if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+    {
+      /* A previous command left the HC15xx start bit latched: it never
+       * launched or never terminated.  The vendor host reads CMDCTL and
+       * recovers the controller before programming the next command; do the
+       * same so the new start-bit write is not silently dropped. */
+      sf2000_sdio_native_recover_controller();
+    }
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
   if (g_sf2000_sdio_native_commands < 24u)
@@ -489,6 +527,14 @@ static int sf2000_sdio_native_command(
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control, response,
                                    NULL, NULL);
+  if (result != 0 && (SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+    {
+      /* The engine latched the start bit but never produced a terminal
+       * event.  Unstick it so the caller's retry or the OCR poll can launch
+       * a fresh command instead of timing out forever (run 291). */
+      sf2000_sdio_native_mark("native-sdio-recover-latched", opcode);
+      sf2000_sdio_native_recover_controller();
+    }
   if (result == 0 && response != SF2000_SDIO_NATIVE_NO_RESPONSE &&
       short_response != NULL)
     {
@@ -600,7 +646,18 @@ static int sf2000_sdio_native_card_init(void)
           up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
         }
       if (result != 0)
-        return result;
+        {
+          /* A card still finishing its internal initialization after ACMD41
+           * may drop CMD55 for a bounded window.  This is not a card
+           * failure: keep polling the OCR pair inside the outer attempt
+           * budget instead of aborting identification and restarting from
+           * CMD0, which interrupts the card's init and can wedge it
+           * permanently.  The controller recovery above un-sticks the
+           * engine between polls. */
+          sf2000_sdio_native_mark("native-sdio-ocr-cmd55-busy", 1u);
+          up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
+          continue;
+        }
 
       result = sf2000_sdio_native_command(
         41u, ocr_argument,
