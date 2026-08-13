@@ -50,6 +50,7 @@
 #define SF2000_SDIO_NATIVE_INPUT_CLOCK 198000000u
 #define SF2000_SDIO_NATIVE_MAX_CLOCK   25000000u
 #define SF2000_SDIO_NATIVE_INIT_CLOCK  400000u
+#define SF2000_SDIO_NATIVE_INIT_SETTLE_US 1000u
 #define SF2000_SDIO_NATIVE_TIMEOUT     20000u /* 200 ms at 10 us/poll */
 #define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 1000u /* 1 s at 1 ms/poll */
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
@@ -484,6 +485,12 @@ static int sf2000_sdio_native_card_init(void)
   sf2000_sdio_native_prepare_soc();
   sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
   sf2000_sdio_native_set_bus(1u);
+  /* A reset host must provide at least 74 idle clocks before CMD0.  At the
+   * conservative 400 kHz identification rate, one millisecond supplies 400
+   * clocks and also lets a powered card leave a half-finished APP_CMD/OCR
+   * exchange.  Run 272 showed that a 5 us host reset followed immediately by
+   * CMD0 could leave CMD41 and then CMD55 timing out on every UI retry. */
+  up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
   result = sf2000_sdio_native_command(
     0u, 0u, SF2000_SDIO_NATIVE_BC,
     SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
@@ -498,6 +505,7 @@ static int sf2000_sdio_native_card_init(void)
       sf2000_sdio_native_host_reset(20u);
       sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
       sf2000_sdio_native_set_bus(1u);
+      up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
       result = sf2000_sdio_native_command(
         0u, 0u, SF2000_SDIO_NATIVE_BC,
         SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
@@ -741,6 +749,7 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
 
 int sf2000_sdio_reinitialize(void)
 {
+  unsigned int attempt;
   int result;
 
   /* A physical HC15xx transfer can report terminal success without updating
@@ -749,8 +758,16 @@ int sf2000_sdio_reinitialize(void)
    * way to restart both host and card identification from CMD0. */
   sf2000_sdio_native_mark("native-sdio-mount-reinit",
                           g_sf2000_sdio_native_reads);
-  g_sf2000_sdio_native.ready = 0u;
-  result = sf2000_sdio_native_card_init();
+  result = -EIO;
+  for (attempt = 0u; attempt < 2u; attempt++)
+    {
+      g_sf2000_sdio_native.ready = 0u;
+      result = sf2000_sdio_native_card_init();
+      if (result == 0)
+        break;
+      sf2000_sdio_native_mark("native-sdio-mount-retry-card",
+                              (attempt << 16) | (uint32_t)-result);
+    }
   sf2000_sdio_native_mark("native-sdio-mount-reinit-result",
                           result == 0 ? 0u : (uint32_t)-result);
   return result;
