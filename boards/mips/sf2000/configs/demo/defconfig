@@ -23,6 +23,10 @@ CONFIG_MIPS32_DCACHE_SIZE=32768
 CONFIG_MIPS32_DLINE_SIZE=16
 CONFIG_ARCH_STACKDUMP=y
 CONFIG_BUILD_FLAT=y
+# The top-level Makefile passes CCACHE empty when it is unavailable, so this
+# remains a portable build while reusing cross-compiler results when ccache is
+# installed on the development host.
+CONFIG_CCACHE=y
 CONFIG_BOARD_LOOPSPERMSEC=100000
 CONFIG_BOARD_CRASHDUMP_NONE=y
 CONFIG_DEBUG_FEATURES=y
