@@ -564,17 +564,14 @@ static int sf2000_sdio_native_card_init(void)
       /* CMD8 is not implemented by SD v1.x cards.  They commonly complete
        * the command with an R1 illegal-command response instead of timing
        * out.  The HC15xx can also return a completed but malformed R7 such as
-       * 0x900/0x920.  Do not send an HCS OCR on that ambiguous result: run the
-       * SD-v1-safe zero-argument probe first, then promote only if ACMD41
-       * explicitly advertises HCS.  Run 278 showed that treating 0x900 as
-       * modern made CMD55 return a framed illegal response and left ACMD41
-       * timing out, whereas the older safe probe reached ready on the same
-       * physical card. */
+       * 0x900/0x920.  Do not reset the host again after a completed but
+       * ambiguous response: the known-good abe34a2 path kept the controller
+       * session intact and immediately used the SD-v1-safe zero-argument OCR
+       * probe.  Restarting here was introduced later and run 288 stopped
+       * immediately after that extra CMD0, before CMD55/ACMD41 could complete.
+       * Promote only if ACMD41 explicitly advertises HCS. */
       legacy = 1;
       sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
-      result = sf2000_sdio_native_restart_identification();
-      if (result != 0)
-        return result;
     }
 
   /* The safe zero-argument probe also handles SDHC cards whose CMD8 response
