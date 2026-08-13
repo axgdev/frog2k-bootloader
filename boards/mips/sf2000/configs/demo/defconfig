@@ -32,13 +32,14 @@ CONFIG_BOARD_CRASHDUMP_NONE=y
 CONFIG_DEBUG_FEATURES=y
 CONFIG_DEBUG_FS_ERROR=y
 CONFIG_DEBUG_FS_WARN=y
-# Keep the architecture's conservative default optimization profile.  The
-# HC15xx command/DMA path contains timing-sensitive MMIO sequences, and the
-# known-good pre-0b9f6f3 image did not override NuttX's compiler profile.
-# Optimize independent code paths only after physical storage timing is
-# characterized; do not make the hardware protocol depend on -O2 scheduling.
-# CONFIG_DEBUG_CUSTOMOPT is intentionally unset.
-# CONFIG_DEBUG_OPTLEVEL is intentionally unset.
+# Use the size/speed balanced -O2 profile for the whole NuttX image.  The
+# architecture toolchain otherwise emits no -O flag, leaving every NuttX C
+# translation unit at GCC's -O0 default.  -O2 is physically validated on top
+# of the malformed-CMD8 state-preservation fix (commit 8e7a01a): the HC15xx
+# failure was traced to the extra host reset after a completed malformed
+# CMD8, not to compiler scheduling.  Debug diagnostics stay enabled.
+CONFIG_DEBUG_CUSTOMOPT=y
+CONFIG_DEBUG_OPTLEVEL="-O2"
 
 CONFIG_DEV_CONSOLE=y
 CONFIG_DEV_OPTEE_NONE=y
