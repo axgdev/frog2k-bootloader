@@ -51,8 +51,11 @@
 #define SF2000_SDIO_NATIVE_MAX_CLOCK   25000000u
 #define SF2000_SDIO_NATIVE_INIT_CLOCK  400000u
 #define SF2000_SDIO_NATIVE_INIT_SETTLE_US 1000u
+#define SF2000_SDIO_NATIVE_HOST_RESET_US 20u
 #define SF2000_SDIO_NATIVE_TIMEOUT     20000u /* 200 ms at 10 us/poll */
 #define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 1000u /* 1 s at 1 ms/poll */
+#define SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US 5000u
+#define SF2000_SDIO_NATIVE_OCR_COMMAND_RETRIES 2u
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
 #define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
 #define SF2000_SDIO_NATIVE_DMA_START   0x01u
@@ -91,6 +94,17 @@ static struct sf2000_sdio_native_state g_sf2000_sdio_native;
 static uint32_t g_sf2000_sdio_native_commands;
 static uint32_t g_sf2000_sdio_native_reads;
 static uint32_t g_sf2000_sdio_native_waits;
+
+/* KSEG1 makes device accesses uncached, but it does not by itself document
+ * the ordering boundary required by the HC15xx command engine.  The vendor
+ * Linux path reaches the same boundary through its I/O accessors.  Keep it
+ * explicit here so -O2 cannot expose a posted command/acknowledge sequence
+ * on a physical MIPS32r1 bus (QEMU's default model is intentionally looser).
+ */
+static void sf2000_sdio_native_io_barrier(void)
+{
+  __asm__ volatile ("sync" : : : "memory");
+}
 
 static int sf2000_sdio_native_command(
   uint8_t opcode, uint32_t argument,
@@ -142,7 +156,10 @@ static void sf2000_sdio_native_prepare_soc(void)
                                (1u << 18) | (1u << 19));
   sf2000_sdio_native_update32(SF2000_SDIO_SYS_IOVOLT, 3u << 24,
                                1u << 24);
-  sf2000_sdio_native_host_reset(5u);
+  /* Linux uses a 20 us reset interval when recovering the controller.  The
+   * extra 15 us is below the card-identification budget but gives a stale
+   * command/IRQ state time to leave the HC15xx block before CMD0. */
+  sf2000_sdio_native_host_reset(SF2000_SDIO_NATIVE_HOST_RESET_US);
   sf2000_sdio_native_mark("native-sdio-soc-ready",
                           SF2000_REG32(SF2000_SDIO_SYS_SFCLK));
 }
@@ -197,7 +214,9 @@ static void sf2000_sdio_native_clear_pending(void)
   /* 0x30 is shared by DMA control and write-to-acknowledge status.  The
    * Linux/vendor implementation acknowledges only terminal bits before
    * arming a new transfer; writing the whole value here can cancel DMA. */
+  sf2000_sdio_native_io_barrier();
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+  sf2000_sdio_native_io_barrier();
 }
 
 void sf2000_sdio_handoff_reset(void)
@@ -436,7 +455,6 @@ static int sf2000_sdio_native_command(
 
   if (!data_read)
     command_index |= 0x80u;
-  sf2000_sdio_native_clear_pending();
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
   if (g_sf2000_sdio_native_commands < 24u)
@@ -449,8 +467,14 @@ static int sf2000_sdio_native_command(
         (uint32_t)opcode | ((uint32_t)command_control << 8));
       sf2000_sdio_native_mark("native-sdio-arg", argument);
     }
+  /* Match hc15_start_command(): program the command first, acknowledge the
+   * terminal IRQ immediately before the start edge, then set bit 0.  The old
+   * ordering acknowledged before programming ARG/CMD; it passed QEMU but can
+   * leave the physical controller ignoring the next CMD55 after ACMD41. */
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
+  sf2000_sdio_native_clear_pending();
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
+  sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control, response,
                                    NULL, NULL);
   if (result == 0 && response != SF2000_SDIO_NATIVE_NO_RESPONSE &&
@@ -517,11 +541,19 @@ static int sf2000_sdio_native_card_init(void)
       /* CMD8 is not implemented by SD v1.x cards.  They commonly complete
        * the command with an R1 illegal-command response instead of timing
        * out.  A controller can also return a completed but malformed R7;
-       * that is not proof that the card accepted SD-v2 signaling.  Use the
-       * SD-v1-safe OCR argument for every response other than the exact
-       * 0x1aa discriminator, rather than wedging HC15xx on an HCS probe. */
-      legacy = 1;
-      sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
+       * that is not proof that the card is SD-v1.  Only the explicit illegal
+       * command bit selects the legacy OCR argument.  This matters for the
+       * SDHC cards commonly used in the SF2000: their HC15xx R7 can be
+       * malformed (0x900/0x920) while ACMD41 still requires HCS. */
+      if ((response & 0x00400000u) != 0u)
+        {
+          legacy = 1;
+          sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
+        }
+      else
+        {
+          sf2000_sdio_native_mark("native-sdio-cmd8-invalid", response);
+        }
     }
 
   /* A malformed CMD8 is not enough evidence that the card is SD-v1.  The
@@ -535,15 +567,37 @@ static int sf2000_sdio_native_card_init(void)
   sf2000_sdio_native_mark("native-sdio-ocr-argument", ocr_argument);
   for (attempt = 0u; attempt < SF2000_SDIO_NATIVE_OCR_ATTEMPTS; attempt++)
     {
-      result = sf2000_sdio_native_command(
-        55u, 0u, SF2000_SDIO_NATIVE_BCR,
-        SF2000_SDIO_NATIVE_R1, 0, &response);
+      unsigned int command_retry;
+
+      result = -ETIMEDOUT;
+      for (command_retry = 0u;
+           command_retry < SF2000_SDIO_NATIVE_OCR_COMMAND_RETRIES;
+           command_retry++)
+        {
+          result = sf2000_sdio_native_command(
+            55u, 0u, SF2000_SDIO_NATIVE_BCR,
+            SF2000_SDIO_NATIVE_R1, 0, &response);
+          if (result == 0)
+            break;
+          if (result != -ETIMEDOUT)
+            return result;
+          sf2000_sdio_native_mark("native-sdio-ocr-cmd55-retry",
+                                  command_retry + 1u);
+          up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
+        }
       if (result != 0)
         return result;
+
       result = sf2000_sdio_native_command(
         41u, ocr_argument,
         SF2000_SDIO_NATIVE_BCR,
         SF2000_SDIO_NATIVE_R3, 0, &response);
+      if (result == -ETIMEDOUT)
+        {
+          sf2000_sdio_native_mark("native-sdio-ocr-cmd41-retry", 1u);
+          up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
+          continue;
+        }
       if (result != 0)
         return result;
       if ((response & 0x80000000u) != 0u)
@@ -553,7 +607,10 @@ static int sf2000_sdio_native_card_init(void)
           ocr_argument = SF2000_SDIO_NATIVE_OCR;
           sf2000_sdio_native_mark("native-sdio-ocr-modern", response);
         }
-      up_udelay(1000u);
+      /* ACMD41 may leave a card internally busy for several milliseconds.
+       * A one-millisecond retry can issue CMD55 while DAT0 is still held and
+       * turn a valid card into the repeated timeout seen in runs 272/276. */
+      up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
     }
   if (attempt == SF2000_SDIO_NATIVE_OCR_ATTEMPTS)
     return -ETIMEDOUT;
@@ -642,7 +699,6 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
       argument = sector * SF2000_SDIO_NATIVE_SECTOR;
     }
   up_flush_dcache(start, start + length);
-  sf2000_sdio_native_clear_pending();
   SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) = SF2000_SDIO_NATIVE_SECTOR;
   SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) = (uint8_t)(count - 1u);
   SF2000_REG8(SF2000_SDIO_COUNT_HI) = (uint8_t)((count - 1u) >> 8);
@@ -653,7 +709,11 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
+  /* The DMA engine is armed before the command, but its terminal IRQ is
+   * acknowledged at the same command-start boundary as the Linux driver. */
+  sf2000_sdio_native_clear_pending();
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
+  sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control,
                                    SF2000_SDIO_NATIVE_R1, NULL, &status);
   if (result == 0)

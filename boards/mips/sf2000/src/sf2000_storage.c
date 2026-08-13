@@ -892,7 +892,7 @@ static int sf2000_storage_fat_next(const struct sf2000_fatfs *fs,
   sf2000_u32 sector;
   sf2000_u32 entry_offset;
   sf2000_u32 entry_bytes;
-  sf2000_u32 value;
+  sf2000_u32 value = 0u;
   sf2000_u32 alternate_sector;
   int primary_result;
   int alternate_result;

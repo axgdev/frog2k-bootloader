@@ -1441,17 +1441,12 @@ void sf2000_boardinitialize(void)
           sf2000_retained_mark("nuttx-gma-live", SF2000_RETAINED_KIND_BOOT,
                                1u);
         }
-      if (sf2000_gma_live_scanout && !sf2000_panel_gb300)
-        {
-          /* The SF2000 panel is safe to illuminate once the RGB timing and
-           * GE descriptor are live.  Keep the GB300 deliberately dark until
-           * its first real frame because its controller shows white during
-           * the pre-frame handoff. */
-          sf2000_backlight_enable();
-          sf2000_panel_visible = 1;
-          sf2000_retained_mark("nuttx-backlight-early",
-                               SF2000_RETAINED_KIND_BOOT, 1u);
-        }
+      /* Keep the backlight held for both panel variants.  The descriptor just
+       * latched points at the bootloader-owned scanout surface, whose contents
+       * are intentionally unspecified while storage is negotiated.  The first
+       * successful sf2000_present() publishes a verified GE copy and enables
+       * the backlight; this removes the SF2000-only random-frame flash without
+       * adding a full-frame CPU clear or delaying panel/GE setup. */
       sf2000_retained_mark("nuttx-vou-final-ctrl",
                            SF2000_RETAINED_KIND_BOOT,
                            SF2000_REG32(SF2000_VOU_CTRL));
