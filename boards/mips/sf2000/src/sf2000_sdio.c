@@ -211,26 +211,21 @@ static void sf2000_sdio_native_set_bus(unsigned int width)
   sf2000_sdio_native_mark("native-sdio-bus", value);
 }
 
-static void sf2000_sdio_native_clear_pending(int data_read)
+static void sf2000_sdio_native_clear_pending(void)
 {
   uint8_t irq;
 
-  /* DMA_CTRL is a mixed control/status register.  For a command-only
-   * transaction there is no active DMA state to preserve, so acknowledge both
-   * terminal bits unconditionally.  A read-modify-write can miss a terminal
-   * edge between the read and write on physical HC15xx silicon and leave the
-   * next CMD55/ACMD41 wedged.  A data transaction is different: the engine is
-   * already armed, and writing 0xc0 there can cancel its control state. */
+  /* DMA_CTRL is a mixed control/status register.  Bits 6 and 7 are terminal
+   * acknowledgements, but the physical HC15xx does not treat an acknowledge
+   * for an inactive bit as a harmless no-op: writing 0xc0 when the register is
+   * clear can manufacture a DONE/ERROR state.  Run 286 captured the result:
+   * CMD55 returned the stale CMD8 response immediately and ACMD41 then timed
+   * out.  Acknowledge only terminal bits observed in the read, for both
+   * command-only and DMA transactions.  Keep the argument for call-site
+   * clarity and future phase-specific instrumentation. */
   sf2000_sdio_native_io_barrier();
-  if (!data_read)
-    {
-      SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0xc0u;
-    }
-  else
-    {
-      irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
-      SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
-    }
+  irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
   sf2000_sdio_native_io_barrier();
 }
 
@@ -361,7 +356,10 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
     }
 
   status = SF2000_REG8(SF2000_SDIO_STATUS);
-  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq;
+  /* Acknowledge only terminal bits after completion as well.  Writing the raw
+   * mixed-register value can rewrite DMA control/start bits (0x21) while the
+   * caller is still consuming the result. */
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
   data_done = (command_control & 0x08u) != 0u &&
               (irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u &&
               (irq & SF2000_SDIO_NATIVE_DMA_ERROR) == 0u;
@@ -487,7 +485,7 @@ static int sf2000_sdio_native_command(
    * ordering acknowledged before programming ARG/CMD; it passed QEMU but can
    * leave the physical controller ignoring the next CMD55 after ACMD41. */
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
-  sf2000_sdio_native_clear_pending(0);
+  sf2000_sdio_native_clear_pending();
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control, response,
@@ -734,7 +732,7 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
   /* The DMA engine is armed before the command, but its terminal IRQ is
    * acknowledged at the same command-start boundary as the Linux driver. */
-  sf2000_sdio_native_clear_pending(1);
+  sf2000_sdio_native_clear_pending();
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control,
