@@ -98,6 +98,7 @@ static struct sf2000_sdio_native_state g_sf2000_sdio_native;
 static uint32_t g_sf2000_sdio_native_commands;
 static uint32_t g_sf2000_sdio_native_reads;
 static uint32_t g_sf2000_sdio_native_waits;
+static uint32_t g_sf2000_sdio_native_recoveries;
 
 /* KSEG1 makes device accesses uncached, but it does not by itself document
  * the ordering boundary required by the HC15xx command engine.  The vendor
@@ -151,9 +152,16 @@ static void sf2000_sdio_native_host_reset(unsigned int delay_us)
 static void sf2000_sdio_native_recover_controller(void)
 {
   uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
+  /* Mirror the vendor's recovery-trace budget: a wedged controller would
+   * otherwise flood the retained journal with entry/done pairs and evict
+   * the command markers that diagnose the failure.  The latched-opcode
+   * marker from the call site stays unconditional. */
+  int trace = g_sf2000_sdio_native_recoveries < 8u;
 
-  sf2000_sdio_native_mark("native-sdio-recover-entry",
-                          (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
+  if (trace)
+    sf2000_sdio_native_mark("native-sdio-recover-entry",
+                            (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
+  g_sf2000_sdio_native_recoveries++;
   SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset | SF2000_SDIO_RESET_BIT;
   up_udelay(SF2000_SDIO_NATIVE_HOST_RESET_US);
   SF2000_REG32(SF2000_SDIO_RESET_GATE) = reset & ~SF2000_SDIO_RESET_BIT;
@@ -167,8 +175,9 @@ static void sf2000_sdio_native_recover_controller(void)
     (g_sf2000_sdio_native.bus_width == 4u ? 0x08u : 0x04u);
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0x40u;
   sf2000_sdio_native_io_barrier();
-  sf2000_sdio_native_mark("native-sdio-recover-done",
-                          (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
+  if (trace)
+    sf2000_sdio_native_mark("native-sdio-recover-done",
+                            (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
 }
 
 static void sf2000_sdio_native_prepare_soc(void)
