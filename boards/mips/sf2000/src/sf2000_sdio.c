@@ -216,13 +216,11 @@ static void sf2000_sdio_native_clear_pending(void)
   uint8_t irq;
 
   /* DMA_CTRL is a mixed control/status register.  Bits 6 and 7 are terminal
-   * acknowledgements, but the physical HC15xx does not treat an acknowledge
-   * for an inactive bit as a harmless no-op: writing 0xc0 when the register is
-   * clear can manufacture a DONE/ERROR state.  Run 286 captured the result:
-   * CMD55 returned the stale CMD8 response immediately and ACMD41 then timed
-   * out.  Acknowledge only terminal bits observed in the read, for both
-   * command-only and DMA transactions.  Keep the argument for call-site
-   * clarity and future phase-specific instrumentation. */
+   * acknowledgements.  The vendor Linux driver reads the register and writes
+   * back only those observed terminal bits before arming a new command or DMA
+   * phase; never write an unmasked mixed-register value here.  This keeps the
+   * controller's control bits intact and makes the pre-command boundary
+   * explicit on physical HC15xx silicon. */
   sf2000_sdio_native_io_barrier();
   irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
@@ -468,6 +466,12 @@ static int sf2000_sdio_native_command(
 
   if (!data_read)
     command_index |= 0x80u;
+  /* The vendor Linux driver and the known-good abe34a2 image clear stale
+   * terminal state before programming a new command.  Clearing after
+   * RESP_CTRL programming can leave the HC15xx response/IRQ latches associated
+   * with the previous command; run 287 reproduced that as CMD55 returning the
+   * stale CMD8 response followed by an ACMD41 timeout. */
+  sf2000_sdio_native_clear_pending();
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
   if (g_sf2000_sdio_native_commands < 24u)
@@ -480,12 +484,7 @@ static int sf2000_sdio_native_command(
         (uint32_t)opcode | ((uint32_t)command_control << 8));
       sf2000_sdio_native_mark("native-sdio-arg", argument);
     }
-  /* Match hc15_start_command(): program the command first, acknowledge the
-   * terminal IRQ immediately before the start edge, then set bit 0.  The old
-   * ordering acknowledged before programming ARG/CMD; it passed QEMU but can
-   * leave the physical controller ignoring the next CMD55 after ACMD41. */
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
-  sf2000_sdio_native_clear_pending();
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control, response,
@@ -719,6 +718,11 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
         return -EOVERFLOW;
       argument = sector * SF2000_SDIO_NATIVE_SECTOR;
     }
+  /* Clear terminal state before touching the next DMA descriptor.  The
+   * vendor hc15_run_command() does this before block/DMA setup, not after the
+   * descriptor has been programmed; retaining that boundary avoids carrying a
+   * previous transfer's completion into the new data phase. */
+  sf2000_sdio_native_clear_pending();
   up_flush_dcache(start, start + length);
   SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) = SF2000_SDIO_NATIVE_SECTOR;
   SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) = (uint8_t)(count - 1u);
@@ -730,9 +734,6 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
-  /* The DMA engine is armed before the command, but its terminal IRQ is
-   * acknowledged at the same command-start boundary as the Linux driver. */
-  sf2000_sdio_native_clear_pending();
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control,
