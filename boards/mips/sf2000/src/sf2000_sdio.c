@@ -211,15 +211,26 @@ static void sf2000_sdio_native_set_bus(unsigned int width)
   sf2000_sdio_native_mark("native-sdio-bus", value);
 }
 
-static void sf2000_sdio_native_clear_pending(void)
+static void sf2000_sdio_native_clear_pending(int data_read)
 {
-  uint8_t irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
+  uint8_t irq;
 
-  /* 0x30 is shared by DMA control and write-to-acknowledge status.  The
-   * Linux/vendor implementation acknowledges only terminal bits before
-   * arming a new transfer; writing the whole value here can cancel DMA. */
+  /* DMA_CTRL is a mixed control/status register.  For a command-only
+   * transaction there is no active DMA state to preserve, so acknowledge both
+   * terminal bits unconditionally.  A read-modify-write can miss a terminal
+   * edge between the read and write on physical HC15xx silicon and leave the
+   * next CMD55/ACMD41 wedged.  A data transaction is different: the engine is
+   * already armed, and writing 0xc0 there can cancel its control state. */
   sf2000_sdio_native_io_barrier();
-  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+  if (!data_read)
+    {
+      SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0xc0u;
+    }
+  else
+    {
+      irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
+      SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+    }
   sf2000_sdio_native_io_barrier();
 }
 
@@ -476,7 +487,7 @@ static int sf2000_sdio_native_command(
    * ordering acknowledged before programming ARG/CMD; it passed QEMU but can
    * leave the physical controller ignoring the next CMD55 after ACMD41. */
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
-  sf2000_sdio_native_clear_pending();
+  sf2000_sdio_native_clear_pending(0);
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control, response,
@@ -723,7 +734,7 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
   /* The DMA engine is armed before the command, but its terminal IRQ is
    * acknowledged at the same command-start boundary as the Linux driver. */
-  sf2000_sdio_native_clear_pending();
+  sf2000_sdio_native_clear_pending(1);
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control,
