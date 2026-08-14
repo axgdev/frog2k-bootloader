@@ -55,6 +55,8 @@ typedef unsigned long uintptr;
 #define IMAGE_DIAG_LAST_FAILURE 8u
 #define IMAGE_DIAG_LAST_ATTEMPT 20u
 #define IMAGE_DIAG_SLOT_WORDS 12u
+#define PROBE_DIAG_MAGIC 0x50424744u
+#define PROBE_DIAG_SLOT 32u
 /* The loader's BSS is overwritten when the embedded NuttX image is moved to
  * 0x80001000.  FatFs keeps a pointer to the object passed to f_mount, so the
  * mounted volume must live in retained high RAM for the whole NuttX session. */
@@ -624,6 +626,26 @@ static void bootlog_dump_raw_diag(void)
 		bootlog_hex(record[10]);
 		bootlog_puts(" vendor_gp=");
 		bootlog_hex(record[11]);
+		bootlog_puts("\n");
+	}
+
+	/* Durable OS-image classification record: survives journal wraps and
+	 * Linux marker floods, so the probe decision that gated (or skipped) the
+	 * boot confirmation is always recoverable on the next session. */
+	{
+		volatile u32 *probe = ((volatile u32 *)RAW_DIAG_ADDR) + PROBE_DIAG_SLOT;
+		bootlog_puts("probe diag magic=");
+		bootlog_hex(probe[0]);
+		if (probe[0] == PROBE_DIAG_MAGIC) {
+			bootlog_puts(" seq=");
+			bootlog_hex(probe[1]);
+			bootlog_puts(" path_hash=");
+			bootlog_hex(probe[2]);
+			bootlog_puts(" result=");
+			bootlog_hex(probe[3]);
+			bootlog_puts(" flags=");
+			bootlog_hex(probe[4]);
+		}
 		bootlog_puts("\n");
 	}
 

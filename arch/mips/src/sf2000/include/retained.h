@@ -37,6 +37,19 @@
 #define SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT 20u
 #define SF2000_RETAINED_IMAGE_DIAG_SLOT_WORDS 12u
 
+/* Durable OS-image classification record.  The ring journal wraps under a
+ * large image read or a Linux marker flood, but the classifier decision that
+ * gates the boot confirmation must stay visible across sessions: write it to
+ * a fixed slot in the raw diagnostic block (words 32..43, free) with its own
+ * magic.  Layout: [0] magic, [1] seq, [2] path hash, [3] result
+ * (1=OS, 0=non-OS, 2=read-failure allow), [4] flags (bit0 is_asd),
+ * [5..11] spare. */
+#define SF2000_RETAINED_PROBE_DIAG_MAGIC 0x50424744u
+#define SF2000_RETAINED_PROBE_DIAG_SLOT 32u
+#define SF2000_RETAINED_PROBE_RESULT_OS 1u
+#define SF2000_RETAINED_PROBE_RESULT_NON_OS 0u
+#define SF2000_RETAINED_PROBE_RESULT_ALLOW 2u
+
 #define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
 #define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
 #define SF2000_RETAINED_IMAGE_PHASE_MOUNT          3u
@@ -88,5 +101,7 @@ void sf2000_retained_image_event(uint32_t phase, uint32_t value,
 void sf2000_retained_image_file(uint32_t file_size, uint32_t prefix,
                                 uint32_t payload_size, uint32_t destination);
 void sf2000_retained_image_end(void);
+void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
+                                 uint32_t flags);
 
 #endif

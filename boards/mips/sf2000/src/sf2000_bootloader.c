@@ -43,7 +43,7 @@
 #define SF2000_BOOT_REPEAT_INTERVAL_TICKS (40u / \
                                            SF2000_BOOT_INPUT_INTERVAL_MS)
 /* OS-image probe window and interactive confirmation timeout. */
-#define SF2000_BOOT_PROBE_BYTES 0x1004u
+#define SF2000_BOOT_PROBE_BYTES 0x1020u
 #define SF2000_BOOT_CONFIRM_TIMEOUT_MS 10000u
 
 /* These are the exact virtual addresses used by MuFrog/Unifrog fastboot.
@@ -811,49 +811,177 @@ static int sf2000_boot_word_ascii_text(uint32_t word)
   return 1;
 }
 
+/* Count distinct 32-bit values among words[0..count). */
+static unsigned int sf2000_boot_distinct_words(const uint32_t *words,
+                                               unsigned int count)
+{
+  unsigned int distinct = 0u;
+  unsigned int i;
+  unsigned int j;
+
+  for (i = 0u; i < count; i++)
+    {
+      int seen = 0;
+
+      for (j = 0u; j < i; j++)
+        {
+          if (words[j] == words[i])
+            {
+              seen = 1;
+              break;
+            }
+        }
+      if (!seen)
+        {
+          distinct++;
+        }
+    }
+  return distinct;
+}
+
+/* Score a run of little-endian words as boot code.  Three independent
+ * signals guard against preallocated/log files:
+ *   - at least min_like words must decode as a plausible MIPS opcode and
+ *     carry a non-printable byte (real entry: nop; mfc0; andi; beq ...);
+ *   - at least min_distinct distinct word values (a zero/preallocated
+ *     file is uniform and fails this);
+ *   - printable-ASCII bytes must stay below max_pct_printable (real code
+ *     is ~3-25% printable, text/log content is 80%+).
+ * Returns 1 if the window looks like executable code, else 0. */
+static int sf2000_boot_words_like_code(const uint8_t *probe, size_t size,
+                                       size_t offset, unsigned int count,
+                                       unsigned int min_like,
+                                       unsigned int min_distinct,
+                                       unsigned int max_pct_printable)
+{
+  uint32_t words[8];
+  unsigned int i;
+  unsigned int like = 0u;
+  unsigned int printable_bytes = 0u;
+
+  if (count > 8u)
+    {
+      count = 8u;
+    }
+  if (size < offset + 4u * count)
+    {
+      return 0;
+    }
+  for (i = 0u; i < count; i++)
+    {
+      uint32_t word = sf2000_boot_le32(probe + offset + 4u * i);
+      uint32_t scan = word;
+      unsigned int j;
+
+      words[i] = word;
+      if (sf2000_boot_word_mips_like(word) &&
+          !sf2000_boot_word_ascii_text(word))
+        {
+          like++;
+        }
+      for (j = 0u; j < 4u; j++)
+        {
+          uint8_t byte = (uint8_t)(scan & 0xffu);
+
+          if (byte >= 0x20u && byte <= 0x7eu)
+            {
+              printable_bytes++;
+            }
+          scan >>= 8u;
+        }
+    }
+  if (like < min_like)
+    {
+      return 0;
+    }
+  if (sf2000_boot_distinct_words(words, count) < min_distinct)
+    {
+      return 0;
+    }
+  if ((printable_bytes * 100u) / (4u * count) > max_pct_printable)
+    {
+      return 0;
+    }
+  return 1;
+}
+
+/* Classify a staged image by content, not by name alone:
+ *   - ELF magic is an executable whatever the filename says;
+ *   - otherwise only .asd / .bin names are candidates (everything else,
+ *     logs, configs, text, is gated behind the boot confirmation);
+ *   - an .asd must have plausible MIPS code at the vendor entry slot
+ *     (file offset 0x1000 = payload offset 0xe00);
+ *   - a flat .bin must start with a plausible MIPS entry sequence.
+ * A storage read failure never blocks a real boot (the handoff reports
+ * the precise error), but a successfully-read file that is trivially
+ * small is not an OS image. */
 static int sf2000_boot_image_looks_like_os(const char *path, int is_asd)
 {
   static uint8_t probe[SF2000_BOOT_PROBE_BYTES];
   size_t size = 0u;
-  uint32_t word0;
-  uint32_t word1;
+  int result;
+  uint32_t flags = (uint32_t)(is_asd != 0);
 
-  if (sf2000_storage_read_file(path, probe, sizeof(probe), &size) != 0 ||
-      size < 4u)
+  if (sf2000_storage_read_file(path, probe, sizeof(probe), &size) != 0)
     {
       /* A read failure is not a reason to block a real boot; the image
        * handoff reports the precise storage error afterwards. */
+      sf2000_retained_probe_event(sf2000_storage_path_hash(path),
+                                  SF2000_RETAINED_PROBE_RESULT_ALLOW,
+                                  flags);
       return 1;
     }
 
   if (probe[0] == 0x7fu && probe[1] == 'E' && probe[2] == 'L' &&
       probe[3] == 'F')
     {
-      return 1;
+      result = SF2000_RETAINED_PROBE_RESULT_OS;
+      sf2000_retained_probe_event(sf2000_storage_path_hash(path), result,
+                                  flags);
+      return result;
+    }
+
+  if (!is_asd && !sf2000_boot_ends_with_ci(path, ".bin"))
+    {
+      /* Not an ELF and not a .bin/.asd image: treat as non-OS and let
+       * the explicit boot confirmation decide. */
+      result = SF2000_RETAINED_PROBE_RESULT_NON_OS;
+      sf2000_retained_probe_event(sf2000_storage_path_hash(path), result,
+                                  flags);
+      return result;
+    }
+
+  if (size < 4u)
+    {
+      result = SF2000_RETAINED_PROBE_RESULT_NON_OS;
+      sf2000_retained_probe_event(sf2000_storage_path_hash(path), result,
+                                  flags);
+      return result;
     }
 
   if (is_asd)
     {
-      if (size < 0x1004u)
+      if (size < 0x1010u)
         {
-          return 0;
+          result = SF2000_RETAINED_PROBE_RESULT_NON_OS;
+          sf2000_retained_probe_event(sf2000_storage_path_hash(path),
+                                      result, flags);
+          return result;
         }
-      word0 = sf2000_boot_le32(probe + 0x1000u);
-      return sf2000_boot_word_mips_like(word0) &&
-             !sf2000_boot_word_ascii_text(word0) ? 1 : 0;
+      result = sf2000_boot_words_like_code(probe, size, 0x1000u, 4u, 2u,
+                                           2u, 50u);
+    }
+  else
+    {
+      result = sf2000_boot_words_like_code(probe, size, 0u, 8u, 4u, 3u,
+                                           40u);
     }
 
-  word0 = sf2000_boot_le32(probe);
-  if (size < 8u)
-    {
-      return sf2000_boot_word_mips_like(word0) &&
-             !sf2000_boot_word_ascii_text(word0) ? 1 : 0;
-    }
-  word1 = sf2000_boot_le32(probe + 4u);
-  return sf2000_boot_word_mips_like(word0) &&
-         sf2000_boot_word_mips_like(word1) &&
-         !sf2000_boot_word_ascii_text(word0) &&
-         !sf2000_boot_word_ascii_text(word1) ? 1 : 0;
+  sf2000_retained_probe_event(sf2000_storage_path_hash(path),
+                              result ? SF2000_RETAINED_PROBE_RESULT_OS :
+                              SF2000_RETAINED_PROBE_RESULT_NON_OS,
+                              flags);
+  return result;
 }
 
 /* TIMER5 is the 1 MHz free-running tick source used by sf2000_delay.c;

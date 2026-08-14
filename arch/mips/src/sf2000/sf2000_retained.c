@@ -219,3 +219,27 @@ void sf2000_retained_image_end(void)
 {
   g_image_diag_active = 0;
 }
+
+void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
+                                 uint32_t flags)
+{
+  volatile uint32_t *raw = sf2000_raw_diag();
+  uint32_t base = SF2000_RETAINED_PROBE_DIAG_SLOT;
+  uint32_t sequence;
+
+  sequence = g_retained->seq;
+  raw[base] = 0u;
+  raw[base + 1u] = sequence;
+  raw[base + 2u] = path_hash;
+  raw[base + 3u] = result;
+  raw[base + 4u] = flags;
+  raw[base + 5u] = 0u;
+  raw[base + 6u] = 0u;
+  raw[base + 7u] = 0u;
+  raw[base + 8u] = 0u;
+  raw[base + 9u] = 0u;
+  raw[base + 10u] = 0u;
+  raw[base + 11u] = 0u;
+  __asm__ volatile ("" : : : "memory");
+  raw[base] = SF2000_RETAINED_PROBE_DIAG_MAGIC;
+}
