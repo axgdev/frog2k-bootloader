@@ -377,15 +377,18 @@ void sf2000_sdio_handoff_reset(int is_linux)
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
     (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) | 0x04u;
 
-#if defined(SF2000_UNIFROG_HANDOFF_CLOCKON)
-  /* "clockon" mode (candidate fix): after the IP reset, leave the SD bus
-   * clock genuinely running for UniFrog's vendor mmc driver.  The reset
-   * zeroes the divider registers; a stopped bus clock with force-clock
-   * cleared is exactly the state where a ROM disk_initialize that skips its
-   * own re-init leaves the first vendor CMD0/ACMD41 without a clock - the
-   * run 308-311 intermittent UniFrog hang.  Re-arm the 400 kHz
-   * identification divider and keep force-clock set.  Linux keeps the
-   * proven neutral clear below. */
+  /* Run 322 pinned the intermittent UniFrog "hang" to this handoff, not to
+   * UniFrog at all: the device froze inside the high-RAM stub's ROM FatFs
+   * re-mount (f_mount opt=1 at 0x8101f044) before the jump, so UniFrog's
+   * trace ring stayed empty and the loader's RMNT marker was never written.
+   * The neutral cleanup below (host reset + CMD0'd card) had also zeroed the
+   * clock divider and cleared force-clock, leaving the vendor driver's
+   * re-entry without a bus clock when its disk_initialize skips its own
+   * re-init - the exact run 308-311 signature.  Adopt the clocked boundary
+   * instead: after the IP reset, re-arm the 400 kHz identification divider
+   * and keep force-clock set, so the ROM FatFs re-mount and the incoming
+   * RTOS always have a clocked bus.  Linux keeps the neutral clear below
+   * (its loader re-enters the ROM FatFs and programs its own clock). */
   if (is_linux == 0)
     {
       sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
@@ -396,10 +399,9 @@ void sf2000_sdio_handoff_reset(int is_linux)
                            SF2000_RETAINED_KIND_BOOT, 2u);
       return;
     }
-#endif
 
-  /* Deterministic neutral handoff: also clear the force-clock bit (BUS
-   * bit 0), matching the Linux hc15_recover_controller contract.  The
+  /* Deterministic neutral handoff for Linux: also clear the force-clock bit
+   * (BUS bit 0), matching the Linux hc15_recover_controller contract.  The
    * production identification never sets it, but the probe build's Phase-5
    * cells do, and a probe residue must not leak into a stock OS. */
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =

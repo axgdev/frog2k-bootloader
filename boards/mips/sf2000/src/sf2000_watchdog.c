@@ -107,3 +107,26 @@ void sf2000_watchdog_storage_end(uint32_t sector, int result)
   sf2000_retained_mark("nuttx-storage-sector-done",
                        SF2000_RETAINED_KIND_BOOT, value);
 }
+
+/* A pre-main hang in a flat-BIN payload (the ROM FatFs re-mount inside the
+ * handoff stub, or the payload's own CRT/clock init) would otherwise freeze
+ * the display until a manual power-cycle.  Arm WDT0 with a long recovery
+ * count right before the irreversible handoff: the family RTOS images manage
+ * WDT0 themselves (UniFrog re-arms a short count in software_init_hook and
+ * disables it after clock init), so a healthy boot disarms this within
+ * milliseconds, while a hang resets the SoC back into the stock loader after
+ * the timeout.  The watchdog clock is independent of the CPU PLL (the fixed
+ * usec*27/128 tick formula shared with the vendor ROM), so the incoming
+ * image's clock init cannot stop the count. */
+#define SF2000_WDT_RECOVERY_USEC 20000000u
+
+void sf2000_watchdog_recovery_arm(void)
+{
+  uint32_t ticks = SF2000_WDT_TICKS(SF2000_WDT_RECOVERY_USEC);
+
+  /* Do not touch g_watchdog_active: no loader code pets WDT0 after this
+   * point, and the incoming image takes over the watchdog policy. */
+  sf2000_watchdog_load(0u - ticks);
+  sf2000_retained_mark("nuttx-watchdog-recovery-armed",
+                       SF2000_RETAINED_KIND_BOOT, ticks);
+}

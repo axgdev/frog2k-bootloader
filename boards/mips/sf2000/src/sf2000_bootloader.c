@@ -1147,6 +1147,14 @@ static int sf2000_boot_image(const char *path, int is_asd)
     }
   sf2000_retained_mark("bootloader-vendor-gp",
                        SF2000_RETAINED_KIND_BOOT, vendor_gp);
+  /* UniFrog's _start branches on a boot-mode byte at 0xb880006b (2 = skip
+   * init, 1 = full init then return, anything else = wait loop), so record
+   * the value we leave behind for the incoming image.  A post-handoff
+   * freeze can then be attributed to the byte (or the EBASE bits[1:0] path
+   * that skips it) instead of guessed at. */
+  sf2000_retained_mark("bootloader-boot-mode-byte",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)SF2000_REG8(0xb880006bu));
   sf2000_boot_save_vendor_state();
 
   sf2000_retained_mark("bootloader-image-open", SF2000_RETAINED_KIND_BOOT,
@@ -1324,6 +1332,17 @@ static int sf2000_boot_image(const char *path, int is_asd)
    * object.  That reproduces the stock/direct fastboot storage state without
    * teaching this loader the identity of each incoming RTOS or application. */
   sf2000_sdio_handoff_reset(is_linux);
+  /* Flat-BIN payloads (UniFrog and the family RTOS images) manage WDT0
+   * themselves: the SDK re-arms a short count in software_init_hook and
+   * disables it after clock init, so a long recovery count is harmless to a
+   * healthy boot while a pre-main hang (the ROM FatFs re-mount inside the
+   * handoff stub, or the payload's own CRT/clock init) resets back to this
+   * loader instead of freezing the display.  ASD payloads keep the vendor
+   * contract of entering with WDT0 disabled. */
+  if (!is_asd)
+    {
+      sf2000_watchdog_recovery_arm();
+    }
   {
     /* The incoming Linux loader sets its transient stack at 0x879f0000
      * (external/app memory).  Prove that region is CPU-visible before the
@@ -1596,8 +1615,24 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
    * again after the directory scan.  Storage failures still take the same
    * retry path and produce the waiting frame; a healthy card now needs one
    * CPU render, one GE submission and one panel latch to reach the menu. */
-  (void)sf2000_boot_reload(&count);
-  sf2000_boot_draw(frontend, count, selected, first);
+  {
+    /* Split the menu phase into the directory listing and the first render
+     * so a slow cold boot can be attributed to storage or graphics. */
+    uint32_t list_start = sf2000_boot_elapsed_ms();
+
+    (void)sf2000_boot_reload(&count);
+    sf2000_retained_mark("bootloader-menu-list-ms",
+                         SF2000_RETAINED_KIND_BOOT,
+                         sf2000_boot_elapsed_ms() - list_start);
+  }
+  {
+    uint32_t draw_start = sf2000_boot_elapsed_ms();
+
+    sf2000_boot_draw(frontend, count, selected, first);
+    sf2000_retained_mark("bootloader-menu-draw-ms",
+                         SF2000_RETAINED_KIND_BOOT,
+                         sf2000_boot_elapsed_ms() - draw_start);
+  }
   sf2000_retained_mark("bootloader-menu-ready", SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)count);
   {
