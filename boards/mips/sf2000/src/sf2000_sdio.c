@@ -51,14 +51,29 @@
 #define SF2000_SDIO_NATIVE_INPUT_CLOCK 198000000u
 #define SF2000_SDIO_NATIVE_MAX_CLOCK   25000000u
 #define SF2000_SDIO_NATIVE_INIT_CLOCK  400000u
-#define SF2000_SDIO_NATIVE_INIT_SETTLE_US 1000u
-#define SF2000_SDIO_NATIVE_HOST_RESET_US 20u
-#define SF2000_SDIO_NATIVE_TIMEOUT     20000u /* 200 ms at 10 us/poll */
-/* A ready card normally completes this window in <=1 s.  Individual
+/* These wall-clock budgets were originally tuned against the -O0 NuttX
+ * profile, whose fixed CONFIG_BOARD_LOOPSPERMSEC busy loop runs ~1.5-2x
+ * slower than nominal.  Every delay therefore used to expire long.  With
+ * the frequency-independent sf2000_delay.c up_udelay (1 MHz TIMER5) the
+ * same constants became exact, and the physical identification stopped at
+ * the first ACMD41: the 200 ms command budget was too short for this card's
+ * power-up OCR window, and the 5 ms poll spacing was half of the 10 ms
+ * period the Linux mmc core uses (SD_APP_OP_COND_PERIOD_US).  Runs 291-297
+ * (every -O2 profile, including TIMER5-accurate delays) reproduced the
+ * wedge; run 290 (-O0, inflated delays) booted the same card cleanly with
+ * 152 sector reads.  The constants below are therefore the real required
+ * durations, independent of compiler profile. */
+#define SF2000_SDIO_NATIVE_INIT_SETTLE_US 2000u
+#define SF2000_SDIO_NATIVE_HOST_RESET_US 50u
+#define SF2000_SDIO_NATIVE_TIMEOUT     50000u /* 500 ms at 10 us/poll */
+/* A ready card normally completes this window in well under 1 s.  Individual
  * controller command waits remain bounded by SF2000_SDIO_NATIVE_TIMEOUT and
- * are intentionally still covered by the storage watchdog. */
-#define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 200u /* 1 s at 5 ms/poll */
-#define SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US 5000u
+ * are intentionally still covered by the storage watchdog: 150 attempts at
+ * the 10 ms Linux-compatible poll period bound the success path at ~1.6 s,
+ * while a card that wedges every command (each attempt then burns up to ~1 s
+ * inside the CMD55/ACMD41 waits) is capped by the 2 s watchdog itself. */
+#define SF2000_SDIO_NATIVE_OCR_ATTEMPTS 150u /* ~1.6 s at 10 ms/poll */
+#define SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US 10000u
 #define SF2000_SDIO_NATIVE_OCR_COMMAND_RETRIES 2u
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
 #define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
@@ -522,6 +537,15 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
       sf2000_sdio_native_mark("native-sdio-wait",
                               (uint32_t)(-result) |
                               ((uint32_t)start_done << 31));
+      /* Poll index at completion/timeout, scaled to milliseconds.  This is
+       * the decisive diagnostic for a wall-clock budget regression: the run
+       * 291-297 wedges spent ~200 ms (poll 20000) on the first ACMD41, while
+       * the -O0 working profile is estimated (inflated poll interval) to
+       * have reached the card's power-up OCR inside ~350 ms.  Excludes the
+       * separate start-clear settle wait, so it understates a fully latched
+       * command by up to 1 ms. */
+      sf2000_sdio_native_mark("native-sdio-wait-ms",
+                              (poll + 1u) / 100u);
     }
   if (result != 0)
     sf2000_sdio_native_mark("native-sdio-fail",
