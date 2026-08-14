@@ -693,6 +693,8 @@ static void bootlog_dump_raw_diag(void)
 			bootlog_hex(boot[5]);
 			bootlog_puts(" mount_ms=");
 			bootlog_hex(boot[7]);
+			bootlog_puts(" tick0=");
+			bootlog_hex(boot[8]);
 			bootlog_puts(" flags=");
 			bootlog_hex(boot[6]);
 		}

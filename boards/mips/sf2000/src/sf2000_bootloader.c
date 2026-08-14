@@ -1001,11 +1001,20 @@ static int sf2000_boot_image_looks_like_os(const char *path, int is_asd)
 }
 
 /* TIMER5 is the 1 MHz free-running tick source used by sf2000_delay.c;
- * its register reads microseconds since the tick driver started.  Only
- * deltas between markers are meaningful. */
+ * its register reads microseconds since the tick driver started.  The
+ * counter is never zeroed on warm reboots - Linux/UniFrog keep it running
+ * through their whole session - so an absolute read after a previous OS
+ * reports that session's uptime as "config ms" (runs 317/320/321 showed
+ * ~10-19 s after Linux vs 43 ms on cold boots).  up_timer_initialize()
+ * stores the tick count observed at NuttX start in the raw diag block;
+ * subtract it so config_ms/menu_ms are true per-boot deltas. */
 static uint32_t sf2000_boot_elapsed_ms(void)
 {
-  return SF2000_REG32(SF2000_TIMER5) / 1000u;
+  uint32_t base = ((volatile uint32_t *)(uintptr_t)
+                   SF2000_RETAINED_RAW_ADDR)
+    [SF2000_RETAINED_TIMER5_BASE_SLOT];
+
+  return (SF2000_REG32(SF2000_TIMER5) - base) / 1000u;
 }
 
 #if defined(SF2000_NUTTX_QEMU)
@@ -1602,6 +1611,9 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
      * was a cold power-on or a warm reboot from an OS. */
     sf2000_retained_boot_event(loader_entry_cp0, loader_handoff_cp0,
                                config_ms, menu_ms, sf2000_boot_mount_ms(),
+                               ((volatile uint32_t *)(uintptr_t)
+                                SF2000_RETAINED_RAW_ADDR)
+                               [SF2000_RETAINED_TIMER5_BASE_SLOT],
                                boot_diag_flags);
   }
 

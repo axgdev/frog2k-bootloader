@@ -59,9 +59,11 @@
  * split must stay visible across sessions, so mirror the probe record in
  * a fixed raw diagnostic slot (words 44..55, free).  Layout: [0] magic,
  * [1] seq, [2] loader entry CP0 count, [3] loader handoff CP0 count,
- * [4] NuttX config-load elapsed ms, [5] menu-ready elapsed ms,
- * [6] flags (bit0 had config, bit1 default refused), [7] storage mount
- * elapsed ms, [8..11] spare. */
+ * [4] NuttX config-load elapsed ms (per-boot delta, baseline-subtracted),
+ * [5] menu-ready elapsed ms, [6] flags (bit0 had config, bit1 default
+ * refused), [7] storage mount elapsed ms, [8] TIMER5 free-run count at
+ * NuttX tick start (tick0; nonzero after a warm reboot because the
+ * previous OS session keeps TIMER5 running), [9..11] spare. */
 #define SF2000_RETAINED_BOOT_DIAG_MAGIC 0x42544744u
 #define SF2000_RETAINED_BOOT_DIAG_SLOT 44u
 #define SF2000_RETAINED_BOOT_DIAG_FLAG_CONFIG 1u
@@ -74,6 +76,16 @@
  * handoff diag region is rewritten by the NuttX handoff context, so the
  * raw-block copy is what survives into the record. */
 #define SF2000_RETAINED_LOADER_CP0_SLOT 56u
+
+/* TIMER5 free-run baseline for the boot diag record.  up_timer_initialize()
+ * stores the current 1 MHz TIMER5 count here at NuttX tick start; the
+ * bootloader subtracts it from later TIMER5 reads so config_ms/menu_ms are
+ * true per-boot deltas.  TIMER5 is never zeroed on warm reboots - the
+ * previous OS session (Linux/UniFrog) keeps it running - so an absolute
+ * read after a Linux session reports the whole prior uptime as "config ms"
+ * (observed as ~10-19 s in runs 317/320/321 vs 43 ms on cold boots).
+ * Word 58 is free (loader CP0 uses 56/57). */
+#define SF2000_RETAINED_TIMER5_BASE_SLOT 58u
 
 #define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
 #define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
@@ -129,11 +141,10 @@ void sf2000_retained_image_end(void);
 void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
                                  uint32_t flags);
 
-/* Persist the cold/warm boot-phase timing summary in the durable raw
- * diagnostic block.  Call once when the bootloader menu is ready. */
 void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
                                 uint32_t loader_handoff_cp0,
                                 uint32_t config_ms, uint32_t menu_ms,
-                                uint32_t mount_ms, uint32_t flags);
+                                uint32_t mount_ms, uint32_t tick0,
+                                uint32_t flags);
 
 #endif

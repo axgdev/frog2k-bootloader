@@ -247,7 +247,8 @@ void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
 void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
                                 uint32_t loader_handoff_cp0,
                                 uint32_t config_ms, uint32_t menu_ms,
-                                uint32_t mount_ms, uint32_t flags)
+                                uint32_t mount_ms, uint32_t tick0,
+                                uint32_t flags)
 {
   volatile uint32_t *raw = sf2000_raw_diag();
   uint32_t base = SF2000_RETAINED_BOOT_DIAG_SLOT;
@@ -262,7 +263,7 @@ void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
   raw[base + 5u] = menu_ms;
   raw[base + 6u] = flags;
   raw[base + 7u] = mount_ms;
-  raw[base + 8u] = 0u;
+  raw[base + 8u] = tick0;
   raw[base + 9u] = 0u;
   raw[base + 10u] = 0u;
   raw[base + 11u] = 0u;
