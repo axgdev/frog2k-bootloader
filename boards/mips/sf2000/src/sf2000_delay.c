@@ -121,7 +121,12 @@ void up_udelay(useconds_t usec)
 
   /* A single read pair can both land inside the same 1 us tick (KSEG1 reads
    * take a few hundred nanoseconds), so a third read makes the "frozen"
-   * conclusion reliable before falling back. */
+   * conclusion reliable before falling back.  All three reads can still land
+   * inside one tick, and on a later call the sticky timer5_live flag is
+   * already set, so a usable start value must be pinned in every branch: a
+   * garbage (uninitialized) start here would make the spin below either
+   * return instantly or never terminate, silently corrupting every timing
+   * budget this driver's identification depends on. */
   first = sf2000_delay_usec_count();
   second = sf2000_delay_usec_count();
   if (second != first)
@@ -135,6 +140,17 @@ void up_udelay(useconds_t usec)
       if (third != second)
         {
           timer5_live = 1;
+          start = third;
+        }
+      else
+        {
+          /* All reads observed the same tick.  First call: timer5_live stays
+           * clear and the counted fallback below runs (start is unused).
+           * Later call: the sticky flag is already set, so pin start to the
+           * observed tick; the elapsed-time subtraction is then exact to
+           * within the tick the reads saw.  If the counter is genuinely dead
+           * the spin is bounded by the storage watchdog, the same outcome as
+           * any other fatal stall. */
           start = third;
         }
     }

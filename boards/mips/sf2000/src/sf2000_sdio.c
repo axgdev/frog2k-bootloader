@@ -65,6 +65,12 @@
  * durations, independent of compiler profile. */
 #define SF2000_SDIO_NATIVE_INIT_SETTLE_US 2000u
 #define SF2000_SDIO_NATIVE_HOST_RESET_US 50u
+/* Fixed, codegen-independent engine settle after every no-data command
+ * completion.  The -O0 profile's inflated busy loops used to supply this gap
+ * accidentally; exact TIMER5 timing exposed the launch race (run 299).  20 us
+ * is 8 SD clocks at the 400 kHz init rate, the minimum inter-command gap the
+ * SD spec and the Linux mmc core both observe. */
+#define SF2000_SDIO_NATIVE_ENGINE_SETTLE_US 20u
 #define SF2000_SDIO_NATIVE_TIMEOUT     50000u /* 500 ms at 10 us/poll */
 /* A ready card normally completes this window in well under 1 s.  Individual
  * controller command waits remain bounded by SF2000_SDIO_NATIVE_TIMEOUT and
@@ -199,6 +205,12 @@ static void sf2000_sdio_native_recover_controller(void)
   SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0x40u;
   sf2000_sdio_native_io_barrier();
+  /* Hold the engine out of reset long enough (TIMER5-based up_udelay, so
+   * identical at every optimization level) that the next launch cannot race
+   * the reset deassertion.  Run 299 showed the engine needing a full host
+   * reset between otherwise identical R3 launches, so the post-reset
+   * boundary is as timing-sensitive as the post-completion one. */
+  up_udelay(SF2000_SDIO_NATIVE_HOST_RESET_US);
   if (trace)
     sf2000_sdio_native_mark("native-sdio-recover-done",
                             (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL));
@@ -438,10 +450,26 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
     }
 
   status = SF2000_REG8(SF2000_SDIO_STATUS);
-  /* Acknowledge only terminal bits after completion as well.  Writing the raw
-   * mixed-register value can rewrite DMA control/start bits (0x21) while the
-   * caller is still consuming the result. */
-  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+  /* Acknowledge the completion by writing the complete observed IRQ byte
+   * back, exactly as the vendor host (hc_mmc_host_hw_get_and_clear_irq:
+   * lbu $3,48($2) / sb $3,48($2)) and the Linux hc15 driver (hc15_wait_irq:
+   * writeb(irq, HC15_REG_IRQSTS)) do.  This mixed control/status byte holds
+   * the engine's terminal latches as well as control bits.  The terminal
+   * bits are write-1-to-clear; acknowledging only the 0xc0 mask leaves any
+   * other latched status bit set.  On physical HC15xx silicon an R3 (ACMD41)
+   * completion latches exactly such residual bits, and the next launch then
+   * wedges until a full host reset clears them (run 299's every-other
+   * toggle: success -> wedge -> recover -> success, unaffected by any inter-
+   * command delay).  Writing the observed byte back clears every latched
+   * status bit while preserving control bits, which is why both working
+   * drivers use it.  The write is strictly post-completion: for a data
+   * phase this ack runs only after DONE, so a control bit written back
+   * cannot abort a live transfer.  The pre-command drain in
+   * sf2000_sdio_native_clear_pending() intentionally keeps the masked 0xc0
+   * write, matching Linux's hc15_clear_pending_irq(): that boundary runs
+   * before a fresh launch and must not rewrite control bits; this one runs
+   * after completion when the engine is idle. */
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq;
   /* A command accepted by the engine can still leave CMDCTL bit 0 latched
    * for a short window after the terminal event: the HC15xx clears the start
    * bit only when the engine reaches its fully-idle state.  Run 296 captured
@@ -451,23 +479,30 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
    * enough apart that the engine is idle before the next launch; a native
    * launch a few microseconds after DONE races the clear.  Wait a bounded
    * window here; if the engine never settles, report a timeout so the caller
-   * recovers the host before reprogramming. */
-  if (result == 0 && (command & 1u) != 0u)
+   * recovers the host before reprogramming.  When the start bit has already
+   * cleared, still hold the fixed SF2000_SDIO_NATIVE_ENGINE_SETTLE_US gap so
+   * the next launch cannot race the engine's response-path drain. */
+  if (result == 0)
     {
       unsigned int settle;
 
-      for (settle = 0u; settle < 100u; settle++)
+      if ((command & 1u) != 0u)
         {
-          if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) == 0u)
-            break;
-          up_udelay(10u);
+          for (settle = 0u; settle < 100u; settle++)
+            {
+              if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) == 0u)
+                break;
+              up_udelay(10u);
+            }
+          if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+            {
+              sf2000_sdio_native_mark("native-sdio-start-stuck",
+                                      (uint32_t)opcode);
+              result = -ETIMEDOUT;
+            }
         }
-      if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
-        {
-          sf2000_sdio_native_mark("native-sdio-start-stuck",
-                                  (uint32_t)opcode);
-          result = -ETIMEDOUT;
-        }
+      if (result == 0 && (command_control & 0x08u) == 0u)
+        up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
     }
   data_done = (command_control & 0x08u) != 0u &&
               (irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u &&
@@ -588,9 +623,9 @@ static int sf2000_sdio_native_command(
     command_index |= 0x80u;
   /* The vendor Linux driver and the known-good abe34a2 image clear stale
    * terminal state before programming a new command.  Clearing after
-   * RESP_CTRL programming can leave the HC15xx response/IRQ latches associated
-   * with the previous command; run 287 reproduced that as CMD55 returning the
-   * stale CMD8 response followed by an ACMD41 timeout. */
+   * RESP_CTRL programming can leave the HC15xx response/IRQ latches
+   * associated with the previous command; run 287 reproduced that as CMD55
+   * returning the stale CMD8 response followed by an ACMD41 timeout. */
   sf2000_sdio_native_clear_pending();
   if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
     {
@@ -620,14 +655,32 @@ static int sf2000_sdio_native_command(
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) =
     (uint8_t)(SF2000_REG8(SF2000_SDIO_RESP_CTRL) | 1u);
   sf2000_sdio_native_io_barrier();
+  /* Run 299 characterized a launch race on physical HC15xx silicon at -O2:
+   * the same R3 command could complete normally, return a stale response
+   * instantly (the start-bit write dropped, so the wait read the previous
+   * completion's residue), or wedge with the start bit latched and no
+   * terminal event.  A dropped launch is indistinguishable from a
+   * completion on the register interface (start clear, no terminal IRQ),
+   * so -- like the vendor host and the Linux mmc core -- the driver does
+   * not attempt launch verification here: the callers validate every
+   * response (CMD8 echo, CMD55 APP_CMD, OCR ready bit) and retry, and the
+   * full-byte completion ack below removes the residual engine state that
+   * caused the drops in the first place.  The -O0 profile's inflated busy
+   * loops masked the race; exact TIMER5 timing exposed it. */
   result = sf2000_sdio_native_wait(opcode, command_control, response,
                                    NULL, NULL);
-  if (result != 0 && (SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+  if (result != 0)
     {
       /* The engine latched the start bit but never produced a terminal
-       * event.  Unstick it so the caller's retry or the OCR poll can launch
-       * a fresh command instead of timing out forever (run 291). */
-      sf2000_sdio_native_mark("native-sdio-recover-latched", opcode);
+       * event, or reported an error.  Linux hc15_wait_irq recovers the
+       * controller when its poll loop fails; this driver extends that to
+       * every non-successful wait (including normalized-status CRC/timeout
+       * errors, where the host reset preserves card state and the caller
+       * retries anyway), so the caller's retry or the OCR poll always
+       * launches from a clean engine instead of timing out forever
+       * (run 291). */
+      if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+        sf2000_sdio_native_mark("native-sdio-recover-latched", opcode);
       sf2000_sdio_native_recover_controller();
     }
   if (result == 0 && response != SF2000_SDIO_NATIVE_NO_RESPONSE &&
@@ -806,7 +859,29 @@ static void sf2000_sdio_probe_wait(struct sf2000_sdio_probe_result *out,
     }
 
   status = SF2000_REG8(SF2000_SDIO_STATUS);
-  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+  /* Vendor/Linux parity: acknowledge by writing the complete observed IRQ
+   * byte back, mirroring sf2000_sdio_native_wait() (run 299 showed the
+   * masked 0xc0 acknowledgement leaves R3-specific latch bits set, wedging
+   * the next launch until a host reset). */
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq;
+  if (result == 0)
+    {
+      unsigned int settle;
+
+      if ((command & 1u) != 0u)
+        {
+          for (settle = 0u; settle < 100u; settle++)
+            {
+              if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) == 0u)
+                break;
+              up_udelay(10u);
+            }
+          if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+            result = -ETIMEDOUT;
+        }
+      if (result == 0 && (command_control & 0x08u) == 0u)
+        up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
+    }
   out->irq = irq;
   out->status = status;
   out->cmdctl = command;
@@ -828,9 +903,14 @@ static int sf2000_sdio_probe_command(uint8_t opcode, uint32_t argument,
   uint32_t first = 0u;
   uint32_t second = 0u;
   uint32_t decoded = 0u;
+  int result;
 
   if (no_data != 0u)
     command_index |= 0x80u;
+  /* Mirror sf2000_sdio_native_command(): no launch verification (a dropped
+   * start-bit write is indistinguishable from a completion on the register
+   * interface), rely on the cell's response validation and the always-
+   * recover-on-failure path below. */
   sf2000_sdio_native_clear_pending();
   if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
     sf2000_sdio_native_recover_controller();
@@ -847,17 +927,19 @@ static int sf2000_sdio_probe_command(uint8_t opcode, uint32_t argument,
     (uint8_t)(SF2000_REG8(SF2000_SDIO_RESP_CTRL) | 1u);
   sf2000_sdio_native_io_barrier();
   sf2000_sdio_probe_wait(res, command_control, budget_us);
-  if (res->result != 0 &&
-      (SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+  result = res->result;
+  /* Mirror sf2000_sdio_native_command(): recover on every non-successful
+   * wait so the probe characterizes the production recovery behavior. */
+  if (result != 0)
     sf2000_sdio_native_recover_controller();
-  if (res->result == 0 && response != NULL)
+  if (result == 0 && response != NULL)
     {
       first = SF2000_REG32(SF2000_SDIO_BASE + 0x10u);
       second = SF2000_REG32(SF2000_SDIO_BASE + 0x14u);
       decoded = (second << 24) | (first >> 8);
       *response = decoded;
     }
-  return res->result;
+  return result;
 }
 
 static void sf2000_sdio_probe_dump_regs(unsigned int cell)
@@ -982,6 +1064,9 @@ static int sf2000_sdio_probe_run_cell(unsigned int cell_index)
       if (response != 0u)
         flags |= 0x04u;
     }
+  sf2000_retained_mark("sdio-probe-r41", SF2000_RETAINED_KIND_BOOT,
+                       (sf2000_sdio_probe_outcome(r41) << 30) |
+                       (response & 0x3fffffffu));
   sf2000_retained_mark("sdio-probe-acmd41", SF2000_RETAINED_KIND_BOOT,
                        ((uint32_t)res.irq << 24) |
                        ((uint32_t)res.status << 16) |
@@ -993,7 +1078,7 @@ static int sf2000_sdio_probe_run_cell(unsigned int cell_index)
                            ((uint32_t)res.cmdctl << 24) |
                            ((uint32_t)res.irq << 16) |
                            ((uint32_t)res.status << 8) |
-                           (uint32_t)r41);
+                           sf2000_sdio_probe_outcome(r41));
       sf2000_sdio_probe_dump_regs(cell_index);
       g_probe_wedge_dumps++;
     }
