@@ -124,7 +124,6 @@ struct sf2000_sdio_native_state
   uint8_t bus_width;
   uint16_t rca;
   uint16_t divider;
-  uint32_t actual_clock;
 };
 
 static struct sf2000_sdio_native_state g_sf2000_sdio_native;
@@ -284,7 +283,6 @@ static void sf2000_sdio_native_set_clock(uint32_t requested)
    * whatever mode the reset or the stock ROM left behind. */
   SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
   g_sf2000_sdio_native.divider = (uint16_t)divider;
-  g_sf2000_sdio_native.actual_clock = actual;
   sf2000_sdio_native_mark("native-sdio-clock", actual);
   if (g_sf2000_sdio_native_commands < 24u)
     sf2000_sdio_native_mark("native-sdio-timing",
@@ -359,6 +357,12 @@ void sf2000_sdio_handoff_reset(void)
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0u;
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
     (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) | 0x04u;
+  /* Deterministic neutral handoff: also clear the force-clock bit (BUS
+   * bit 0), matching the Linux hc15_recover_controller contract.  The
+   * production identification never sets it, but the probe build's Phase-5
+   * cells do, and a probe residue must not leak into a stock OS. */
+  SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+    SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & ~0x01u;
   SF2000_REG8(SF2000_SDIO_BASE + 0x03u) = 0u;
   SF2000_REG8(SF2000_SDIO_CLKDIV_HI) = 0u;
   up_udelay(1000u);
@@ -527,38 +531,24 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
        * keeps the next launch from racing the response drain (the run
        * 296-301 wedge signature).
        *
-       * The settle is scaled by the current bus clock: the response window
-       * is one 48-bit response plus card turnaround, which is proportional
-       * to 1/f.  At the 400 kHz identification rate the window is ~120 us
-       * and the full 500 us budget applies (unchanged from the calibrated
-       * run 302 behavior).  After identification the bus runs at up to
-       * 25 MHz where the same window is ~2 us, so a fixed 500 us per CMD12
-       * (every multi-block read) and per post-init response command would
-       * tax each transfer by half a millisecond for no timing benefit.
-       * Scale linearly with the clock ratio and clamp to the short engine
-       * settle so a fully drained engine is still held out of the next
-       * launch, exactly as the fixed budget did at identification speed. */
+       * The settle is a fixed controller latency, not a bus-proportional
+       * window: run 300 measured the HC15xx delivering the response
+       * registers roughly 30 us after the terminal event (the engine drains
+       * the whole response window first), which is a hardware pipeline
+       * delay independent of the bus clock.  Scaling it by the clock ratio
+       * as if it were 1/f (commit 6b805a2) clamped the runtime settle to
+       * 20 us at 25 MHz, below the documented delivery lag, so the fixed
+       * budget is restored.  The 6b805a2 change set (scaled settle, wider
+       * file chunk, R1 check) is the suspected trigger of the UniFrog
+       * handoff stall seen on runs 305/307/309 (run 302's fixed-budget
+       * build booted Linux and UniFrog cleanly); the A/B hardware test
+       * isolates which variable it was.  The cost is ~500 us per CMD12
+       * (one per multi-block read); the response settle is what makes the
+       * R1/R7/R3 reads trustworthy, so the fixed budget stays. */
       if (result == 0 && (command_control & 0x08u) == 0u)
         {
-          unsigned int settle_us;
-
           if (response != SF2000_SDIO_NATIVE_NO_RESPONSE)
-            {
-              uint32_t actual = g_sf2000_sdio_native.actual_clock;
-
-              settle_us = SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US;
-              if (actual >= SF2000_SDIO_NATIVE_INIT_CLOCK)
-                {
-                  uint32_t scaled = (uint32_t)
-                    (((uint64_t)SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US *
-                      SF2000_SDIO_NATIVE_INIT_CLOCK) / actual);
-
-                  if (scaled < SF2000_SDIO_NATIVE_ENGINE_SETTLE_US)
-                    scaled = SF2000_SDIO_NATIVE_ENGINE_SETTLE_US;
-                  settle_us = scaled;
-                }
-              up_udelay(settle_us);
-            }
+            up_udelay(SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US);
           else
             up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
         }

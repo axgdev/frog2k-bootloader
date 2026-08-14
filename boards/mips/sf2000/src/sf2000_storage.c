@@ -12,15 +12,14 @@
 #include "sf2000_watchdog.h"
 
 #define SF2000_STORAGE_SECTOR 512u
-/* The native HC15xx driver supports up to SF2000_SDIO_NATIVE_MAX_BLOCKS
- * (128) sectors per multi-block CMD18 transaction.  The vendor FatFs on the
- * shipping cards uses 16-sector clusters, so 16 was enough to read one
- * cluster in a single transaction; larger-cluster cards (32/64/128 sectors)
- * now pay one CMD18 + CMD12 per 16-sector slice.  Bump the file-read chunk
- * to the driver's multi-block ceiling so every cluster — whatever its size —
- * is fetched in one bounded transaction.  The static file buffer grows to
- * 64 KiB, which is well inside the 15 MiB NuttX RAM window. */
-#define SF2000_STORAGE_FILE_CHUNK_SECTORS 128u
+/* The shipping cards use 16-sector FAT clusters, so one 16-sector CMD18 +
+ * CMD12 per cluster matches the card's cluster geometry exactly and is the
+ * proven run-302 read shape.  The native driver supports up to 128 sectors
+ * per CMD18 (SF2000_SDIO_NATIVE_MAX_BLOCKS), which is faster on cards with
+ * larger clusters, but the wider chunk was part of the 6b805a2 change set
+ * whose build regressed UniFrog boot on runs 305/307/309; keep the proven
+ * chunk and re-test the ceiling only after the next silicon cycle. */
+#define SF2000_STORAGE_FILE_CHUNK_SECTORS 16u
 #define SF2000_FAT_ATTR_DIRECTORY 0x10u
 #define SF2000_FAT_ATTR_LFN 0x0fu
 #define SF2000_FAT_ATTR_VOLUME 0x08u
