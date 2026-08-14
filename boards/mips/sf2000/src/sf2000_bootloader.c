@@ -684,9 +684,6 @@ static void sf2000_boot_quiesce_interrupts(void)
   enable1 = SF2000_REG32(SF2000_IRQ_ENABLE1);
   enable2 = SF2000_REG32(SF2000_IRQ_ENABLE2);
   SF2000_REG32(SF2000_TIMER5 + 8u) = SF2000_TIMER_CTRL_INT;
-  /* Stop the board delay timer too: it is only meaningful while this
-   * loader owns execution and must not keep running into the payload. */
-  sf2000_delay_stop();
   SF2000_REG32(SF2000_IRQ_ENABLE1) = 0u;
   SF2000_REG32(SF2000_IRQ_ENABLE2) = 0u;
   __asm__ volatile("sync" : : : "memory");
