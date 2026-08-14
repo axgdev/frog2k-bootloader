@@ -71,6 +71,17 @@
  * is 8 SD clocks at the 400 kHz init rate, the minimum inter-command gap the
  * SD spec and the Linux mmc core both observe. */
 #define SF2000_SDIO_NATIVE_ENGINE_SETTLE_US 20u
+/* Run 300 on physical silicon read every response one command late: with the
+ * full-byte ack, CMD55 returned 0x40ff8000 (the previous ACMD41 OCR) and
+ * ACMD41 returned 0x120 (the previous CMD55 R1), each read roughly 30 us
+ * after the terminal event.  The HC15xx delivers the response registers only
+ * after the engine has drained the whole response window, which lags the
+ * terminal event by about one 48-bit response (~120 us at 400 kHz) plus card
+ * turnaround.  Hold that window before the response read (and therefore
+ * before the next launch); the stock-ROM path that used to enumerate this
+ * card paced commands this far apart naturally.  500 us is the 48-bit
+ * response plus turnaround at the 400 kHz init rate, doubled for margin. */
+#define SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US 500u
 #define SF2000_SDIO_NATIVE_TIMEOUT     50000u /* 500 ms at 10 us/poll */
 /* A ready card normally completes this window in well under 1 s.  Individual
  * controller command waits remain bounded by SF2000_SDIO_NATIVE_TIMEOUT and
@@ -501,8 +512,25 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
               result = -ETIMEDOUT;
             }
         }
+      /* Run 300 read every response one command late: the HC15xx delivers
+       * the response registers only after the engine drains the response
+       * window, which lags the terminal event by about one 48-bit response
+       * (~120 us at 400 kHz) plus card turnaround.  The reads then happened
+       * ~30 us after DONE, inside that window, so CMD55 returned the
+       * previous ACMD41 OCR and ACMD41 returned the previous CMD55 R1, and
+       * the OCR loop never saw the ready bit.  Data commands already have
+       * their response by DONE (it precedes the data phase), so the longer
+       * settle applies only to no-data response commands; no-data commands
+       * without a response keep the short engine settle.  The settle also
+       * keeps the next launch from racing the response drain (the run
+       * 296-301 wedge signature). */
       if (result == 0 && (command_control & 0x08u) == 0u)
-        up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
+        {
+          if (response != SF2000_SDIO_NATIVE_NO_RESPONSE)
+            up_udelay(SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US);
+          else
+            up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
+        }
     }
   data_done = (command_control & 0x08u) != 0u &&
               (irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u &&
@@ -879,8 +907,14 @@ static void sf2000_sdio_probe_wait(struct sf2000_sdio_probe_result *out,
           if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
             result = -ETIMEDOUT;
         }
+      /* Mirror the production response-arrival settle so the probe reads
+       * responses with the same timing as the fixed driver (run 300 read
+       * every response one command late ~30 us after DONE).  The settle
+       * applies to every no-data completion here, including the
+       * response-less CMD0 (harmless, slightly slower) and the 136-bit R2
+       * responses of CMD2/CMD9. */
       if (result == 0 && (command_control & 0x08u) == 0u)
-        up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
+        up_udelay(SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US);
     }
   out->irq = irq;
   out->status = status;
@@ -1334,7 +1368,6 @@ static int sf2000_sdio_native_card_init(void)
   uint32_t ocr_argument;
   unsigned int attempt;
   int result;
-  int legacy = 0;
 
   memset(&g_sf2000_sdio_native, 0, sizeof(g_sf2000_sdio_native));
   sf2000_sdio_native_prepare_soc();
@@ -1365,30 +1398,37 @@ static int sf2000_sdio_native_card_init(void)
     SF2000_SDIO_NATIVE_R7, 0, &response);
   if (result != 0)
     {
-      legacy = 1;
+      /* CMD8 timed out at the controller level: the engine or the card is
+       * not ready.  Restart the host and re-issue CMD0 before proceeding. */
       result = sf2000_sdio_native_restart_identification();
       if (result != 0)
         return result;
     }
   else if ((response & 0xfffu) != 0x1aau)
     {
-      /* CMD8 is not implemented by SD v1.x cards.  They commonly complete
-       * the command with an R1 illegal-command response instead of timing
-       * out.  The HC15xx can also return a completed but malformed R7 such as
-       * 0x900/0x920.  Do not reset the host again after a completed but
-       * ambiguous response: the known-good abe34a2 path kept the controller
-       * session intact and immediately used the SD-v1-safe zero-argument OCR
-       * probe.  Restarting here was introduced later and run 288 stopped
-       * immediately after that extra CMD0, before CMD55/ACMD41 could complete.
-       * Promote only if ACMD41 explicitly advertises HCS. */
-      legacy = 1;
+      /* CMD8's echo does not match 0x1aa: either an SD v1.x card (R1
+       * illegal-command instead of R7), or the HC15xx framing delivered a
+       * malformed R7 such as 0x900/0x920 (run 300 read the pre-command
+       * residue because the response registers update one command late).
+       * This is only a hint: the OCR argument below always carries HCS, and
+       * the OCR's CCS bit decides capacity.  Do not reset the host here; the
+       * controller session stays intact for CMD55/ACMD41. */
       sf2000_sdio_native_mark("native-sdio-cmd8-legacy", response);
     }
 
-  /* The safe zero-argument probe also handles SDHC cards whose CMD8 response
-   * is damaged by HC15xx framing: promote to the modern OCR as soon as
-   * ACMD41 advertises high-capacity support. */
-  ocr_argument = legacy ? 0u : SF2000_SDIO_NATIVE_OCR;
+  /* Always send ACMD41 with the full supported OCR plus HCS, exactly like
+   * the Linux mmc core: a v1.x card ignores HCS and completes init normally,
+   * while an SDHC card needs HCS to finish its power-up.  Run 300 misread
+   * CMD8 as 0x900 (the pre-command residue, one command early), took the
+   * legacy branch, and sent ACMD41 with argument 0; the SDHC card then
+   * never set the OCR busy bit and the OCR loop wedged into the watchdog.
+   * The QEMU model encodes the same physical contract: with the malformed
+   * CMD8 fault mode, ACMD41(arg=0) stays busy at 0x40ff8000 forever while
+   * ACMD41(HCS) returns 0xc0ff8000 ready.  CMD8's echo is therefore only a
+   * hint on this controller; the OCR's CCS bit, read with correct timing
+   * thanks to the response settle in sf2000_sdio_native_wait(), decides
+   * capacity. */
+  ocr_argument = SF2000_SDIO_NATIVE_OCR;
   sf2000_sdio_native_mark("native-sdio-ocr-argument", ocr_argument);
   for (attempt = 0u; attempt < SF2000_SDIO_NATIVE_OCR_ATTEMPTS; attempt++)
     {
@@ -1440,11 +1480,6 @@ static int sf2000_sdio_native_card_init(void)
         sf2000_sdio_native_mark("native-sdio-ocr-resp", response);
       if ((response & 0x80000000u) != 0u)
         break;
-      if (ocr_argument == 0u && (response & 0x40000000u) != 0u)
-        {
-          ocr_argument = SF2000_SDIO_NATIVE_OCR;
-          sf2000_sdio_native_mark("native-sdio-ocr-modern", response);
-        }
       /* ACMD41 may leave a card internally busy for several milliseconds.
        * A one-millisecond retry can issue CMD55 while DAT0 is still held and
        * turn a valid card into the repeated timeout seen in runs 272/276. */
