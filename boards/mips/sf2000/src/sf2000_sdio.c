@@ -376,9 +376,22 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
     {
       irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
       command = SF2000_REG8(SF2000_SDIO_RESP_CTRL);
+      /* A command without a data phase completes either with the DONE bit
+       * or when the HC15xx clears the start bit.  Physical silicon never
+       * asserts DONE for R3 (ACMD41) responses even though the engine runs
+       * the command to completion and delivers the response registers; the
+       * Linux hc15 host treats exactly this start-bit-clear state as the
+       * terminal event for every no-data command (hc15_wait_irq
+       * allow_start_done, data == NULL).  The ADTC class bit 3 marks a data
+       * phase, which still requires DONE.  Requiring DONE for R3 froze the
+       * OCR poll on the device (runs 291-295) even though CMD8/CMD55
+       * completed; run 295 captured ACMD41 with the start bit cleared but
+       * irq 0x00, the exact state Linux accepts here.  Like Linux, the
+       * start-done acceptance intentionally takes precedence over the
+       * IRQSTS error bit below: a completed no-data command is judged by
+       * the normalized CMDSTS decoder, not by a phase-specific IRQ bit. */
       if ((irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u ||
-          (response == SF2000_SDIO_NATIVE_NO_RESPONSE &&
-           (command & 1u) == 0u))
+          ((command_control & 0x08u) == 0u && (command & 1u) == 0u))
         {
           start_done = (irq & SF2000_SDIO_NATIVE_DMA_DONE) == 0u;
           result = 0;
@@ -680,6 +693,8 @@ static int sf2000_sdio_native_card_init(void)
         }
       if (result != 0)
         return result;
+      if (attempt < 8u && g_sf2000_sdio_native_waits < 24u)
+        sf2000_sdio_native_mark("native-sdio-ocr-resp", response);
       if ((response & 0x80000000u) != 0u)
         break;
       if (ocr_argument == 0u && (response & 0x40000000u) != 0u)

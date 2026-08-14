@@ -109,6 +109,7 @@ QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 	qemu-stock-chain-fresh-fat-smoke \
 	qemu-stock-chain-legacy-smoke \
 	qemu-stock-chain-malformed-cmd8-smoke \
+	qemu-stock-chain-no-r3-done-smoke \
 	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
 	qemu-linux-handoff-smoke qemu-unifrog-handoff-smoke \
 	qemu-unifrog-asd-handoff-smoke qemu-unifrog-bin-handoff-smoke clean
@@ -421,6 +422,7 @@ qemu-stock-chain-smoke: FORCE
 	SF2000_SDIO_TERMINAL_IRQ=$(QEMU_STOCK_SDIO_TERMINAL_IRQ) \
 	SF2000_SDIO_CMD8_LEGACY=$(QEMU_STOCK_SDIO_CMD8_LEGACY) \
 	SF2000_SDIO_CMD8_MALFORMED=$(QEMU_STOCK_SDIO_CMD8_MALFORMED) \
+	SF2000_SDIO_NO_R3_DONE=$(QEMU_STOCK_SDIO_NO_R3_DONE) \
 		timeout 25s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -495,6 +497,19 @@ qemu-stock-chain-malformed-cmd8-smoke: FORCE
 	# assertion; reaching the explorer under the e6/44 settings proves that
 	# the physical data-terminal path completed successfully.
 	grep -q 'SDIO native CMD8 malformed response' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
+		$(QEMU_STOCK_CHAIN_LOG)
+
+qemu-stock-chain-no-r3-done-smoke: FORCE
+	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_NO_R3_DONE=1 \
+		QEMU_STOCK_SDIO_CMD8_MALFORMED=1
+	# Physical HC15xx never asserts the DONE bit for R3 (ACMD41) responses;
+	# run 295 on the device captured cmdctl-read 0x32 (start bit cleared) with
+	# irq 0x00 and the native wait froze in the OCR poll.  Under this switch
+	# the model withholds the terminal IRQ for R3 commands (and injects the
+	# physical 0x900 malformed CMD8), so the native reader must complete the
+	# OCR exchange through the Linux-style start-bit-clear terminal state.
+	grep -q 'SDIO R3 command' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
