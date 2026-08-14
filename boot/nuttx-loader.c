@@ -57,6 +57,8 @@ typedef unsigned long uintptr;
 #define IMAGE_DIAG_SLOT_WORDS 12u
 #define PROBE_DIAG_MAGIC 0x50424744u
 #define PROBE_DIAG_SLOT 32u
+#define BOOT_DIAG_MAGIC 0x42544744u
+#define BOOT_DIAG_SLOT 44u
 /* The loader's BSS is overwritten when the embedded NuttX image is moved to
  * 0x80001000.  FatFs keeps a pointer to the object passed to f_mount, so the
  * mounted volume must live in retained high RAM for the whole NuttX session. */
@@ -633,8 +635,7 @@ static void bootlog_dump_raw_diag(void)
 	 * Linux marker floods, so the probe decision that gated (or skipped) the
 	 * boot confirmation is always recoverable on the next session. */
 	{
-		volatile u32 *probe = ((volatile u32 *)RAW_DIAG_ADDR) + PROBE_DIAG_SLOT;
-		bootlog_puts("probe diag magic=");
+		volatile u32 *probe = ((volatile u32 *)RAW_DIAG_ADDR) + PROBE_DIAG_SLOT;		bootlog_puts(" probe diag magic=");
 		bootlog_hex(probe[0]);
 		if (probe[0] == PROBE_DIAG_MAGIC) {
 			bootlog_puts(" seq=");
@@ -645,6 +646,32 @@ static void bootlog_dump_raw_diag(void)
 			bootlog_hex(probe[3]);
 			bootlog_puts(" flags=");
 			bootlog_hex(probe[4]);
+		}
+		bootlog_puts("\n");
+	}
+
+	/* Durable boot-phase timing record: the previous boot's cold/warm
+	 * split (loader CP0 entry/handoff counts, NuttX config/menu elapsed)
+	 * survives journal wraps and marker floods, so every bootlog shows
+	 * the last session's phase timings regardless of how much storage
+	 * activity wrapped the ring. */
+	{
+		volatile u32 *boot = ((volatile u32 *)RAW_DIAG_ADDR) + BOOT_DIAG_SLOT;
+		bootlog_puts("boot diag magic=");
+		bootlog_hex(boot[0]);
+		if (boot[0] == BOOT_DIAG_MAGIC) {
+			bootlog_puts(" seq=");
+			bootlog_hex(boot[1]);
+			bootlog_puts(" loader_entry_cp0=");
+			bootlog_hex(boot[2]);
+			bootlog_puts(" loader_handoff_cp0=");
+			bootlog_hex(boot[3]);
+			bootlog_puts(" config_ms=");
+			bootlog_hex(boot[4]);
+			bootlog_puts(" menu_ms=");
+			bootlog_hex(boot[5]);
+			bootlog_puts(" flags=");
+			bootlog_hex(boot[6]);
 		}
 		bootlog_puts("\n");
 	}

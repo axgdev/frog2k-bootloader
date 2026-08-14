@@ -42,13 +42,29 @@
  * gates the boot confirmation must stay visible across sessions: write it to
  * a fixed slot in the raw diagnostic block (words 32..43, free) with its own
  * magic.  Layout: [0] magic, [1] seq, [2] path hash, [3] result
- * (1=OS, 0=non-OS, 2=read-failure allow), [4] flags (bit0 is_asd),
- * [5..11] spare. */
+ * (1=OS, 0=non-OS, 2=stub allow; on physical hardware a probe read
+ * failure is a non-OS decision with flag bit1 set, so result 2 only
+ * appears on the QEMU storage stub), [4] flags (bit0 is_asd,
+ * bit1 read failure), [5..11] spare. */
 #define SF2000_RETAINED_PROBE_DIAG_MAGIC 0x50424744u
 #define SF2000_RETAINED_PROBE_DIAG_SLOT 32u
 #define SF2000_RETAINED_PROBE_RESULT_OS 1u
 #define SF2000_RETAINED_PROBE_RESULT_NON_OS 0u
 #define SF2000_RETAINED_PROBE_RESULT_ALLOW 2u
+
+/* Durable boot-phase timing record.  The nuttx-boot-ms-* and loader CP0
+ * markers live in the wrapping ring journal and are lost when a storage
+ * flood or a Linux marker burst wraps it, or when the loader dumps the
+ * ring before this boot's own markers are appended.  The cold/warm boot
+ * split must stay visible across sessions, so mirror the probe record in
+ * a fixed raw diagnostic slot (words 44..55, free).  Layout: [0] magic,
+ * [1] seq, [2] loader entry CP0 count, [3] loader handoff CP0 count,
+ * [4] NuttX config-load elapsed ms, [5] menu-ready elapsed ms,
+ * [6] flags (bit0 had config, bit1 default refused), [7..11] spare. */
+#define SF2000_RETAINED_BOOT_DIAG_MAGIC 0x42544744u
+#define SF2000_RETAINED_BOOT_DIAG_SLOT 44u
+#define SF2000_RETAINED_BOOT_DIAG_FLAG_CONFIG 1u
+#define SF2000_RETAINED_BOOT_DIAG_FLAG_REFUSED 2u
 
 #define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
 #define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
@@ -103,5 +119,12 @@ void sf2000_retained_image_file(uint32_t file_size, uint32_t prefix,
 void sf2000_retained_image_end(void);
 void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
                                  uint32_t flags);
+
+/* Persist the cold/warm boot-phase timing summary in the durable raw
+ * diagnostic block.  Call once when the bootloader menu is ready. */
+void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
+                                uint32_t loader_handoff_cp0,
+                                uint32_t config_ms, uint32_t menu_ms,
+                                uint32_t flags);
 
 #endif

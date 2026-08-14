@@ -243,3 +243,29 @@ void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
   __asm__ volatile ("" : : : "memory");
   raw[base] = SF2000_RETAINED_PROBE_DIAG_MAGIC;
 }
+
+void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
+                                uint32_t loader_handoff_cp0,
+                                uint32_t config_ms, uint32_t menu_ms,
+                                uint32_t flags)
+{
+  volatile uint32_t *raw = sf2000_raw_diag();
+  uint32_t base = SF2000_RETAINED_BOOT_DIAG_SLOT;
+  uint32_t sequence;
+
+  sequence = g_retained->seq;
+  raw[base] = 0u;
+  raw[base + 1u] = sequence;
+  raw[base + 2u] = loader_entry_cp0;
+  raw[base + 3u] = loader_handoff_cp0;
+  raw[base + 4u] = config_ms;
+  raw[base + 5u] = menu_ms;
+  raw[base + 6u] = flags;
+  raw[base + 7u] = 0u;
+  raw[base + 8u] = 0u;
+  raw[base + 9u] = 0u;
+  raw[base + 10u] = 0u;
+  raw[base + 11u] = 0u;
+  __asm__ volatile ("" : : : "memory");
+  raw[base] = SF2000_RETAINED_BOOT_DIAG_MAGIC;
+}

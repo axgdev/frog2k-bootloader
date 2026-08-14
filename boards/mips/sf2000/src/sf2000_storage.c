@@ -1840,12 +1840,14 @@ static int sf2000_storage_read_file_sectors(const struct sf2000_fatfs *fs,
 
 static int sf2000_storage_read_file_manual(const char *path,
                                             void *destination,
-                                            size_t capacity, size_t *size)
+                                            size_t capacity, size_t *size,
+                                            int prefix)
 {
 #ifdef SF2000_NUTTX_QEMU
   (void)path;
   (void)destination;
   (void)capacity;
+  (void)prefix;
   if (size != NULL)
     {
       *size = 0u;
@@ -1973,13 +1975,24 @@ static int sf2000_storage_read_file_manual(const char *path,
   }
   if ((size_t)file_size > capacity)
     {
-      sf2000_retained_mark("nuttx-storage-too-large",
-                           SF2000_RETAINED_KIND_BOOT, file_size);
-      sf2000_retained_mark("nuttx-storage-manual-error-stage",
-                           SF2000_RETAINED_KIND_BOOT, 4u);
-      sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
-                                  file_size, 4u);
-      return -1;
+      if (prefix)
+        {
+          /* Probe reads: deliver only the first `capacity` bytes.  The
+           * cluster loop below stops when remaining reaches zero, so
+           * clamping file_size here reads exactly the prefix and reports
+           * it in *size without staging the whole file. */
+          file_size = (sf2000_u32)capacity;
+        }
+      else
+        {
+          sf2000_retained_mark("nuttx-storage-too-large",
+                               SF2000_RETAINED_KIND_BOOT, file_size);
+          sf2000_retained_mark("nuttx-storage-manual-error-stage",
+                               SF2000_RETAINED_KIND_BOOT, 4u);
+          sf2000_retained_image_event(SF2000_RETAINED_IMAGE_PHASE_ERROR,
+                                      file_size, 4u);
+          return -1;
+        }
     }
   if (file_size == 0u)
     {
@@ -2160,7 +2173,15 @@ static int sf2000_storage_read_file_manual(const char *path,
 int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size)
 {
-  return sf2000_storage_read_file_manual(path, destination, capacity, size);
+  return sf2000_storage_read_file_manual(path, destination, capacity, size,
+                                         0);
+}
+
+int sf2000_storage_read_prefix(const char *path, void *destination,
+                               size_t capacity, size_t *size)
+{
+  return sf2000_storage_read_file_manual(path, destination, capacity, size,
+                                         1);
 }
 
 int sf2000_storage_list_directory(const char *path,

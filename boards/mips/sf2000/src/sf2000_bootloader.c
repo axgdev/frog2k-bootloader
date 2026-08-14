@@ -912,9 +912,13 @@ static int sf2000_boot_words_like_code(const uint8_t *probe, size_t size,
  *   - an .asd must have plausible MIPS code at the vendor entry slot
  *     (file offset 0x1000 = payload offset 0xe00);
  *   - a flat .bin must start with a plausible MIPS entry sequence.
- * A storage read failure never blocks a real boot (the handoff reports
- * the precise error), but a successfully-read file that is trivially
- * small is not an OS image. */
+ * The probe reads only the first SF2000_BOOT_PROBE_BYTES via the prefix
+ * reader, so files larger than the probe window (logs, ROMs, media) are
+ * classified on their header instead of failing.  Any file that cannot be
+ * positively identified -- including one whose probe read fails -- is
+ * treated as non-OS and gated behind the explicit boot confirmation; the
+ * image handoff reports the precise storage error if the user boots
+ * anyway. */
 static int sf2000_boot_image_looks_like_os(const char *path, int is_asd)
 {
   static uint8_t probe[SF2000_BOOT_PROBE_BYTES];
@@ -922,14 +926,26 @@ static int sf2000_boot_image_looks_like_os(const char *path, int is_asd)
   int result;
   uint32_t flags = (uint32_t)(is_asd != 0);
 
-  if (sf2000_storage_read_file(path, probe, sizeof(probe), &size) != 0)
+  if (sf2000_storage_read_prefix(path, probe, sizeof(probe), &size) != 0)
     {
-      /* A read failure is not a reason to block a real boot; the image
-       * handoff reports the precise storage error afterwards. */
+#ifdef SF2000_NUTTX_QEMU
+      /* The QEMU storage backend is a stub that reports read failure for
+       * every file; the smokes exercise the boot paths, not the classifier,
+       * so trust the configured image. */
       sf2000_retained_probe_event(sf2000_storage_path_hash(path),
                                   SF2000_RETAINED_PROBE_RESULT_ALLOW,
                                   flags);
       return 1;
+#else
+      /* Unreadable content cannot be positively identified as an OS image;
+       * gate it behind the confirmation rather than letting a data file
+       * boot silently.  The handoff reports the precise storage error if
+       * the user confirms anyway. */
+      sf2000_retained_probe_event(sf2000_storage_path_hash(path),
+                                  SF2000_RETAINED_PROBE_RESULT_NON_OS,
+                                  flags | 2u);
+      return 0;
+#endif
     }
 
   if (probe[0] == 0x7fu && probe[1] == 'E' && probe[2] == 'L' &&
@@ -1477,6 +1493,10 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   int redraw = 1;
   unsigned int config_delay = 0u;
   int have_config;
+  uint32_t loader_entry_cp0;
+  uint32_t loader_handoff_cp0;
+  uint32_t config_ms;
+  uint32_t boot_diag_flags = 0u;
 
   strcpy(g_boot_path, "/media/mmcblk0/");
   sf2000_retained_mark("bootloader-explorer-start",
@@ -1486,17 +1506,24 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
    * so a log can split the cold-boot time into ROM+loader vs NuttX phases.
    * Combined with the nuttx-cpu-count-mhz marker, the delta gives the
    * loader phase in milliseconds; the TIMER5-based nuttx-boot-ms-* markers
-   * then cover the NuttX phase. */
+   * then cover the NuttX phase.  The same values are persisted into the
+   * durable boot diag record below, which survives ring wraps that erase
+   * these markers. */
+  loader_entry_cp0 = *(volatile uint32_t *)(uintptr_t)0xa6820020u;
+  loader_handoff_cp0 = *(volatile uint32_t *)(uintptr_t)0xa6820024u;
   sf2000_retained_mark("bootloader-loader-entry-cp0",
-                       SF2000_RETAINED_KIND_BOOT,
-                       *(volatile uint32_t *)(uintptr_t)0xa6820020u);
+                       SF2000_RETAINED_KIND_BOOT, loader_entry_cp0);
   sf2000_retained_mark("bootloader-loader-handoff-cp0",
-                       SF2000_RETAINED_KIND_BOOT,
-                       *(volatile uint32_t *)(uintptr_t)0xa6820024u);
+                       SF2000_RETAINED_KIND_BOOT, loader_handoff_cp0);
 
   have_config = sf2000_boot_config_load(&config_delay) == 0;
+  config_ms = sf2000_boot_elapsed_ms();
+  if (have_config)
+    {
+      boot_diag_flags |= SF2000_RETAINED_BOOT_DIAG_FLAG_CONFIG;
+    }
   sf2000_retained_mark("nuttx-boot-ms-config", SF2000_RETAINED_KIND_BOOT,
-                       sf2000_boot_elapsed_ms());
+                       config_ms);
   if (have_config)
     {
       int default_looks_like_os = 0;
@@ -1533,6 +1560,7 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
            * aborted falls through to the menu silently. */
           sf2000_retained_mark("bootloader-default-refused",
                                SF2000_RETAINED_KIND_BOOT, 1u);
+          boot_diag_flags |= SF2000_RETAINED_BOOT_DIAG_FLAG_REFUSED;
           strcpy(g_boot_status,
                  "Default image is not a recognized OS");
         }
@@ -1549,8 +1577,18 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   sf2000_boot_draw(frontend, count, selected, first);
   sf2000_retained_mark("bootloader-menu-ready", SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)count);
-  sf2000_retained_mark("nuttx-boot-ms-menu", SF2000_RETAINED_KIND_BOOT,
-                       sf2000_boot_elapsed_ms());
+  {
+    uint32_t menu_ms = sf2000_boot_elapsed_ms();
+
+    sf2000_retained_mark("nuttx-boot-ms-menu", SF2000_RETAINED_KIND_BOOT,
+                         menu_ms);
+    /* Durable record: survives the ring wraps that erase the markers
+     * above, so the next boot's log always carries this boot's phase
+     * split (ROM+loader CP0 delta, NuttX config/menu elapsed) whether it
+     * was a cold power-on or a warm reboot from an OS. */
+    sf2000_retained_boot_event(loader_entry_cp0, loader_handoff_cp0,
+                               config_ms, menu_ms, boot_diag_flags);
+  }
 
   /* A button still held when the explorer is entered - the A press that
    * selected "explore" in the options menu, or the B press that left it -

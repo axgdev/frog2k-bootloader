@@ -22,6 +22,14 @@ struct sf2000_storage_entry
 int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size);
 
+/* Read only the first `capacity` bytes of a regular file.  Unlike
+ * sf2000_storage_read_file, a file larger than the buffer is not an error:
+ * the prefix is read and *size reports how many bytes were delivered.  Used
+ * by the boot image classifier to probe a small window of arbitrary-size
+ * files (logs, ROMs, media) without staging them. */
+int sf2000_storage_read_prefix(const char *path, void *destination,
+                               size_t capacity, size_t *size);
+
 unsigned int sf2000_storage_path_hash(const char *path);
 
 /* Enumerate a directory using the volume's VFAT entries.  Names are returned
