@@ -1538,6 +1538,8 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   uint32_t loader_entry_cp0;
   uint32_t loader_handoff_cp0;
   uint32_t config_ms;
+  uint32_t menu_list_ms = 0u;
+  uint32_t menu_draw_ms = 0u;
   uint32_t boot_diag_flags = 0u;
 
   strcpy(g_boot_path, "/media/mmcblk0/");
@@ -1617,21 +1619,24 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
    * CPU render, one GE submission and one panel latch to reach the menu. */
   {
     /* Split the menu phase into the directory listing and the first render
-     * so a slow cold boot can be attributed to storage or graphics. */
+     * so a slow cold boot can be attributed to storage or graphics.  The
+     * same values go into the durable boot diag record (words 9/10) below,
+     * because the ring markers are evicted whenever a large image staging
+     * read floods the journal. */
     uint32_t list_start = sf2000_boot_elapsed_ms();
 
     (void)sf2000_boot_reload(&count);
+    menu_list_ms = sf2000_boot_elapsed_ms() - list_start;
     sf2000_retained_mark("bootloader-menu-list-ms",
-                         SF2000_RETAINED_KIND_BOOT,
-                         sf2000_boot_elapsed_ms() - list_start);
+                         SF2000_RETAINED_KIND_BOOT, menu_list_ms);
   }
   {
     uint32_t draw_start = sf2000_boot_elapsed_ms();
 
     sf2000_boot_draw(frontend, count, selected, first);
+    menu_draw_ms = sf2000_boot_elapsed_ms() - draw_start;
     sf2000_retained_mark("bootloader-menu-draw-ms",
-                         SF2000_RETAINED_KIND_BOOT,
-                         sf2000_boot_elapsed_ms() - draw_start);
+                         SF2000_RETAINED_KIND_BOOT, menu_draw_ms);
   }
   sf2000_retained_mark("bootloader-menu-ready", SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)count);
@@ -1649,7 +1654,7 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
                                ((volatile uint32_t *)(uintptr_t)
                                 SF2000_RETAINED_RAW_ADDR)
                                [SF2000_RETAINED_TIMER5_BASE_SLOT],
-                               boot_diag_flags);
+                               boot_diag_flags, menu_list_ms, menu_draw_ms);
   }
 
   /* A button still held when the explorer is entered - the A press that

@@ -695,6 +695,10 @@ static void bootlog_dump_raw_diag(void)
 			bootlog_hex(boot[7]);
 			bootlog_puts(" tick0=");
 			bootlog_hex(boot[8]);
+			bootlog_puts(" list_ms=");
+			bootlog_hex(boot[9]);
+			bootlog_puts(" draw_ms=");
+			bootlog_hex(boot[10]);
 			bootlog_puts(" flags=");
 			bootlog_hex(boot[6]);
 		}

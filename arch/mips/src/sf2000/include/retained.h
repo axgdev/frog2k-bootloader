@@ -63,7 +63,13 @@
  * [5] menu-ready elapsed ms, [6] flags (bit0 had config, bit1 default
  * refused), [7] storage mount elapsed ms, [8] TIMER5 free-run count at
  * NuttX tick start (tick0; nonzero after a warm reboot because the
- * previous OS session keeps TIMER5 running), [9..11] spare. */
+ * previous OS session keeps TIMER5 running), [9] explorer directory-list
+ * elapsed ms (baseline-subtracted), [10] explorer first-frame draw
+ * elapsed ms, [11] spare.  The list/draw split lives here too because
+ * the bootloader-menu-list-ms / bootloader-menu-draw-ms ring markers are
+ * evicted whenever a large image staging read floods the journal (every
+ * UniFrog/Linux boot), which made the menu phase un-attributable in
+ * runs 324/325. */
 #define SF2000_RETAINED_BOOT_DIAG_MAGIC 0x42544744u
 #define SF2000_RETAINED_BOOT_DIAG_SLOT 44u
 #define SF2000_RETAINED_BOOT_DIAG_FLAG_CONFIG 1u
@@ -145,6 +151,7 @@ void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
                                 uint32_t loader_handoff_cp0,
                                 uint32_t config_ms, uint32_t menu_ms,
                                 uint32_t mount_ms, uint32_t tick0,
-                                uint32_t flags);
+                                uint32_t flags, uint32_t menu_list_ms,
+                                uint32_t menu_draw_ms);
 
 #endif
