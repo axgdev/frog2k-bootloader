@@ -1226,6 +1226,14 @@ static void copy_handoff_to_high_ram(void)
 
 typedef void (*nuttx_handoff_fn)(const u8 *payload, usize payload_size);
 
+static u32 loader_cp0_count(void)
+{
+	u32 count;
+
+	__asm__ volatile("mfc0 %0, $9" : "=r"(count));
+	return count;
+}
+
 void nuttx_loader_main(void)
 {
 	usize payload_size;
@@ -1237,6 +1245,13 @@ void nuttx_loader_main(void)
 	*(volatile u32 *)HANDOFF_VENDOR_GP_ADDR = vendor_gp;
 	clear_bss();
 	disable_interrupts();
+	/* CP0 Count free-runs from CPU reset at the ROM's final PLL rate, so
+	 * this snapshot is the earliest timebase available in the ASD.  The
+	 * bootloader publishes it (and the handoff snapshot below) as retained
+	 * markers so a log can split cold boot into ROM+loader vs NuttX phases
+	 * and explain why a warm reboot (card already powered and mounted) is
+	 * faster than a cold one. */
+	loader_diag[8] = loader_cp0_count();
 	uart_puts("\nnuttx-loader: start\n");
 #ifdef NUTTX_LOADER_SKIP_STORAGE
 	uart_puts("nuttx-loader: storage recovery skipped for QEMU handoff test\n");
@@ -1262,6 +1277,7 @@ void nuttx_loader_main(void)
 	bootlog_hex((u32)payload_size);
 	bootlog_puts("\n");
 	bootlog_flush();
+	loader_diag[9] = loader_cp0_count();
 	copy_handoff_to_high_ram();
 	uart_puts("nuttx-loader: handoff copied\n");
 	/* The high-RAM routine can no longer be affected by payload overwrite. */

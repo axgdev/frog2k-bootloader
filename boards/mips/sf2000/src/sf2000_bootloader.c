@@ -42,6 +42,9 @@
                                         SF2000_BOOT_INPUT_INTERVAL_MS)
 #define SF2000_BOOT_REPEAT_INTERVAL_TICKS (40u / \
                                            SF2000_BOOT_INPUT_INTERVAL_MS)
+/* OS-image probe window and interactive confirmation timeout. */
+#define SF2000_BOOT_PROBE_BYTES 0x1004u
+#define SF2000_BOOT_CONFIRM_TIMEOUT_MS 10000u
 
 /* These are the exact virtual addresses used by MuFrog/Unifrog fastboot.
  * The physical range is 0x07000000..0x07fe0000; the KSEG0 aliases are
@@ -342,6 +345,92 @@ static void sf2000_boot_draw_countdown(
                                   "Press any button to interrupt", muted,
                                   background, 294u);
   (void)sf2000_nuttx_frontend_present(frontend);
+}
+
+static void sf2000_boot_draw_confirm(struct sf2000_nuttx_frontend *frontend,
+                                     const char *name, uint32_t size,
+                                     int is_asd)
+{
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
+  char line[SF2000_BOOT_OPTION_TEXT_MAX + 2u];
+
+  sf2000_nuttx_frontend_clear(frontend, background);
+  sf2000_boot_draw_header(frontend, "CONFIRM BOOT", NULL, panel,
+                          header_color, muted);
+  snprintf(line, sizeof(line), "%.60s", name);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 58u, line, text,
+                                         background, 294u, 1u, 1u);
+  if (size != 0u)
+    {
+      snprintf(line, sizeof(line), "%lu bytes",
+               (unsigned long)size);
+      sf2000_nuttx_frontend_draw_text(frontend, 13u, 76u, line, muted,
+                                      background, 294u);
+    }
+  snprintf(line, sizeof(line),
+           is_asd ? "Not a recognized .asd image" :
+           "Not a recognized OS image (.bin/.asd)");
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 100u, line, text,
+                                         background, 294u, 1u, 1u);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
+                                  "A: Boot anyway   B: Cancel", muted,
+                                  background, 294u);
+  (void)sf2000_nuttx_frontend_present(frontend);
+}
+
+/* Ask before staging a file that does not look like an OS image.  Returns
+ * 1 to proceed, 0 to cancel.  A timeout cancels by default so an unheld
+ * device never boots a data file. */
+static int sf2000_boot_confirm(struct sf2000_nuttx_frontend *frontend,
+                               struct sf2000_input *input,
+                               const char *name, uint32_t size, int is_asd)
+{
+  unsigned int ticks = SF2000_BOOT_CONFIRM_TIMEOUT_MS /
+                       SF2000_BOOT_INPUT_INTERVAL_MS;
+  uint32_t previous;
+
+  sf2000_retained_mark("bootloader-confirm-start",
+                       SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)(is_asd != 0) | (size << 1));
+  sf2000_boot_draw_confirm(frontend, name, size, is_asd);
+  sf2000_input_poll(input);
+  previous = sf2000_input_buttons(input);
+  for (;;)
+    {
+      uint32_t current;
+      uint32_t pressed;
+
+      sf2000_watchdog_pet();
+      sf2000_input_poll(input);
+      current = sf2000_input_buttons(input);
+      pressed = current & ~previous;
+      previous = current;
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_A)) != 0u)
+        {
+          sf2000_retained_mark("bootloader-confirm-accept",
+                               SF2000_RETAINED_KIND_BOOT, 1u);
+          return 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)
+        {
+          sf2000_retained_mark("bootloader-confirm-cancel",
+                               SF2000_RETAINED_KIND_BOOT, 2u);
+          return 0;
+        }
+      if (ticks == 0u)
+        {
+          sf2000_retained_mark("bootloader-confirm-timeout",
+                               SF2000_RETAINED_KIND_BOOT, 3u);
+          return 0;
+        }
+      ticks--;
+      up_mdelay(SF2000_BOOT_INPUT_INTERVAL_MS);
+    }
 }
 
 static int sf2000_boot_append(const char *name)
@@ -652,6 +741,127 @@ static uint32_t sf2000_boot_le32(const uint8_t *data)
 {
   return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
          ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+/* ------------------------------------------------------------------
+ * OS-image classification and boot confirmation.
+ *
+ * The explorer boots any selected file through the vendor fastboot ABI,
+ * so a data file (text, log, media) selected by accident would be staged
+ * and jumped into, freezing the device on garbage.  Before staging, read
+ * a small window of the file and classify it:
+ *   - ELF magic 0x7f 'E' 'L' 'F' is an executable no matter the name;
+ *   - an .asd container must have a plausible MIPS32 instruction at the
+ *     vendor entry slot (payload offset 0xe00, file offset 0x1000);
+ *   - a flat .bin must start with two plausible MIPS32 instruction words
+ *     (nop / mfc0 / lui / j / beq ... are the observed entries).
+ * Anything that fails the probe is gated behind an explicit A/B
+ * confirmation; the countdown auto-boot refuses it outright so a stale
+ * boot.cfg entry cannot hang a hands-free boot.
+ * ------------------------------------------------------------------ */
+
+static int sf2000_boot_word_mips_like(uint32_t word)
+{
+  uint32_t opcode = word >> 26u;
+
+  /* Valid MIPS32r1 opcode fields: R-type/regimm/j/jal, branches, the
+   * arithmetic/immediate family, coprocessors, and the load/store set.
+   * Two consecutive words from this set are a strong code signal; plain
+   * ASCII or binary data almost never decodes as two instructions. */
+  switch (opcode)
+    {
+      case 0x00u: case 0x01u: case 0x02u: case 0x03u:
+      case 0x04u: case 0x05u: case 0x06u: case 0x07u:
+      case 0x08u: case 0x09u: case 0x0au: case 0x0bu:
+      case 0x0cu: case 0x0du: case 0x0eu: case 0x0fu:
+      case 0x10u: case 0x11u: case 0x12u: case 0x13u:
+      case 0x14u: case 0x15u: case 0x16u: case 0x17u:
+      case 0x20u: case 0x21u: case 0x22u: case 0x23u:
+      case 0x24u: case 0x25u: case 0x26u:
+      case 0x28u: case 0x29u: case 0x2au: case 0x2bu:
+      case 0x2du: case 0x2eu: case 0x2fu:
+      case 0x30u: case 0x31u: case 0x33u:
+      case 0x38u: case 0x39u:
+        return 1;
+      default:
+        return 0;
+    }
+}
+
+/* Every printable ASCII byte 0x20..0x7e shifts right into a valid MIPS
+ * opcode field (0x08..0x1f), so a word of four printable characters would
+ * pass the opcode whitelist alone and let timestamp logs or digit text
+ * masquerade as code.  Real MIPS entry code always carries a
+ * non-printable byte (nop's zero fields, lui's high immediates like
+ * 0x879f, mfc0's zero/status fields), so reject all-printable words. */
+static int sf2000_boot_word_ascii_text(uint32_t word)
+{
+  unsigned int i;
+
+  for (i = 0u; i < 4u; i++)
+    {
+      uint8_t byte = (uint8_t)(word & 0xffu);
+
+      if (byte < 0x20u || byte > 0x7eu)
+        {
+          return 0;
+        }
+      word >>= 8u;
+    }
+  return 1;
+}
+
+static int sf2000_boot_image_looks_like_os(const char *path, int is_asd)
+{
+  static uint8_t probe[SF2000_BOOT_PROBE_BYTES];
+  size_t size = 0u;
+  uint32_t word0;
+  uint32_t word1;
+
+  if (sf2000_storage_read_file(path, probe, sizeof(probe), &size) != 0 ||
+      size < 4u)
+    {
+      /* A read failure is not a reason to block a real boot; the image
+       * handoff reports the precise storage error afterwards. */
+      return 1;
+    }
+
+  if (probe[0] == 0x7fu && probe[1] == 'E' && probe[2] == 'L' &&
+      probe[3] == 'F')
+    {
+      return 1;
+    }
+
+  if (is_asd)
+    {
+      if (size < 0x1004u)
+        {
+          return 0;
+        }
+      word0 = sf2000_boot_le32(probe + 0x1000u);
+      return sf2000_boot_word_mips_like(word0) &&
+             !sf2000_boot_word_ascii_text(word0) ? 1 : 0;
+    }
+
+  word0 = sf2000_boot_le32(probe);
+  if (size < 8u)
+    {
+      return sf2000_boot_word_mips_like(word0) &&
+             !sf2000_boot_word_ascii_text(word0) ? 1 : 0;
+    }
+  word1 = sf2000_boot_le32(probe + 4u);
+  return sf2000_boot_word_mips_like(word0) &&
+         sf2000_boot_word_mips_like(word1) &&
+         !sf2000_boot_word_ascii_text(word0) &&
+         !sf2000_boot_word_ascii_text(word1) ? 1 : 0;
+}
+
+/* TIMER5 is the 1 MHz free-running tick source used by sf2000_delay.c;
+ * its register reads microseconds since the tick driver started.  Only
+ * deltas between markers are meaningful. */
+static uint32_t sf2000_boot_elapsed_ms(void)
+{
+  return SF2000_REG32(SF2000_TIMER5) / 1000u;
 }
 
 static void sf2000_boot_disable_interrupts(void)
@@ -1088,15 +1298,30 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
                                    SF2000_RETAINED_KIND_BOOT, 2u);
               return 1;
             }
-          strcpy(g_boot_status, "Booting configured image...");
-          sf2000_boot_draw_options(frontend, selected, first);
-          if (sf2000_boot_image(option->path,
-                                sf2000_boot_ends_with_ci(option->path,
-                                                         ".asd")) != 0)
-            {
-              strcpy(g_boot_status, "Configured image failed");
-              redraw = 1;
-            }
+          {
+            int is_asd = sf2000_boot_ends_with_ci(option->path, ".asd");
+
+            sf2000_retained_mark("bootloader-option-probe",
+                                 SF2000_RETAINED_KIND_BOOT,
+                                 sf2000_storage_path_hash(option->path));
+            if (sf2000_boot_image_looks_like_os(option->path, is_asd) ||
+                sf2000_boot_confirm(frontend, input, option->text, 0u,
+                                    is_asd))
+              {
+                strcpy(g_boot_status, "Booting configured image...");
+                sf2000_boot_draw_options(frontend, selected, first);
+                if (sf2000_boot_image(option->path, is_asd) != 0)
+                  {
+                    strcpy(g_boot_status, "Configured image failed");
+                    redraw = 1;
+                  }
+              }
+            else
+              {
+                strcpy(g_boot_status, "Boot cancelled");
+                redraw = 1;
+              }
+          }
         }
       if (selected < first)
         first = selected;
@@ -1128,11 +1353,33 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   strcpy(g_boot_path, "/media/mmcblk0/");
   sf2000_retained_mark("bootloader-explorer-start",
                        SF2000_RETAINED_KIND_BOOT, 1u);
+  /* Publish the loader's CP0 Count snapshots (earliest timebase in the
+   * ASD, taken before the journal mount and at the loader->NuttX handoff)
+   * so a log can split the cold-boot time into ROM+loader vs NuttX phases.
+   * Combined with the nuttx-cpu-count-mhz marker, the delta gives the
+   * loader phase in milliseconds; the TIMER5-based nuttx-boot-ms-* markers
+   * then cover the NuttX phase. */
+  sf2000_retained_mark("bootloader-loader-entry-cp0",
+                       SF2000_RETAINED_KIND_BOOT,
+                       *(volatile uint32_t *)(uintptr_t)0xa6820020u);
+  sf2000_retained_mark("bootloader-loader-handoff-cp0",
+                       SF2000_RETAINED_KIND_BOOT,
+                       *(volatile uint32_t *)(uintptr_t)0xa6820024u);
 
   have_config = sf2000_boot_config_load(&config_delay) == 0;
+  sf2000_retained_mark("nuttx-boot-ms-config", SF2000_RETAINED_KIND_BOOT,
+                       sf2000_boot_elapsed_ms());
   if (have_config)
     {
-      if (!g_boot_options[0].explore &&
+      int default_looks_like_os = 0;
+
+      if (!g_boot_options[0].explore)
+        {
+          default_looks_like_os = sf2000_boot_image_looks_like_os(
+            g_boot_options[0].path,
+            sf2000_boot_ends_with_ci(g_boot_options[0].path, ".asd"));
+        }
+      if (default_looks_like_os &&
           sf2000_boot_countdown(frontend, input, config_delay,
                                 g_boot_options[0].text) == 0)
         {
@@ -1150,6 +1397,17 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
             }
           strcpy(g_boot_status, "Default image failed");
         }
+      else if (!default_looks_like_os)
+        {
+          /* A stale or misnamed default must not freeze a hands-free boot;
+           * refuse it and drop to the option menu where the user can
+           * confirm explicitly.  A valid image whose countdown the user
+           * aborted falls through to the menu silently. */
+          sf2000_retained_mark("bootloader-default-refused",
+                               SF2000_RETAINED_KIND_BOOT, 1u);
+          strcpy(g_boot_status,
+                 "Default image is not a recognized OS");
+        }
       (void)sf2000_boot_option_menu(frontend, input);
     }
 
@@ -1163,6 +1421,8 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   sf2000_boot_draw(frontend, count, selected, first);
   sf2000_retained_mark("bootloader-menu-ready", SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)count);
+  sf2000_retained_mark("nuttx-boot-ms-menu", SF2000_RETAINED_KIND_BOOT,
+                       sf2000_boot_elapsed_ms());
 
   /* A button still held when the explorer is entered - the A press that
    * selected "explore" in the options menu, or the B press that left it -
@@ -1261,15 +1521,36 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
               char image_path[SF2000_BOOT_PATH_MAX];
               int is_asd = sf2000_boot_ends_with_ci(
                 g_boot_entries[selected].name, ".asd");
+              int looks_like_os;
 
               if (sf2000_boot_child_path(
                     image_path, sizeof(image_path),
                     g_boot_entries[selected].name) == 0)
                 {
-                  strcpy(g_boot_status, "Booting image...");
-                  sf2000_boot_draw(frontend, count, selected, first);
-                  if (sf2000_boot_image(image_path, is_asd) != 0)
-                    redraw = 1;
+                  sf2000_retained_mark("bootloader-image-probe",
+                                       SF2000_RETAINED_KIND_BOOT,
+                                       sf2000_storage_path_hash(image_path));
+                  looks_like_os =
+                    sf2000_boot_image_looks_like_os(image_path, is_asd);
+                  sf2000_retained_mark(
+                    "bootloader-image-class", SF2000_RETAINED_KIND_BOOT,
+                    (uint32_t)looks_like_os | (is_asd ? 0x100u : 0u));
+                  if (looks_like_os ||
+                      sf2000_boot_confirm(frontend, input,
+                                          g_boot_entries[selected].name,
+                                          g_boot_entries[selected].size,
+                                          is_asd))
+                    {
+                      strcpy(g_boot_status, "Booting image...");
+                      sf2000_boot_draw(frontend, count, selected, first);
+                      if (sf2000_boot_image(image_path, is_asd) != 0)
+                        redraw = 1;
+                    }
+                  else
+                    {
+                      strcpy(g_boot_status, "Boot cancelled");
+                      redraw = 1;
+                    }
                 }
             }
           else
