@@ -60,11 +60,20 @@
  * a fixed raw diagnostic slot (words 44..55, free).  Layout: [0] magic,
  * [1] seq, [2] loader entry CP0 count, [3] loader handoff CP0 count,
  * [4] NuttX config-load elapsed ms, [5] menu-ready elapsed ms,
- * [6] flags (bit0 had config, bit1 default refused), [7..11] spare. */
+ * [6] flags (bit0 had config, bit1 default refused), [7] storage mount
+ * elapsed ms, [8..11] spare. */
 #define SF2000_RETAINED_BOOT_DIAG_MAGIC 0x42544744u
 #define SF2000_RETAINED_BOOT_DIAG_SLOT 44u
 #define SF2000_RETAINED_BOOT_DIAG_FLAG_CONFIG 1u
 #define SF2000_RETAINED_BOOT_DIAG_FLAG_REFUSED 2u
+
+/* Loader CP0 Count snapshots for the boot-phase record.  The loader writes
+ * its entry and handoff Count values into raw words 56/57 (free, after the
+ * boot diag record's 44..55) at every boot; the NuttX bootloader reads them
+ * back when publishing the durable boot diag record.  The 0x06820000
+ * handoff diag region is rewritten by the NuttX handoff context, so the
+ * raw-block copy is what survives into the record. */
+#define SF2000_RETAINED_LOADER_CP0_SLOT 56u
 
 #define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
 #define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
@@ -125,6 +134,6 @@ void sf2000_retained_probe_event(uint32_t path_hash, uint32_t result,
 void sf2000_retained_boot_event(uint32_t loader_entry_cp0,
                                 uint32_t loader_handoff_cp0,
                                 uint32_t config_ms, uint32_t menu_ms,
-                                uint32_t flags);
+                                uint32_t mount_ms, uint32_t flags);
 
 #endif

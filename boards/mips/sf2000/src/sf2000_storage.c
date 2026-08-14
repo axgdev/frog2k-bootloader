@@ -126,6 +126,7 @@ static sf2000_u8 g_storage_fs_snapshot_valid;
 static sf2000_u8 g_storage_native_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static sf2000_u32 g_storage_native_mount_failure;
+static uint32_t g_storage_mount_elapsed_ms;
 #endif
 #ifdef SF2000_NUTTX_STORAGE_COMPARE
 static sf2000_u8 g_storage_compare_sector[SF2000_STORAGE_SECTOR]
@@ -256,8 +257,10 @@ static int sf2000_storage_native_mount(
   sf2000_u32 failure = 0u;
   int identity_changed;
   int found = 0;
+  uint32_t mount_start;
 
   g_storage_native_mount_failure = 0u;
+  mount_start = SF2000_REG32(SF2000_TIMER5);
   if (snapshot == NULL)
     return -1;
   if (g_storage_fs_snapshot_valid)
@@ -438,10 +441,14 @@ static int sf2000_storage_native_mount(
                        mounted.fs_type | ((sf2000_u32)partition_type << 8));
   sf2000_retained_mark("nuttx-storage-backend",
                        SF2000_RETAINED_KIND_BOOT, 1u);
+  g_storage_mount_elapsed_ms +=
+    (SF2000_REG32(SF2000_TIMER5) - mount_start) / 1000u;
   *snapshot = &g_storage_fs_snapshot;
   return 0;
 
 fail:
+  g_storage_mount_elapsed_ms +=
+    (SF2000_REG32(SF2000_TIMER5) - mount_start) / 1000u;
   g_storage_native_mount_failure = failure;
   g_storage_fs_snapshot_valid = 0u;
   sf2000_storage_cache_reset();
@@ -451,6 +458,11 @@ fail:
                        SF2000_RETAINED_KIND_BOOT,
                        (failure << 24) | (volume_base & 0x00ffffffu));
   return -1;
+}
+
+uint32_t sf2000_storage_mount_ms(void)
+{
+  return g_storage_mount_elapsed_ms;
 }
 
 #endif

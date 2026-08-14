@@ -1008,6 +1008,20 @@ static uint32_t sf2000_boot_elapsed_ms(void)
   return SF2000_REG32(SF2000_TIMER5) / 1000u;
 }
 
+#if defined(SF2000_NUTTX_QEMU)
+/* The QEMU storage stub replaces sf2000_storage.c, so there is no native
+ * mount path to time; report zero so the boot diag record stays well-formed. */
+static uint32_t sf2000_boot_mount_ms(void)
+{
+  return 0u;
+}
+#else
+static uint32_t sf2000_boot_mount_ms(void)
+{
+  return sf2000_storage_mount_ms();
+}
+#endif
+
 static void sf2000_boot_disable_interrupts(void)
 {
   uint32_t status;
@@ -1509,8 +1523,8 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
    * then cover the NuttX phase.  The same values are persisted into the
    * durable boot diag record below, which survives ring wraps that erase
    * these markers. */
-  loader_entry_cp0 = *(volatile uint32_t *)(uintptr_t)0xa6820020u;
-  loader_handoff_cp0 = *(volatile uint32_t *)(uintptr_t)0xa6820024u;
+  loader_entry_cp0 = ((volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR)[SF2000_RETAINED_LOADER_CP0_SLOT];
+  loader_handoff_cp0 = ((volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR)[SF2000_RETAINED_LOADER_CP0_SLOT + 1u];
   sf2000_retained_mark("bootloader-loader-entry-cp0",
                        SF2000_RETAINED_KIND_BOOT, loader_entry_cp0);
   sf2000_retained_mark("bootloader-loader-handoff-cp0",
@@ -1587,7 +1601,8 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
      * split (ROM+loader CP0 delta, NuttX config/menu elapsed) whether it
      * was a cold power-on or a warm reboot from an OS. */
     sf2000_retained_boot_event(loader_entry_cp0, loader_handoff_cp0,
-                               config_ms, menu_ms, boot_diag_flags);
+                               config_ms, menu_ms, sf2000_boot_mount_ms(),
+                               boot_diag_flags);
   }
 
   /* A button still held when the explorer is entered - the A press that

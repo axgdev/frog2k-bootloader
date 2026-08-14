@@ -32,6 +32,12 @@ int sf2000_storage_read_prefix(const char *path, void *destination,
 
 unsigned int sf2000_storage_path_hash(const char *path);
 
+/* Total wall-clock time spent inside the native mount path (including any
+ * mount retries) since the bootloader's storage layer started, in
+ * milliseconds.  Published into the durable boot diag record so a slow boot
+ * can be split into SD identify/mount vs config load. */
+uint32_t sf2000_storage_mount_ms(void);
+
 /* Enumerate a directory using the volume's VFAT entries.  Names are returned
  * in their long-name form when present; the short entry is only used for a
  * genuinely short-name-only file.  The path must use the OS-facing mount

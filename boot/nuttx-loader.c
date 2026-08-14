@@ -38,7 +38,7 @@ typedef unsigned long uintptr;
 #define LOG_LIMIT 262144u
 #define LOG_BATCH_SECTORS 8u
 #define FA_READ 0x01u
-#define MOUNT_TRIES 4u
+#define MOUNT_TRIES 8u
 
 /* Keep the retained journal and the direct-handoff diagnostic block below
  * the vendor fastboot staging window (physical 0x07000000 and above). */
@@ -59,6 +59,7 @@ typedef unsigned long uintptr;
 #define PROBE_DIAG_SLOT 32u
 #define BOOT_DIAG_MAGIC 0x42544744u
 #define BOOT_DIAG_SLOT 44u
+#define LOADER_CP0_SLOT 56u
 /* The loader's BSS is overwritten when the embedded NuttX image is moved to
  * 0x80001000.  FatFs keeps a pointer to the object passed to f_mount, so the
  * mounted volume must live in retained high RAM for the whole NuttX session. */
@@ -235,6 +236,7 @@ static u32 log_batch_count;
 static u32 log_sector_index = 0xffffffffu;
 static u32 log_pos;
 static u32 log_limit;
+static u32 log_wrapped;
 static int log_ready;
 static int log_tried;
 static volatile struct progress_log * const progress_log =
@@ -312,7 +314,7 @@ static void loader_delay(void)
 	/* A quick powercycle can leave the card controller between the stock
 	 * loader's final read and the next f_mount call.  This delay is used only
 	 * after a failed mount, so the normal boot path is unchanged. */
-	for (i = 0; i < 4000000u; i++)
+	for (i = 0; i < 12000000u; i++)
 		__asm__ volatile ("nop");
 }
 
@@ -503,8 +505,27 @@ static void bootlog_putc(char ch)
 {
 	u32 off;
 
-	if (!log_ready || log_pos >= log_limit)
+	if (!log_ready)
 		return;
+	if (log_pos >= log_limit)
+		{
+			/* The log file is full: wrap to the start so the newest
+			 * session's dump (the boot after an OS hang) always lands in
+			 * the file instead of being silently dropped.  The oldest
+			 * session is overwritten.  The marker below is written at the
+			 * wrap point itself (log_pos is already reset, so it lands at
+			 * the start of the new session) and tells a reader of the file
+			 * where a session was lost. */
+			static const char wrapped_marker[] =
+				"\n*** log wrapped, oldest session overwritten ***\n";
+			u32 k;
+
+			bootlog_flush_current();
+			log_pos = 0u;
+			log_wrapped = 1u;
+			for (k = 0u; k < sizeof(wrapped_marker) - 1u; k++)
+				bootlog_putc(wrapped_marker[k]);
+		}
 	bootlog_open_sector(log_pos / LOG_SECTOR_SIZE);
 	off = log_pos % LOG_SECTOR_SIZE;
 	log_sector[(log_sector_index - log_batch_start) * LOG_SECTOR_SIZE + off] =
@@ -670,6 +691,8 @@ static void bootlog_dump_raw_diag(void)
 			bootlog_hex(boot[4]);
 			bootlog_puts(" menu_ms=");
 			bootlog_hex(boot[5]);
+			bootlog_puts(" mount_ms=");
+			bootlog_hex(boot[7]);
 			bootlog_puts(" flags=");
 			bootlog_hex(boot[6]);
 		}
@@ -1301,6 +1324,11 @@ void nuttx_loader_main(void)
 	 * and explain why a warm reboot (card already powered and mounted) is
 	 * faster than a cold one. */
 	loader_diag[8] = loader_cp0_count();
+	/* Mirror into the retained raw diagnostic block (words 56/57), which the
+	 * NuttX payload never touches, so the boot diag record always carries the
+	 * ROM+loader phase even when the handoff diag region at 0x06820000 is
+	 * rewritten by the NuttX handoff context. */
+	((volatile u32 *)RAW_DIAG_ADDR)[LOADER_CP0_SLOT] = loader_cp0_count();
 	uart_puts("\nnuttx-loader: start\n");
 #ifdef NUTTX_LOADER_SKIP_STORAGE
 	uart_puts("nuttx-loader: storage recovery skipped for QEMU handoff test\n");
@@ -1327,6 +1355,7 @@ void nuttx_loader_main(void)
 	bootlog_puts("\n");
 	bootlog_flush();
 	loader_diag[9] = loader_cp0_count();
+	((volatile u32 *)RAW_DIAG_ADDR)[LOADER_CP0_SLOT + 1u] = loader_cp0_count();
 	copy_handoff_to_high_ram();
 	uart_puts("nuttx-loader: handoff copied\n");
 	/* The high-RAM routine can no longer be affected by payload overwrite. */
