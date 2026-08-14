@@ -650,6 +650,7 @@ static int sf2000_sdio_native_command(
   return result;
 }
 
+#if !defined(SF2000_NUTTX_STORAGE_PROBE)
 static int sf2000_sdio_native_restart_identification(void)
 {
   int result;
@@ -666,9 +667,584 @@ static int sf2000_sdio_native_restart_identification(void)
     SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
   return result;
 }
+#endif /* !SF2000_NUTTX_STORAGE_PROBE */
+
+#if defined(SF2000_NUTTX_STORAGE_PROBE)
+
+/*
+ * On-device HC15xx characterization probe (diagnostic build only).
+ *
+ * Run 298 proved the -O2 identification failure is not a wall-clock budget
+ * problem: with a 500 ms command budget the engine still latches the ACMD41
+ * start bit and never raises a terminal event (no DONE, no ERROR, STATUS
+ * frozen at 0xec), while every R1-encoded command (CMD0/CMD8/CMD55)
+ * completes instantly with the same card responses the -O0 working profile
+ * saw.  The production driver is byte-identical between the working -O0 and
+ * failing -O2 builds, so the difference lives in the -O2 instruction stream
+ * around the R3-encoded launch.
+ *
+ * This probe replaces card identification in probe builds and runs a
+ * bounded, read-only matrix over the identification-phase commands to
+ * characterize the controller on silicon: response/class encodings, the
+ * cmdidx no-data bit, launch pacing, the CMD55->ACMD41 gap, card settle
+ * time, force-clock/timing, the OCR argument, and a no-CMD55 variant.  It
+ * never writes to the card and never engages a data phase.  Every cell gets
+ * its own storage-watchdog window; the complete matrix is left in the
+ * retained journal so it survives the power-cycle that recovers it.
+ */
+
+#define SF2000_SDIO_PROBE_CMD_BUDGET_US    20000u
+#define SF2000_SDIO_PROBE_ACMD41_BUDGET_US 100000u
+#define SF2000_SDIO_PROBE_REGISTER_DUMPS   4u
+#define SF2000_SDIO_PROBE_SKIPPED          100
+
+struct sf2000_sdio_probe_cell
+{
+  uint8_t cmd55_ctl;        /* raw RESP_CTRL byte for CMD55 */
+  uint8_t acmd41_ctl;       /* raw RESP_CTRL byte for ACMD41 */
+  uint8_t no_data;          /* bit0: cmdidx 0x80 for CMD55, bit1: ACMD41 */
+  uint8_t force_clock;      /* set BUS_WIDTH bit 0 */
+  uint8_t timing;           /* TIMING register value */
+  uint8_t skip_cmd55;       /* launch ACMD41 with no CMD55 prefix */
+  uint8_t phase;            /* matrix phase tag */
+  uint32_t acmd41_arg;      /* ACMD41 argument */
+  unsigned int gap_us;      /* CMD55 completion -> ACMD41 launch delay */
+  unsigned int pace_us;     /* spacing between launch register writes */
+  unsigned int pre_cmd8_us; /* CMD0 completion -> CMD8 delay */
+};
+
+static const struct sf2000_sdio_probe_cell sf2000_sdio_probe_matrix[] =
+{
+  /* Phase 0: ACMD41 response/class encoding sweep, CMD55 fixed BCR+R1. */
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x30 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x12 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x10 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x02 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x00 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x3a },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .no_data = 0x01 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .no_data = 0x02 },
+  { .phase = 0, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .no_data = 0x00 },
+  /* Phase 1: CMD55 encoding sweep, ACMD41 fixed BCR+R3. */
+  { .phase = 1, .cmd55_ctl = 0x10, .acmd41_ctl = 0x32 },
+  { .phase = 1, .cmd55_ctl = 0x02, .acmd41_ctl = 0x32 },
+  { .phase = 1, .cmd55_ctl = 0x00, .acmd41_ctl = 0x32 },
+  { .phase = 1, .cmd55_ctl = 0x52, .acmd41_ctl = 0x32 },
+  { .phase = 1, .cmd55_ctl = 0x30, .acmd41_ctl = 0x32 },
+  /* Phase 2: delay between CMD55 completion and the ACMD41 launch. */
+  { .phase = 2, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .gap_us = 100u },
+  { .phase = 2, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .gap_us = 1000u },
+  { .phase = 2, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .gap_us = 5000u },
+  { .phase = 2, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .gap_us = 25000u },
+  { .phase = 2, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .gap_us = 100000u },
+  /* Phase 3: spacing between the ACMD41 launch register writes. */
+  { .phase = 3, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pace_us = 1u },
+  { .phase = 3, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pace_us = 5u },
+  { .phase = 3, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pace_us = 20u },
+  { .phase = 3, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pace_us = 100u },
+  /* Phase 4: idle time after CMD0 before CMD8 (card boot window). */
+  { .phase = 4, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pre_cmd8_us = 5000u },
+  { .phase = 4, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pre_cmd8_us = 25000u },
+  { .phase = 4, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pre_cmd8_us = 100000u },
+  { .phase = 4, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .pre_cmd8_us = 250000u },
+  /* Phase 5: force-clock and timing-register variants. */
+  { .phase = 5, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .force_clock = 1 },
+  { .phase = 5, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .timing = 0x50 },
+  { .phase = 5, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .force_clock = 1,
+    .timing = 0x50 },
+  /* Phase 6: modern OCR argument and a no-CMD55 variant. */
+  { .phase = 6, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32,
+    .acmd41_arg = 0x40ff8000u },
+  { .phase = 6, .cmd55_ctl = 0x12, .acmd41_ctl = 0x32, .skip_cmd55 = 1 }
+};
+
+#define SF2000_SDIO_PROBE_CELLS \
+  (sizeof(sf2000_sdio_probe_matrix) / sizeof(sf2000_sdio_probe_matrix[0]))
+
+struct sf2000_sdio_probe_result
+{
+  uint8_t irq;
+  uint8_t status;
+  uint8_t cmdctl;           /* last RESP_CTRL read inside the wait */
+  uint8_t done;
+  uint8_t start_clear;
+  unsigned int wait_us;
+  int result;
+};
+
+static unsigned int g_probe_wedge_dumps;
+
+static void sf2000_sdio_probe_wait(struct sf2000_sdio_probe_result *out,
+                                   uint8_t command_control,
+                                   unsigned int budget_us)
+{
+  uint8_t irq = 0u;
+  uint8_t status = 0u;
+  uint8_t command = 0u;
+  unsigned int poll;
+  int result = -ETIMEDOUT;
+
+  for (poll = 0u; poll < budget_us / 10u; poll++)
+    {
+      irq = SF2000_REG8(SF2000_SDIO_DMA_CTRL);
+      command = SF2000_REG8(SF2000_SDIO_RESP_CTRL);
+      /* Accept the same terminal events as the production wait: DONE, or a
+       * start-bit clear for a no-data command. */
+      if ((irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u ||
+          ((command_control & 0x08u) == 0u && (command & 1u) == 0u))
+        {
+          result = 0;
+          break;
+        }
+      if ((irq & SF2000_SDIO_NATIVE_DMA_ERROR) != 0u)
+        {
+          result = -EIO;
+          break;
+        }
+      up_udelay(10u);
+    }
+
+  status = SF2000_REG8(SF2000_SDIO_STATUS);
+  SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+  out->irq = irq;
+  out->status = status;
+  out->cmdctl = command;
+  out->done = (irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u;
+  out->start_clear = result == 0 && (command & 1u) == 0u;
+  out->wait_us = (poll + 1u) * 10u;
+  out->result = result;
+}
+
+static int sf2000_sdio_probe_command(uint8_t opcode, uint32_t argument,
+                                     uint8_t command_control,
+                                     unsigned int no_data,
+                                     unsigned int pace_us,
+                                     unsigned int budget_us,
+                                     struct sf2000_sdio_probe_result *res,
+                                     uint32_t *response)
+{
+  uint8_t command_index = 0x40u | (opcode & 0x3fu);
+  uint32_t first = 0u;
+  uint32_t second = 0u;
+  uint32_t decoded = 0u;
+
+  if (no_data != 0u)
+    command_index |= 0x80u;
+  sf2000_sdio_native_clear_pending();
+  if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+    sf2000_sdio_native_recover_controller();
+  SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
+  if (pace_us != 0u)
+    up_udelay(pace_us);
+  SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
+  if (pace_us != 0u)
+    up_udelay(pace_us);
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
+  if (pace_us != 0u)
+    up_udelay(pace_us);
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) =
+    (uint8_t)(SF2000_REG8(SF2000_SDIO_RESP_CTRL) | 1u);
+  sf2000_sdio_native_io_barrier();
+  sf2000_sdio_probe_wait(res, command_control, budget_us);
+  if (res->result != 0 &&
+      (SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+    sf2000_sdio_native_recover_controller();
+  if (res->result == 0 && response != NULL)
+    {
+      first = SF2000_REG32(SF2000_SDIO_BASE + 0x10u);
+      second = SF2000_REG32(SF2000_SDIO_BASE + 0x14u);
+      decoded = (second << 24) | (first >> 8);
+      *response = decoded;
+    }
+  return res->result;
+}
+
+static void sf2000_sdio_probe_dump_regs(unsigned int cell)
+{
+  sf2000_retained_mark("sdio-probe-reg", SF2000_RETAINED_KIND_BOOT, cell);
+  sf2000_retained_mark("sdio-probe-reg1", SF2000_RETAINED_KIND_BOOT,
+    (uint32_t)SF2000_REG8(SF2000_SDIO_RESP_CTRL) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_STATUS) << 8) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_COMMAND) << 16) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_DMA_CTRL) << 24));
+  sf2000_retained_mark("sdio-probe-reg2", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_ARGUMENT));
+  sf2000_retained_mark("sdio-probe-reg3", SF2000_RETAINED_KIND_BOOT,
+    (uint32_t)SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) << 16) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_BUS_WIDTH) << 24));
+  sf2000_retained_mark("sdio-probe-reg4", SF2000_RETAINED_KIND_BOOT,
+    (uint32_t)SF2000_REG8(SF2000_SDIO_PIO_CTRL) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_CLKDIV_HI) << 8) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_COUNT_HI) << 16) |
+    ((uint32_t)SF2000_REG8(SF2000_SDIO_TIMING) << 24));
+  sf2000_retained_mark("sdio-probe-reg5", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_SYS_SFCLK));
+  sf2000_retained_mark("sdio-probe-reg6", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_RESET_GATE));
+  sf2000_retained_mark("sdio-probe-reg7", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_DMA_RD_ADDR));
+  sf2000_retained_mark("sdio-probe-reg8", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_DMA_RD_LEN));
+  sf2000_retained_mark("sdio-probe-reg9", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_DMA_CTRL));
+  sf2000_retained_mark("sdio-probe-regA", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_BASE + 0x10u));
+  sf2000_retained_mark("sdio-probe-regB", SF2000_RETAINED_KIND_BOOT,
+    SF2000_REG32(SF2000_SDIO_BASE + 0x14u));
+}
+
+static uint32_t sf2000_sdio_probe_outcome(int result)
+{
+  if (result == SF2000_SDIO_PROBE_SKIPPED)
+    return 7u;
+  if (result == 0)
+    return 0u;
+  if (result == -ETIMEDOUT)
+    return 1u;
+  return 2u;
+}
+
+static int sf2000_sdio_probe_run_cell(unsigned int cell_index)
+{
+  const struct sf2000_sdio_probe_cell *cell =
+    &sf2000_sdio_probe_matrix[cell_index];
+  struct sf2000_sdio_probe_result res;
+  uint32_t response = 0u;
+  uint32_t flags = 0u;
+  uint32_t cell_value;
+  uint8_t pace_class;
+  int r0 = 0;
+  int r8 = SF2000_SDIO_PROBE_SKIPPED;
+  int r55 = SF2000_SDIO_PROBE_SKIPPED;
+  int r41 = SF2000_SDIO_PROBE_SKIPPED;
+
+  pace_class = cell->pace_us == 0u ? 0u :
+               (cell->pace_us <= 1u ? 1u :
+               (cell->pace_us <= 5u ? 2u :
+               (cell->pace_us <= 20u ? 3u : 4u)));
+
+  sf2000_watchdog_storage_begin(cell_index);
+  sf2000_sdio_native_host_reset(SF2000_SDIO_NATIVE_HOST_RESET_US);
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+  sf2000_sdio_native_set_bus(1u);
+  if (cell->force_clock != 0u)
+    SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+      SF2000_REG8(SF2000_SDIO_BUS_WIDTH) | 0x01u;
+  if (cell->timing != 0u)
+    SF2000_REG8(SF2000_SDIO_TIMING) = cell->timing;
+  up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
+
+  r0 = sf2000_sdio_probe_command(0u, 0u, 0x04u, 0u, 0u,
+                                 SF2000_SDIO_PROBE_CMD_BUDGET_US, &res,
+                                 NULL);
+  if (r0 != 0)
+    goto log_cell;
+  flags |= 0x100u;
+  if (cell->pre_cmd8_us != 0u)
+    up_udelay(cell->pre_cmd8_us);
+  r8 = sf2000_sdio_probe_command(8u, 0x1aau, 0x42u, 1u, 0u,
+                                 SF2000_SDIO_PROBE_CMD_BUDGET_US, &res,
+                                 &response);
+  if (r8 != 0)
+    goto log_cell;
+  flags |= 0x200u;
+  if ((response & 0xfffu) == 0x1aau)
+    flags |= 0x10u;
+  sf2000_retained_mark("sdio-probe-r8", SF2000_RETAINED_KIND_BOOT,
+                       (sf2000_sdio_probe_outcome(r8) << 30) |
+                       (response & 0x3fffffffu));
+  if (!cell->skip_cmd55)
+    {
+      r55 = sf2000_sdio_probe_command(55u, 0u, cell->cmd55_ctl,
+                                      (cell->no_data >> 0) & 1u, 0u,
+                                      SF2000_SDIO_PROBE_CMD_BUDGET_US, &res,
+                                      &response);
+      if (r55 == 0 && (response & 0x20u) != 0u)
+        flags |= 0x08u;
+      sf2000_retained_mark("sdio-probe-r55", SF2000_RETAINED_KIND_BOOT,
+                           (sf2000_sdio_probe_outcome(r55) << 30) |
+                           (response & 0x3fffffffu));
+      if (r55 == 0 && cell->gap_us != 0u)
+        up_udelay(cell->gap_us);
+    }
+  r41 = sf2000_sdio_probe_command(41u, cell->acmd41_arg, cell->acmd41_ctl,
+                                  (cell->no_data >> 1) & 1u, cell->pace_us,
+                                  SF2000_SDIO_PROBE_ACMD41_BUDGET_US, &res,
+                                  &response);
+  if (r41 == 0)
+    {
+      if (res.done != 0u)
+        flags |= 0x01u;
+      if (res.start_clear != 0u)
+        flags |= 0x02u;
+      if (response != 0u)
+        flags |= 0x04u;
+    }
+  sf2000_retained_mark("sdio-probe-acmd41", SF2000_RETAINED_KIND_BOOT,
+                       ((uint32_t)res.irq << 24) |
+                       ((uint32_t)res.status << 16) |
+                       ((res.wait_us / 1000u) & 0xffffu));
+  if (r0 == 0 && r8 == 0 && r41 != 0 &&
+      g_probe_wedge_dumps < SF2000_SDIO_PROBE_REGISTER_DUMPS)
+    {
+      sf2000_retained_mark("sdio-probe-wedge", SF2000_RETAINED_KIND_BOOT,
+                           ((uint32_t)res.cmdctl << 24) |
+                           ((uint32_t)res.irq << 16) |
+                           ((uint32_t)res.status << 8) |
+                           (uint32_t)r41);
+      sf2000_sdio_probe_dump_regs(cell_index);
+      g_probe_wedge_dumps++;
+    }
+
+log_cell:
+  /* Self-describing parameter markers so the device logs can be decoded
+   * without the source table.  params2: bits 1:0 no_data, 2 force_clock,
+   * 3 timing!=0, 4 skip_cmd55, 7:5 pace class (0 none, 1-4 = 1/5/20/100us),
+   * 9 acmd41_arg!=0. */
+  sf2000_retained_mark("sdio-probe-params", SF2000_RETAINED_KIND_BOOT,
+    ((uint32_t)cell->cmd55_ctl << 24) |
+    ((uint32_t)cell->acmd41_ctl << 16) |
+    ((((uint32_t)(cell->gap_us / 1000u)) & 0xffu) << 8) |
+    (((uint32_t)(cell->pre_cmd8_us / 1000u)) & 0xffu));
+  sf2000_retained_mark("sdio-probe-params2", SF2000_RETAINED_KIND_BOOT,
+    (uint32_t)(cell->no_data & 0x3u) |
+    ((uint32_t)cell->force_clock << 2) |
+    ((uint32_t)(cell->timing != 0u) << 3) |
+    ((uint32_t)cell->skip_cmd55 << 4) |
+    ((uint32_t)pace_class << 5) |
+    ((cell->acmd41_arg != 0u) ? 0x200u : 0u));
+  cell_value =
+    ((cell_index & 0x3fu) << 26) |
+    ((uint32_t)(cell->phase & 0x7u) << 23) |
+    (sf2000_sdio_probe_outcome(r41) << 20) |
+    (sf2000_sdio_probe_outcome(r55) << 17) |
+    flags;
+  sf2000_retained_mark("sdio-probe-cell", SF2000_RETAINED_KIND_BOOT,
+                       cell_value);
+  /* Return: 1 = ACMD41 completed with a nonzero response, 0 = completed
+   * without response data, negative = failed or skipped. */
+  if (r41 == 0)
+    return (flags & 0x04u) != 0u ? 1 : 0;
+  return -1;
+}
+
+static int sf2000_sdio_probe_finish_ident(unsigned int best_cell)
+{
+  const struct sf2000_sdio_probe_cell *cell =
+    &sf2000_sdio_probe_matrix[best_cell];
+  struct sf2000_sdio_probe_result res;
+  uint32_t response = 0u;
+  uint32_t ocr_argument = cell->acmd41_arg;
+  unsigned int attempt;
+  int result;
+
+  sf2000_sdio_native_host_reset(SF2000_SDIO_NATIVE_HOST_RESET_US);
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+  sf2000_sdio_native_set_bus(1u);
+  if (cell->force_clock != 0u)
+    SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+      SF2000_REG8(SF2000_SDIO_BUS_WIDTH) | 0x01u;
+  if (cell->timing != 0u)
+    SF2000_REG8(SF2000_SDIO_TIMING) = cell->timing;
+  up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
+
+  result = sf2000_sdio_probe_command(0u, 0u, 0x04u, 0u, 0u,
+                                     SF2000_SDIO_PROBE_CMD_BUDGET_US, &res,
+                                     NULL);
+  if (result != 0)
+    return result;
+  if (cell->pre_cmd8_us != 0u)
+    up_udelay(cell->pre_cmd8_us);
+  result = sf2000_sdio_probe_command(8u, 0x1aau, 0x42u, 1u, 0u,
+                                     SF2000_SDIO_PROBE_CMD_BUDGET_US, &res,
+                                     &response);
+  if (result != 0)
+    return result;
+
+  for (attempt = 0u; attempt < 100u; attempt++)
+    {
+      if (!cell->skip_cmd55)
+        {
+          result = sf2000_sdio_probe_command(55u, 0u, cell->cmd55_ctl,
+                                             (cell->no_data >> 0) & 1u, 0u,
+                                             SF2000_SDIO_PROBE_CMD_BUDGET_US,
+                                             &res, &response);
+          if (result != 0)
+            {
+              up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
+              continue;
+            }
+          if (cell->gap_us != 0u)
+            up_udelay(cell->gap_us);
+        }
+      result = sf2000_sdio_probe_command(41u, ocr_argument,
+                                         cell->acmd41_ctl,
+                                         (cell->no_data >> 1) & 1u,
+                                         cell->pace_us,
+                                         SF2000_SDIO_PROBE_ACMD41_BUDGET_US,
+                                         &res, &response);
+      if (result != 0)
+        {
+          up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
+          continue;
+        }
+      sf2000_retained_mark("sdio-probe-ocr", SF2000_RETAINED_KIND_BOOT,
+                           response);
+      sf2000_retained_mark("sdio-probe-ocr-attempt",
+                           SF2000_RETAINED_KIND_BOOT, attempt);
+      if ((response & 0x80000000u) != 0u)
+        break;
+      if (ocr_argument == 0u && (response & 0x40000000u) != 0u)
+        ocr_argument = SF2000_SDIO_NATIVE_OCR;
+      up_udelay(SF2000_SDIO_NATIVE_OCR_RETRY_DELAY_US);
+    }
+  if (attempt == 100u)
+    return -ETIMEDOUT;
+  g_sf2000_sdio_native.high_capacity =
+    (response & 0x40000000u) != 0u;
+
+  /* Tail: intentionally mirrors sf2000_sdio_native_card_init(); keep in
+   * sync with the production identification tail when it evolves. */
+  result = sf2000_sdio_native_command(
+    2u, 0u, SF2000_SDIO_NATIVE_BCR,
+    SF2000_SDIO_NATIVE_R2, 0, NULL);
+  sf2000_retained_mark("sdio-probe-tail", SF2000_RETAINED_KIND_BOOT,
+                       2u | ((uint32_t)(result == 0 ? 0u : -result) << 16));
+  if (result != 0)
+    return result;
+  result = sf2000_sdio_native_command(
+    3u, 0u, SF2000_SDIO_NATIVE_BCR,
+    SF2000_SDIO_NATIVE_R6, 0, &response);
+  sf2000_retained_mark("sdio-probe-tail", SF2000_RETAINED_KIND_BOOT,
+                       3u | ((uint32_t)(result == 0 ? 0u : -result) << 16));
+  if (result != 0)
+    return result;
+  g_sf2000_sdio_native.rca = (uint16_t)(response >> 16);
+  if (g_sf2000_sdio_native.rca == 0u)
+    g_sf2000_sdio_native.rca = 1u;
+  result = sf2000_sdio_native_command(
+    9u, (uint32_t)g_sf2000_sdio_native.rca << 16,
+    SF2000_SDIO_NATIVE_AC,
+    SF2000_SDIO_NATIVE_R2, 0, NULL);
+  sf2000_retained_mark("sdio-probe-tail", SF2000_RETAINED_KIND_BOOT,
+                       9u | ((uint32_t)(result == 0 ? 0u : -result) << 16));
+  if (result != 0)
+    return result;
+  result = sf2000_sdio_native_command(
+    7u, (uint32_t)g_sf2000_sdio_native.rca << 16,
+    SF2000_SDIO_NATIVE_AC,
+    SF2000_SDIO_NATIVE_R1, 0, &response);
+  sf2000_retained_mark("sdio-probe-tail", SF2000_RETAINED_KIND_BOOT,
+                       7u | ((uint32_t)(result == 0 ? 0u : -result) << 16));
+  if (result != 0)
+    return result;
+  if (!g_sf2000_sdio_native.high_capacity)
+    {
+      result = sf2000_sdio_native_command(
+        16u, SF2000_SDIO_NATIVE_SECTOR, SF2000_SDIO_NATIVE_AC,
+        SF2000_SDIO_NATIVE_R1, 0, &response);
+      sf2000_retained_mark("sdio-probe-tail", SF2000_RETAINED_KIND_BOOT,
+                           16u | ((uint32_t)(result == 0 ? 0u : -result)
+                                  << 16));
+      if (result != 0)
+        return result;
+    }
+
+  /* 4-bit bus upgrade is optional; retain a working 1-bit mode on failure. */
+  result = sf2000_sdio_native_command(
+    55u, (uint32_t)g_sf2000_sdio_native.rca << 16,
+    SF2000_SDIO_NATIVE_AC,
+    SF2000_SDIO_NATIVE_R1, 0, &response);
+  if (result == 0)
+    {
+      result = sf2000_sdio_native_command(
+        6u, 2u, SF2000_SDIO_NATIVE_AC,
+        SF2000_SDIO_NATIVE_R1, 0, &response);
+      if (result == 0)
+        sf2000_sdio_native_set_bus(4u);
+    }
+  if (result != 0)
+    sf2000_sdio_native_set_bus(1u);
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_MAX_CLOCK);
+  g_sf2000_sdio_native.ready = 1u;
+  sf2000_retained_mark("sdio-probe-ready", SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)g_sf2000_sdio_native.rca |
+                       ((uint32_t)g_sf2000_sdio_native.high_capacity << 31) |
+                       ((uint32_t)g_sf2000_sdio_native.bus_width << 24));
+  return 0;
+}
+
+static int sf2000_sdio_probe_run(void)
+{
+  unsigned int cell;
+  int best = -1;
+  int best_data = -1;
+  int best_any = -1;
+  int result;
+
+  memset(&g_sf2000_sdio_native, 0, sizeof(g_sf2000_sdio_native));
+  g_probe_wedge_dumps = 0u;
+  sf2000_sdio_native_prepare_soc();
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+  sf2000_sdio_native_set_bus(1u);
+  sf2000_retained_mark("sdio-probe-begin", SF2000_RETAINED_KIND_BOOT,
+                       SF2000_SDIO_PROBE_CELLS);
+
+  for (cell = 0u; cell < SF2000_SDIO_PROBE_CELLS; cell++)
+    {
+      int acmd41 = sf2000_sdio_probe_run_cell(cell);
+
+      /* Prefer a cell that completed ACMD41 with a real response so the
+       * follow-up identification polls a meaningful OCR; fall back to any
+       * completion only when no cell produced response data. */
+      if (acmd41 > 0 && best_data < 0)
+        best_data = (int)cell;
+      if (acmd41 >= 0 && best_any < 0)
+        best_any = (int)cell;
+    }
+  best = best_data >= 0 ? best_data : best_any;
+  sf2000_retained_mark("sdio-probe-best-data", SF2000_RETAINED_KIND_BOOT,
+                       best_data < 0 ? 0xffffffffu : (uint32_t)best_data);
+  sf2000_retained_mark("sdio-probe-matrix-end", SF2000_RETAINED_KIND_BOOT,
+                       best < 0 ? 0xffffffffu : (uint32_t)best);
+  if (best < 0)
+    {
+      /* No encoding completed ACMD41.  Hold the complete matrix in the
+       * retained journal with the watchdog stopped so a power-cycle
+       * reliably recovers every cell result. */
+      sf2000_retained_mark("sdio-probe-all-fail", SF2000_RETAINED_KIND_BOOT,
+                           g_probe_wedge_dumps);
+      sf2000_watchdog_stop();
+      for (;;)
+        {
+          /* Hold for log recovery. */
+        }
+    }
+
+  sf2000_watchdog_storage_begin(0xffffu);
+  result = sf2000_sdio_probe_finish_ident((unsigned int)best);
+  sf2000_retained_mark("sdio-probe-ident-result", SF2000_RETAINED_KIND_BOOT,
+                       result == 0 ? 0u : (uint32_t)(-result));
+  if (result != 0)
+    {
+      sf2000_watchdog_stop();
+      for (;;)
+        {
+          /* Identification with the best cell failed; hold for recovery. */
+        }
+    }
+  return 0;
+}
+
+#endif /* SF2000_NUTTX_STORAGE_PROBE */
 
 static int sf2000_sdio_native_card_init(void)
 {
+#if defined(SF2000_NUTTX_STORAGE_PROBE)
+  return sf2000_sdio_probe_run();
+#else
   uint32_t response = 0u;
   uint32_t ocr_argument;
   unsigned int attempt;
@@ -854,6 +1430,7 @@ static int sf2000_sdio_native_card_init(void)
     ((uint32_t)g_sf2000_sdio_native.high_capacity << 31) |
     ((uint32_t)g_sf2000_sdio_native.bus_width << 24));
   return 0;
+#endif /* SF2000_NUTTX_STORAGE_PROBE */
 }
 
 static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
