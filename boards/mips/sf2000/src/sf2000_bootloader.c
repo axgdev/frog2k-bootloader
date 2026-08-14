@@ -946,7 +946,7 @@ static int sf2000_boot_image(const char *path, int is_asd)
    * FatFs ABI after it has copied the staged image and restored the vendor
    * object.  That reproduces the stock/direct fastboot storage state without
    * teaching this loader the identity of each incoming RTOS or application. */
-  sf2000_sdio_handoff_reset();
+  sf2000_sdio_handoff_reset(is_linux);
   {
     /* The incoming Linux loader sets its transient stack at 0x879f0000
      * (external/app memory).  Prove that region is CPU-visible before the

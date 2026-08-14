@@ -861,6 +861,30 @@ static const char *unifrog_trace_name(u32 event)
 	case 162u: return "unifrog.boot_ok.write_done";
 	case 163u: return "unifrog.ui_call.begin";
 	case 164u: return "unifrog.ui_call.done";
+	/* Per-module init progress (SDK module.c diagnostic marks).  The module
+	 * name is packed into arg1/arg2 as up to 8 ASCII characters. */
+	case 170u: return "unifrog.module.enter";
+	case 171u: return "unifrog.module.done";
+	/* hcRTOS SDK driver init trace events (boot_trace.h). */
+	case 200u: return "sdk.pwm.probe_begin";
+	case 201u: return "sdk.pwm.pinmux_active";
+	case 202u: return "sdk.pwm.register_done";
+	case 210u: return "sdk.backlight.probe_begin";
+	case 211u: return "sdk.backlight.default_off";
+	case 212u: return "sdk.backlight.pwm_duty";
+	case 213u: return "sdk.backlight.gpio_status";
+	case 214u: return "sdk.backlight.write";
+	case 220u: return "sdk.lcd.probe_begin";
+	case 221u: return "sdk.lcd.display_begin";
+	case 222u: return "sdk.lcd.reset_done";
+	case 223u: return "sdk.lcd.panel_probe_done";
+	case 224u: return "sdk.lcd.init_seq_done";
+	case 225u: return "sdk.lcd.dispon";
+	case 226u: return "sdk.lcd.rgb_on";
+	case 240u: return "sdk.fb.probe_begin";
+	case 241u: return "sdk.fb.alloc_done";
+	case 242u: return "sdk.fb.register_done";
+	case 243u: return "sdk.fb.gma_off";
 	default: return "unknown";
 	}
 }
@@ -990,6 +1014,24 @@ static void bootlog_dump_unifrog_state(void)
 		bootlog_hex(entry->arg2);
 		bootlog_puts(" r05=");
 		bootlog_hex(entry->r05_state);
+		/* Per-module init marks carry the module name packed as up to 8
+		 * ASCII characters in arg1 (chars 0-3) and arg2 (chars 4-7). */
+		if (entry->event == 170u || entry->event == 171u) {
+			u32 words[2] = { entry->arg1, entry->arg2 };
+			u32 w;
+			int j;
+
+			bootlog_puts(" mod=\"");
+			for (w = 0; w < 2; w++) {
+				for (j = 24; j >= 0; j -= 8) {
+					u8 c = (u8)(words[w] >> j);
+
+					if (c >= 0x20u && c < 0x7fu)
+						bootlog_putc((char)c);
+				}
+			}
+			bootlog_puts("\"");
+		}
 		bootlog_puts("\n");
 	}
 }

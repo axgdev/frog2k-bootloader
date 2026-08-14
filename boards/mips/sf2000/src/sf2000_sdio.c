@@ -321,10 +321,29 @@ static void sf2000_sdio_native_clear_pending(void)
   sf2000_sdio_native_io_barrier();
 }
 
-void sf2000_sdio_handoff_reset(void)
+void sf2000_sdio_handoff_reset(int is_linux)
 {
   uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
   int idle_result = -ENODEV;
+
+#if defined(SF2000_UNIFROG_HANDOFF_LEAVE)
+  /* "leave" mode (diagnostic + candidate fix): hand the card and controller
+   * to UniFrog exactly as the bootloader used them - card identified and
+   * selected, bus at 25 MHz / 4-bit, controller live.  The high-RAM handoff
+   * stub re-enters the ROM FatFs (f_mount opt=1) for every image, so this
+   * mode only changes what that ROM re-entry finds: a live controller
+   * session instead of a post-reset one, matching the stock bisrv -> vendor
+   * app boundary.  Linux keeps the neutral CMD0+reset path below. */
+  if (is_linux == 0)
+    {
+      SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0u;
+      g_sf2000_sdio_native.ready = 0u;
+      up_udelay(1000u);
+      sf2000_retained_mark("nuttx-sdio-handoff-mode",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      return;
+    }
+#endif
 
   /* Resetting only the host is not a neutral handoff: the powered card stays
    * selected in its negotiated (normally 4-bit) transfer state while the
@@ -357,6 +376,28 @@ void sf2000_sdio_handoff_reset(void)
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0u;
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
     (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) | 0x04u;
+
+#if defined(SF2000_UNIFROG_HANDOFF_CLOCKON)
+  /* "clockon" mode (candidate fix): after the IP reset, leave the SD bus
+   * clock genuinely running for UniFrog's vendor mmc driver.  The reset
+   * zeroes the divider registers; a stopped bus clock with force-clock
+   * cleared is exactly the state where a ROM disk_initialize that skips its
+   * own re-init leaves the first vendor CMD0/ACMD41 without a clock - the
+   * run 308-311 intermittent UniFrog hang.  Re-arm the 400 kHz
+   * identification divider and keep force-clock set.  Linux keeps the
+   * proven neutral clear below. */
+  if (is_linux == 0)
+    {
+      sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
+      SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+        SF2000_REG8(SF2000_SDIO_BUS_WIDTH) | 0x01u;
+      up_udelay(1000u);
+      sf2000_retained_mark("nuttx-sdio-handoff-mode",
+                           SF2000_RETAINED_KIND_BOOT, 2u);
+      return;
+    }
+#endif
+
   /* Deterministic neutral handoff: also clear the force-clock bit (BUS
    * bit 0), matching the Linux hc15_recover_controller contract.  The
    * production identification never sets it, but the probe build's Phase-5

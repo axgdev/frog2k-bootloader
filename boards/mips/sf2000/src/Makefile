@@ -27,6 +27,12 @@ endif
 ifneq ($(filter 1 y yes,$(SF2000_NUTTX_STORAGE_PROBE)),)
 CFLAGS += -DSF2000_NUTTX_STORAGE_PROBE
 endif
+ifneq ($(filter 1 y yes,$(SF2000_UNIFROG_HANDOFF_CLOCKON)),)
+CFLAGS += -DSF2000_UNIFROG_HANDOFF_CLOCKON
+endif
+ifneq ($(filter 1 y yes,$(SF2000_UNIFROG_HANDOFF_LEAVE)),)
+CFLAGS += -DSF2000_UNIFROG_HANDOFF_LEAVE
+endif
 
 CSRCS = sf2000_board.c sf2000_ge.c sf2000_audio.c sf2000_input.c sf2000_watchdog.c sf2000_sdio.c sf2000_storage.c sf2000_delay.c \
 	sf2000_bootloader.c \

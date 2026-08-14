@@ -10,6 +10,6 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
 
 int sf2000_sdio_reinitialize(void);
 
-void sf2000_sdio_handoff_reset(void);
+void sf2000_sdio_handoff_reset(int is_linux);
 
 #endif
