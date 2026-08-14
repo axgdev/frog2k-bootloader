@@ -852,6 +852,14 @@ struct sf2000_sdio_probe_result
   uint8_t start_clear;
   unsigned int wait_us;
   int result;
+  /* Decoded response sampled after the terminal event at ~0/100/300/500 us,
+   * to measure when the HC15xx delivers the response registers (run 300
+   * read every response one command late ~30 us after DONE: the delivery
+   * window can lag the terminal event by a full 48-bit response).  If the
+   * value never changes from the pre-delivery residue, the registers are
+   * latched at the next launch instead and the production driver needs the
+   * deferred read. */
+  uint32_t resp_sweep[4];
 };
 
 static unsigned int g_probe_wedge_dumps;
@@ -895,6 +903,7 @@ static void sf2000_sdio_probe_wait(struct sf2000_sdio_probe_result *out,
   if (result == 0)
     {
       unsigned int settle;
+      unsigned int sweep;
 
       if ((command & 1u) != 0u)
         {
@@ -907,14 +916,25 @@ static void sf2000_sdio_probe_wait(struct sf2000_sdio_probe_result *out,
           if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
             result = -ETIMEDOUT;
         }
-      /* Mirror the production response-arrival settle so the probe reads
-       * responses with the same timing as the fixed driver (run 300 read
-       * every response one command late ~30 us after DONE).  The settle
-       * applies to every no-data completion here, including the
-       * response-less CMD0 (harmless, slightly slower) and the 136-bit R2
-       * responses of CMD2/CMD9. */
+      /* Mirror the production response-arrival settle (run 300 read every
+       * response one command late ~30 us after DONE) while sampling the
+       * decoded response at ~0/100/300/500 us so the delivery window can
+       * be measured on silicon.  Applies to every no-data completion,
+       * including the response-less CMD0 (harmless, slightly slower) and
+       * the 136-bit R2 responses of CMD2/CMD9. */
       if (result == 0 && (command_control & 0x08u) == 0u)
-        up_udelay(SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US);
+        {
+          out->resp_sweep[0] = (uint32_t)SF2000_REG32(SF2000_SDIO_BASE + 0x14u) << 24 |
+                               (uint32_t)SF2000_REG32(SF2000_SDIO_BASE + 0x10u) >> 8;
+          up_udelay(100u);
+          for (sweep = 1u; sweep < 4u; sweep++)
+            {
+              up_udelay(200u);
+              out->resp_sweep[sweep] =
+                (uint32_t)SF2000_REG32(SF2000_SDIO_BASE + 0x14u) << 24 |
+                (uint32_t)SF2000_REG32(SF2000_SDIO_BASE + 0x10u) >> 8;
+            }
+        }
     }
   out->irq = irq;
   out->status = status;
@@ -1042,7 +1062,10 @@ static int sf2000_sdio_probe_run_cell(unsigned int cell_index)
                (cell->pace_us <= 20u ? 3u : 4u)));
 
   sf2000_watchdog_storage_begin(cell_index);
-  sf2000_sdio_native_host_reset(SF2000_SDIO_NATIVE_HOST_RESET_US);
+  /* Run 301 showed a per-cell host reset leaves the engine dead (every
+   * subsequent command returned the 0x900 response-register residue), so
+   * cells share the controller session prepared once in probe_run().  Only
+   * the card is returned to idle below. */
   sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
   sf2000_sdio_native_set_bus(1u);
   if (cell->force_clock != 0u)
@@ -1105,6 +1128,17 @@ static int sf2000_sdio_probe_run_cell(unsigned int cell_index)
                        ((uint32_t)res.irq << 24) |
                        ((uint32_t)res.status << 16) |
                        ((res.wait_us / 1000u) & 0xffffu));
+  if (r41 == 0 || r41 == -ETIMEDOUT)
+    {
+      sf2000_retained_mark("sdio-probe-sweep0", SF2000_RETAINED_KIND_BOOT,
+                           res.resp_sweep[0]);
+      sf2000_retained_mark("sdio-probe-sweep1", SF2000_RETAINED_KIND_BOOT,
+                           res.resp_sweep[1]);
+      sf2000_retained_mark("sdio-probe-sweep2", SF2000_RETAINED_KIND_BOOT,
+                           res.resp_sweep[2]);
+      sf2000_retained_mark("sdio-probe-sweep3", SF2000_RETAINED_KIND_BOOT,
+                           res.resp_sweep[3]);
+    }
   if (r0 == 0 && r8 == 0 && r41 != 0 &&
       g_probe_wedge_dumps < SF2000_SDIO_PROBE_REGISTER_DUMPS)
     {
