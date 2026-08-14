@@ -124,6 +124,7 @@ struct sf2000_sdio_native_state
   uint8_t bus_width;
   uint16_t rca;
   uint16_t divider;
+  uint32_t actual_clock;
 };
 
 static struct sf2000_sdio_native_state g_sf2000_sdio_native;
@@ -283,6 +284,7 @@ static void sf2000_sdio_native_set_clock(uint32_t requested)
    * whatever mode the reset or the stock ROM left behind. */
   SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
   g_sf2000_sdio_native.divider = (uint16_t)divider;
+  g_sf2000_sdio_native.actual_clock = actual;
   sf2000_sdio_native_mark("native-sdio-clock", actual);
   if (g_sf2000_sdio_native_commands < 24u)
     sf2000_sdio_native_mark("native-sdio-timing",
@@ -523,11 +525,40 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
        * settle applies only to no-data response commands; no-data commands
        * without a response keep the short engine settle.  The settle also
        * keeps the next launch from racing the response drain (the run
-       * 296-301 wedge signature). */
+       * 296-301 wedge signature).
+       *
+       * The settle is scaled by the current bus clock: the response window
+       * is one 48-bit response plus card turnaround, which is proportional
+       * to 1/f.  At the 400 kHz identification rate the window is ~120 us
+       * and the full 500 us budget applies (unchanged from the calibrated
+       * run 302 behavior).  After identification the bus runs at up to
+       * 25 MHz where the same window is ~2 us, so a fixed 500 us per CMD12
+       * (every multi-block read) and per post-init response command would
+       * tax each transfer by half a millisecond for no timing benefit.
+       * Scale linearly with the clock ratio and clamp to the short engine
+       * settle so a fully drained engine is still held out of the next
+       * launch, exactly as the fixed budget did at identification speed. */
       if (result == 0 && (command_control & 0x08u) == 0u)
         {
+          unsigned int settle_us;
+
           if (response != SF2000_SDIO_NATIVE_NO_RESPONSE)
-            up_udelay(SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US);
+            {
+              uint32_t actual = g_sf2000_sdio_native.actual_clock;
+
+              settle_us = SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US;
+              if (actual >= SF2000_SDIO_NATIVE_INIT_CLOCK)
+                {
+                  uint32_t scaled = (uint32_t)
+                    (((uint64_t)SF2000_SDIO_NATIVE_RESPONSE_SETTLE_US *
+                      SF2000_SDIO_NATIVE_INIT_CLOCK) / actual);
+
+                  if (scaled < SF2000_SDIO_NATIVE_ENGINE_SETTLE_US)
+                    scaled = SF2000_SDIO_NATIVE_ENGINE_SETTLE_US;
+                  settle_us = scaled;
+                }
+              up_udelay(settle_us);
+            }
           else
             up_udelay(SF2000_SDIO_NATIVE_ENGINE_SETTLE_US);
         }
@@ -1639,7 +1670,24 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   if (result == 0)
     {
       response = sf2000_sdio_native_short_response(NULL, NULL);
-      (void)response;
+      /* Validate the R1 status field of the data command the way the Linux
+       * mmc core does (mmc_check_result, R1_STATUS mask 0xfff9c000): a card
+       * can answer a block read with a genuine error (out of range,
+       * address error, block length, CRC, ECC, illegal command) even when
+       * the controller's DMA engine raises DONE.  Relying on the DMA error
+       * bit alone would let such a card feed a garbage sector into the
+       * filesystem validator.  The error mask excludes the current-state
+       * and APP_CMD bits so a healthy card mid-transfer is never rejected.
+       * A flagged error fails the transfer here and the caller's retry path
+       * re-identifies the card before retrying the sector. */
+      if ((response & 0xfff9c000u) != 0u)
+        {
+          sf2000_sdio_native_mark("native-sdio-r1-error",
+                                  response & 0xfff9c000u);
+          result = -EIO;
+        }
+      if (result == 0)
+        {
       /* up_invalidate_dcache is a no-op on this target, but the DMA wrote
        * fresh card data to `start` through the bus; the CPU must not see
        * stale cached lines.  asm volatile keeps the sweep in the binary. */
@@ -1662,6 +1710,7 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
           : "r"(end)
           : "$8", "memory");
       }
+        }
     }
   if (result == 0 && count > 1u)
     result = sf2000_sdio_native_command(
