@@ -170,9 +170,18 @@ static void sf2000_sdio_native_recover_controller(void)
     (uint8_t)g_sf2000_sdio_native.divider;
   SF2000_REG8(SF2000_SDIO_CLKDIV_HI) =
     (uint8_t)(g_sf2000_sdio_native.divider >> 8);
+  /* The Linux hc15 host restores the bus byte after a host reset, then
+   * explicitly clears the force-clock bit (BUS bit 0) and zeroes the timing
+   * register (hc15_recover_controller).  A stale timing mode or clock-force
+   * bit left in the controller can stop the engine from clocking subsequent
+   * no-data commands, which is the run 291-296 wedge signature (CMD55/ACMD41
+   * start bit latched after a clean CMD8).  Match the Linux contract. */
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
     (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) |
     (g_sf2000_sdio_native.bus_width == 4u ? 0x08u : 0x04u);
+  SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
+    SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & ~0x01u;
+  SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0x40u;
   sf2000_sdio_native_io_barrier();
   if (trace)
@@ -230,8 +239,16 @@ static void sf2000_sdio_native_set_clock(uint32_t requested)
 
   SF2000_REG8(SF2000_SDIO_BASE + 0x03u) = (uint8_t)divider;
   SF2000_REG8(SF2000_SDIO_CLKDIV_HI) = (uint8_t)(divider >> 8);
+  /* The Linux hc15 host programs the SD bus timing mode alongside the
+   * divider (hc15_set_ios writes TIMING 0x50 = 0 before any command).  The
+   * bootloader native path previously never touched 0x50, so it ran with
+   * whatever mode the reset or the stock ROM left behind. */
+  SF2000_REG8(SF2000_SDIO_TIMING) = 0u;
   g_sf2000_sdio_native.divider = (uint16_t)divider;
   sf2000_sdio_native_mark("native-sdio-clock", actual);
+  if (g_sf2000_sdio_native_commands < 24u)
+    sf2000_sdio_native_mark("native-sdio-timing",
+                            SF2000_REG8(SF2000_SDIO_TIMING));
 }
 
 static void sf2000_sdio_native_set_bus(unsigned int width)
@@ -410,6 +427,33 @@ static int sf2000_sdio_native_wait(uint8_t opcode, uint8_t command_control,
    * mixed-register value can rewrite DMA control/start bits (0x21) while the
    * caller is still consuming the result. */
   SF2000_REG8(SF2000_SDIO_DMA_CTRL) = irq & 0xc0u;
+  /* A command accepted by the engine can still leave CMDCTL bit 0 latched
+   * for a short window after the terminal event: the HC15xx clears the start
+   * bit only when the engine reaches its fully-idle state.  Run 296 captured
+   * this on the device (CMD8 completed with DONE while cmdctl still read
+   * 0x43) and the very next CMD55 then wedged with the start bit latched for
+   * the full 200 ms budget.  Linux's mmc core naturally spaces requests far
+   * enough apart that the engine is idle before the next launch; a native
+   * launch a few microseconds after DONE races the clear.  Wait a bounded
+   * window here; if the engine never settles, report a timeout so the caller
+   * recovers the host before reprogramming. */
+  if (result == 0 && (command & 1u) != 0u)
+    {
+      unsigned int settle;
+
+      for (settle = 0u; settle < 100u; settle++)
+        {
+          if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) == 0u)
+            break;
+          up_udelay(10u);
+        }
+      if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+        {
+          sf2000_sdio_native_mark("native-sdio-start-stuck",
+                                  (uint32_t)opcode);
+          result = -ETIMEDOUT;
+        }
+    }
   data_done = (command_control & 0x08u) != 0u &&
               (irq & SF2000_SDIO_NATIVE_DMA_DONE) != 0u &&
               (irq & SF2000_SDIO_NATIVE_DMA_ERROR) == 0u;
@@ -545,7 +589,12 @@ static int sf2000_sdio_native_command(
       sf2000_sdio_native_mark("native-sdio-arg", argument);
     }
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
-  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
+  /* The vendor host and the Linux hc15 driver raise the start bit with a
+   * read-modify-write (hc_mmc_host_hw_start_cmd / hc15_start_command) so
+   * the engine's own CMDCTL state is never clobbered by a blind write.
+   * The latched-start recovery above keeps bit 0 clear before this runs. */
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) =
+    (uint8_t)(SF2000_REG8(SF2000_SDIO_RESP_CTRL) | 1u);
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control, response,
                                    NULL, NULL);
@@ -612,6 +661,15 @@ static int sf2000_sdio_native_card_init(void)
    * exchange.  Run 272 showed that a 5 us host reset followed immediately by
    * CMD0 could leave CMD41 and then CMD55 timing out on every UI retry. */
   up_udelay(SF2000_SDIO_NATIVE_INIT_SETTLE_US);
+  /* Record what the controller came up with before the first command so a
+   * physical failure can be matched against the Linux hc15 contract (which
+   * programs TIMING 0x50 = 0 and clears the BUS force-clock bit). */
+  sf2000_sdio_native_mark("native-sdio-timing-reset",
+                          SF2000_REG8(SF2000_SDIO_TIMING));
+  sf2000_sdio_native_mark("native-sdio-bus-reset",
+                          SF2000_REG8(SF2000_SDIO_BUS_WIDTH));
+  sf2000_sdio_native_mark("native-sdio-cmdidx-reset",
+                          SF2000_REG8(SF2000_SDIO_COMMAND));
   result = sf2000_sdio_native_command(
     0u, 0u, SF2000_SDIO_NATIVE_BC,
     SF2000_SDIO_NATIVE_NO_RESPONSE, 0, NULL);
@@ -801,6 +859,11 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
    * descriptor has been programmed; retaining that boundary avoids carrying a
    * previous transfer's completion into the new data phase. */
   sf2000_sdio_native_clear_pending();
+  /* Mirror the identification path: a previous transfer or command that left
+   * the start bit latched must be recovered before the RMW start write below
+   * can raise a fresh edge. */
+  if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+    sf2000_sdio_native_recover_controller();
   up_flush_dcache(start, start + length);
   SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) = SF2000_SDIO_NATIVE_SECTOR;
   SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) = (uint8_t)(count - 1u);
@@ -812,7 +875,9 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
   SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
   SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
-  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control | 1u;
+  /* Read-modify-write the start bit, matching hc_mmc_host_hw_start_cmd. */
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) =
+    (uint8_t)(SF2000_REG8(SF2000_SDIO_RESP_CTRL) | 1u);
   sf2000_sdio_native_io_barrier();
   result = sf2000_sdio_native_wait(opcode, command_control,
                                    SF2000_SDIO_NATIVE_R1, NULL, &status);
