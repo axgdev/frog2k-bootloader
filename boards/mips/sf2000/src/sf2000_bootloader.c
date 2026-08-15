@@ -23,6 +23,11 @@
 #define SF2000_BOOT_OPTION_CAP 64u
 #define SF2000_BOOT_CONFIG_MAX 4096u
 #define SF2000_BOOT_OPTION_TEXT_MAX 255u
+/* boot.cfg delay values: -1 (stored as SF2000_BOOT_DELAY_WAIT_FOREVER)
+ * waits for input forever, 0 boots the default entry immediately, and
+ * 1..SF2000_BOOT_DELAY_MAX count down seconds. */
+#define SF2000_BOOT_DELAY_WAIT_FOREVER 0xffffffffu
+#define SF2000_BOOT_DELAY_MAX 3600u
 /* The bootloader owns a dedicated working area on the card: everything it
  * persists (boot.cfg, the retained bootlog.txt the ROM loader recovers)
  * lives under system/bootloader/.  bisrv.asd must stay in bios/ because
@@ -153,6 +158,7 @@ struct sf2000_boot_option
   char text[SF2000_BOOT_OPTION_TEXT_MAX + 1u];
   char path[SF2000_BOOT_PATH_MAX];
   uint8_t explore;
+  uint8_t delay_edit;
   uint8_t shutdown;
 };
 
@@ -483,7 +489,10 @@ static void sf2000_boot_draw_countdown(
   snprintf(message, sizeof(message), "Booting %.78s", option);
   sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 70u, message, text,
                                          background, 294u, 1u, 1u);
-  snprintf(message, sizeof(message), "in %u seconds", seconds);
+  if (seconds == SF2000_BOOT_DELAY_WAIT_FOREVER)
+    snprintf(message, sizeof(message), "waiting for input");
+  else
+    snprintf(message, sizeof(message), "in %u seconds", seconds);
   sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 86u, message, text,
                                          background, 294u, 1u, 1u);
   sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
@@ -1239,17 +1248,32 @@ static int sf2000_boot_config_add(const char *line)
   return 0;
 }
 
-/* The option menu always shows two built-in entries that are never written
- * back to boot.cfg: the explorer sentinel (returns to the file browser) and
- * the power-off sentinel (flushes the card and parks the device so it can be
- * removed safely).  ensure_sentinels is idempotent so it can be called both
- * after a config load and when the menu is entered without any config at
- * all.  The power-off entry is pinned last so it can never be the default
- * auto-boot target. */
+/* The label of the built-in menu-delay editor, kept current with the
+ * configured countdown. */
+static void sf2000_boot_delay_text(struct sf2000_boot_option *option)
+{
+  if (g_boot_config_delay == SF2000_BOOT_DELAY_WAIT_FOREVER)
+    snprintf(option->text, sizeof(option->text), "Menu delay: infinite");
+  else if (g_boot_config_delay == 0u)
+    snprintf(option->text, sizeof(option->text), "Menu delay: instant");
+  else
+    snprintf(option->text, sizeof(option->text), "Menu delay: %us",
+             g_boot_config_delay);
+}
+
+/* The option menu always shows three built-in entries that are never
+ * written back to boot.cfg: the explorer sentinel (returns to the file
+ * browser), the menu-delay editor (adjusted with the d-pad LEFT/RIGHT), and
+ * the power-off sentinel (flushes the card and parks the device so it can
+ * be removed safely).  ensure_sentinels is idempotent so it can be called
+ * both after a config load and when the menu is entered without any config
+ * at all.  The power-off entry is pinned last so it can never be the
+ * default auto-boot target. */
 static int sf2000_boot_menu_ensure_sentinels(void)
 {
   size_t i;
   int have_explore = 0;
+  int have_delay_edit = 0;
   int have_shutdown = 0;
 
   for (i = 0u; i < g_boot_option_count; i++)
@@ -1257,6 +1281,10 @@ static int sf2000_boot_menu_ensure_sentinels(void)
       if (g_boot_options[i].explore)
         {
           have_explore = 1;
+        }
+      if (g_boot_options[i].delay_edit)
+        {
+          have_delay_edit = 1;
         }
       if (g_boot_options[i].shutdown)
         {
@@ -1270,6 +1298,18 @@ static int sf2000_boot_menu_ensure_sentinels(void)
         {
           return -1;
         }
+    }
+  /* The menu-delay editor sits between the explore and power-off
+   * sentinels.  It is never persisted and cannot be moved or removed. */
+  if (!have_delay_edit &&
+      g_boot_option_count < sizeof(g_boot_options) / sizeof(g_boot_options[0]))
+    {
+      struct sf2000_boot_option *option = &g_boot_options[g_boot_option_count];
+
+      memset(option, 0, sizeof(*option));
+      option->delay_edit = 1u;
+      sf2000_boot_delay_text(option);
+      g_boot_option_count++;
     }
   if (!have_shutdown &&
       g_boot_option_count < sizeof(g_boot_options) / sizeof(g_boot_options[0]))
@@ -1423,9 +1463,18 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
           unsigned long parsed;
 
           /* Both the bare-number legacy form and the self-documenting
-           * delay=NNN form are accepted. */
+           * delay=NNN form are accepted; -1 means wait for input forever
+           * and 0 boots the default entry immediately. */
           if (strncmp(trimmed, "delay=", 6u) == 0)
             number = trimmed + 6u;
+          if (number[0] == '-' && number[1] == '1' && number[2] == '\0')
+            {
+              if (delay_seconds != NULL)
+                *delay_seconds = SF2000_BOOT_DELAY_WAIT_FOREVER;
+              g_boot_config_delay = SF2000_BOOT_DELAY_WAIT_FOREVER;
+              have_delay = 1;
+              continue;
+            }
           if (number[0] < '0' || number[0] > '9')
             {
               sf2000_retained_mark("bootloader-config-invalid",
@@ -1436,7 +1485,7 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
 
           end_number = sf2000_boot_trim(end_number);
           if (end_number == number || *end_number != '\0' ||
-              parsed > 3600ul)
+              parsed > SF2000_BOOT_DELAY_MAX)
             {
               sf2000_retained_mark("bootloader-config-invalid",
                                    SF2000_RETAINED_KIND_BOOT, 1u);
@@ -1473,14 +1522,15 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
                        delay_seconds != NULL ? *delay_seconds : 0u);
   {
     /* Count the entries that are part of the persisted config: only the
-     * real boot-list entries.  The explore and power-off sentinels are
-     * menu-only and never written to boot.cfg. */
+     * real boot-list entries.  The explore, delay-edit and power-off
+     * entries are menu-only and never written to boot.cfg. */
     size_t real_options = 0u;
     size_t entry;
 
     for (entry = 0u; entry < g_boot_option_count; entry++)
       {
         if (!g_boot_options[entry].explore &&
+            !g_boot_options[entry].delay_edit &&
             !g_boot_options[entry].shutdown)
           {
             real_options++;
@@ -1511,7 +1561,8 @@ static int sf2000_boot_config_save(void)
     "# sf2000_bootloader configuration\n"
     "# --------------------------------\n"
     "# delay=: seconds to wait on the menu before the first boot-list\n"
-    "#         entry starts automatically (0 = wait for input forever).\n"
+    "#         entry starts automatically (0 = boot it instantly,\n"
+    "#         -1 = wait for input forever).\n"
     "# sort=:  file browser order: dirs (folders first), name\n"
     "#         (alphabetical) or none (directory order).\n"
     "# Remaining lines: the boot list, one file path per line, relative\n"
@@ -1527,9 +1578,18 @@ static int sf2000_boot_config_save(void)
     return -2;
   memcpy(g_boot_config_data, header, sizeof(header) - 1u);
   offset = sizeof(header) - 1u;
-  offset += (size_t)snprintf(g_boot_config_data + offset,
-                             sizeof(g_boot_config_data) - offset,
-                             "delay=%u\n", g_boot_config_delay);
+  if (g_boot_config_delay == SF2000_BOOT_DELAY_WAIT_FOREVER)
+    {
+      offset += (size_t)snprintf(g_boot_config_data + offset,
+                                 sizeof(g_boot_config_data) - offset,
+                                 "delay=-1\n");
+    }
+  else
+    {
+      offset += (size_t)snprintf(g_boot_config_data + offset,
+                                 sizeof(g_boot_config_data) - offset,
+                                 "delay=%u\n", g_boot_config_delay);
+    }
   if (offset >= sizeof(g_boot_config_data))
     return -2;
   if (g_boot_sort_mode < SF2000_BOOT_SORT_COUNT)
@@ -1543,9 +1603,10 @@ static int sf2000_boot_config_save(void)
     {
       size_t line_length;
 
-      /* The explore and power-off sentinels are menu-only entries and
+      /* The explore, delay-edit and power-off entries are menu-only and
        * never reach the persisted file. */
-      if (g_boot_options[i].explore || g_boot_options[i].shutdown)
+      if (g_boot_options[i].explore || g_boot_options[i].delay_edit ||
+          g_boot_options[i].shutdown)
         {
           continue;
         }
@@ -1635,11 +1696,11 @@ static int sf2000_boot_relative_name(const char *name, char *destination,
  * shape; sf2000_boot_option_path() maps it back to a full path on load.
  * Returns 0 when added, 1 when already present, -1 when the list is full.
  *
- * Note: the power-off sentinel is appended after the explore sentinel at
- * config load, so an in-session add lands after it (the sentinels are not
- * re-pinned until the next boot re-runs config_finish).  This is harmless
- * and self-corrects on reload; do not "fix" it without re-validating the
- * qemu-mkdir-write-smoke navigation. */
+ * Note: the delay-edit and power-off sentinels are appended after the
+ * explore sentinel at config load, so an in-session add lands after them
+ * (the sentinels are not re-pinned until the next boot re-runs
+ * config_finish).  This is harmless and self-corrects on reload; do not
+ * "fix" it without re-validating the qemu-mkdir-write-smoke navigation. */
 static int sf2000_boot_add_to_options(const char *name)
 {
   char relative[SF2000_BOOT_PATH_MAX];
@@ -1682,7 +1743,7 @@ static int sf2000_boot_option_move(size_t *selected, int direction)
   size_t index = *selected;
 
   if (index >= g_boot_option_count || g_boot_options[index].explore ||
-      g_boot_options[index].shutdown)
+      g_boot_options[index].delay_edit || g_boot_options[index].shutdown)
     return -1;
   if (direction < 0)
     {
@@ -1700,6 +1761,7 @@ static int sf2000_boot_option_move(size_t *selected, int direction)
     {
       if (index + 1u >= g_boot_option_count ||
           g_boot_options[index + 1u].explore ||
+          g_boot_options[index + 1u].delay_edit ||
           g_boot_options[index + 1u].shutdown)
         return -1;
       {
@@ -1713,13 +1775,14 @@ static int sf2000_boot_option_move(size_t *selected, int direction)
   return 0;
 }
 
-/* Remove a boot-list entry (never the explore sentinel). */
+/* Remove a boot-list entry (never a menu-only sentinel). */
 static int sf2000_boot_option_remove(size_t selected)
 {
   size_t i;
 
   if (selected >= g_boot_option_count ||
       g_boot_options[selected].explore ||
+      g_boot_options[selected].delay_edit ||
       g_boot_options[selected].shutdown)
     return -1;
   for (i = selected + 1u; i < g_boot_option_count; i++)
@@ -2460,6 +2523,46 @@ static int sf2000_boot_countdown(struct sf2000_nuttx_frontend *frontend,
   sf2000_retained_mark("bootloader-countdown-start",
                        SF2000_RETAINED_KIND_BOOT, delay_seconds);
 
+  if (delay_seconds == 0u)
+    {
+      /* delay=0: boot the default immediately.  A button already held at
+       * this point (e.g. while powering on) is the escape hatch that
+       * cancels the automatic boot and opens the menu instead, so a
+       * hands-free boot loop always has a way out. */
+      sf2000_input_poll(input);
+      current = sf2000_input_buttons(input);
+      if (current != 0u)
+        {
+          sf2000_retained_mark("bootloader-config-interrupted",
+                               SF2000_RETAINED_KIND_BOOT, current);
+          return 1;
+        }
+      return 0;
+    }
+  if (delay_seconds == SF2000_BOOT_DELAY_WAIT_FOREVER)
+    {
+      /* delay=-1: wait for input forever, redrawing the waiting screen
+       * each second. */
+      for (;;)
+        {
+          sf2000_boot_draw_countdown(frontend, SF2000_BOOT_DELAY_WAIT_FOREVER,
+                                     option);
+          for (tick = 0u;
+               tick < 1000u / SF2000_BOOT_INPUT_INTERVAL_MS; tick++)
+            {
+              sf2000_watchdog_pet();
+              sf2000_input_poll(input);
+              current = sf2000_input_buttons(input);
+              if (current != 0u)
+                {
+                  sf2000_retained_mark("bootloader-config-interrupted",
+                                       SF2000_RETAINED_KIND_BOOT, current);
+                  return 1;
+                }
+              up_mdelay(SF2000_BOOT_INPUT_INTERVAL_MS);
+            }
+        }
+    }
   for (seconds = delay_seconds; seconds != 0u; seconds--)
     {
       sf2000_boot_draw_countdown(frontend, seconds, option);
@@ -2548,6 +2651,45 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
                      selected + visible : g_boot_option_count - 1u;
           redraw = 1;
         }
+      /* Menu-delay editor: while the "Menu delay:" entry is selected, the
+       * d-pad LEFT/RIGHT steps the countdown (infinite -1, then 0..3600
+       * seconds) and persists it to boot.cfg immediately. */
+      if ((pressed & (SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_LEFT) |
+                      SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_RIGHT))) != 0u &&
+          selected < g_boot_option_count &&
+          g_boot_options[selected].delay_edit)
+        {
+          int save_result;
+          int changed = 0;
+
+          if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_LEFT)) != 0u)
+            {
+              if (g_boot_config_delay == SF2000_BOOT_DELAY_WAIT_FOREVER)
+                g_boot_config_delay = SF2000_BOOT_DELAY_MAX;
+              else if (g_boot_config_delay == 0u)
+                g_boot_config_delay = SF2000_BOOT_DELAY_WAIT_FOREVER;
+              else
+                g_boot_config_delay--;
+              changed = 1;
+            }
+          if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_RIGHT)) != 0u)
+            {
+              if (g_boot_config_delay == SF2000_BOOT_DELAY_WAIT_FOREVER)
+                g_boot_config_delay = 0u;
+              else if (g_boot_config_delay == SF2000_BOOT_DELAY_MAX)
+                g_boot_config_delay = SF2000_BOOT_DELAY_WAIT_FOREVER;
+              else
+                g_boot_config_delay++;
+              changed = 1;
+            }
+          if (changed != 0)
+            {
+              sf2000_boot_delay_text(&g_boot_options[selected]);
+              save_result = sf2000_boot_config_save();
+              sf2000_boot_config_save_status(save_result, "Delay saved");
+              redraw = 1;
+            }
+        }
       /* Boot-list editing: X moves the selected entry up, Y moves it down,
        * SELECT removes it.  Every change is persisted to boot.cfg
        * immediately so a power loss cannot lose the edited boot order. */
@@ -2624,6 +2766,11 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
               sf2000_retained_mark("bootloader-config-explore",
                                    SF2000_RETAINED_KIND_BOOT, 2u);
               return 1;
+            }
+          else if (option->delay_edit)
+            {
+              strcpy(g_boot_status, "Use LEFT/RIGHT to change the delay");
+              redraw = 1;
             }
           else
             {
@@ -2716,7 +2863,15 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
    * so the FAT dirty flag a previous OS left is cleared: a card pulled
    * while the menu is showing, or after the power-off entry, must come up
    * clean under a host fsck. */
-  (void)sf2000_storage_sync();
+  {
+    int boot_sync = sf2000_storage_sync();
+
+    /* On-device diagnostic: 1 means the flush (and any FAT dirty-flag
+     * clear) succeeded; 0 means it failed, which would explain a card
+     * that still looks dirty to a host fsck. */
+    sf2000_retained_mark("bootloader-boot-sync", SF2000_RETAINED_KIND_BOOT,
+                         boot_sync == 0 ? 1u : 0u);
+  }
   if (have_config)
     {
       int default_looks_like_os = 0;

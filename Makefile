@@ -116,6 +116,7 @@ QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 	qemu-stock-chain-malformed-cmd8-smoke \
 	qemu-stock-chain-no-r3-done-smoke \
 	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
+	qemu-boot-delay-smoke \
 	qemu-linux-handoff-smoke qemu-unifrog-handoff-smoke \
 	qemu-unifrog-asd-handoff-smoke qemu-unifrog-bin-handoff-smoke \
 	qemu-mkdir-write-smoke clean
@@ -630,6 +631,61 @@ qemu-boot-config-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.console
 
+# The boot.cfg delay semantics: delay=-1 waits for input forever, delay=0
+# boots the default image immediately without any countdown, and 1..3600
+# counts down.  The first boot proves -1 never auto-boots and a button
+# press opens the menu; the second proves 0 boots instantly.
+qemu-boot-delay-smoke: FORCE
+	@test -x "$(QEMU_MKSD)" || \
+		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
+	$(MAKE) asd
+	@mkdir -p $(BUILD_DIR)/qemu
+	# delay=-1: no automatic boot while waiting, and a key opens the menu.
+	$(QEMU_MKSD) $(ASD_IMAGE) $(BUILD_DIR)/qemu/delay-wait.sd.img fat32
+	mcopy -i '$(BUILD_DIR)/qemu/delay-wait.sd.img@@1048576' \
+		testdata/qemu-infinite-boot.cfg ::bios/boot.cfg
+	mcopy -i '$(BUILD_DIR)/qemu/delay-wait.sd.img@@1048576' $(ASD_IMAGE) \
+		::nuttx.asd
+	(sleep 6; printf 'sendkey x 100\n'; sleep 2; printf 'quit\n') | \
+		timeout 20s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/delay-wait.sd.img,format=raw \
+		-display none -serial none -monitor stdio -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-boot-delay-wait.log \
+		>$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.console 2>&1 || \
+		test $$? -eq 124
+	grep -q 'sf2000: loaded' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.console
+	grep -q 'value=0xffffffff name=bootloader-config-delay' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.log
+	grep -q 'name=bootloader-config-interrupted' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.log
+	! grep -q 'name=bootloader-asd-direct' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.log
+	# delay=0: the default image boots immediately, no countdown interrupt.
+	$(QEMU_MKSD) $(ASD_IMAGE) $(BUILD_DIR)/qemu/delay-zero.sd.img fat32
+	mcopy -i '$(BUILD_DIR)/qemu/delay-zero.sd.img@@1048576' \
+		testdata/qemu-instant-boot.cfg ::bios/boot.cfg
+	mcopy -i '$(BUILD_DIR)/qemu/delay-zero.sd.img@@1048576' $(ASD_IMAGE) \
+		::nuttx.asd
+	(sleep 8; printf 'quit\n') | \
+		timeout 25s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/delay-zero.sd.img,format=raw \
+		-display none -serial none -monitor stdio -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log \
+		>$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.console 2>&1 || \
+		test $$? -eq 124
+	grep -q 'sf2000: loaded' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.console
+	grep -q 'value=0x00000000 name=bootloader-countdown-start' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
+	grep -q 'name=bootloader-asd-direct' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
+	! grep -q 'name=bootloader-config-interrupted' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
+	! grep -Eq 'unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.log \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
+
 # The mkdir/write regression (runs 332/333): a FAT32 card with 32KB clusters
 # (like the user's 64GB card), NO system/ directory, and stale 0xA5 data in
 # its free clusters.  Boot 1 must create system/bootloader and write
@@ -701,6 +757,8 @@ qemu-mkdir-write-smoke: FORCE
 		printf 'sendkey z 100\n'; sleep 1; \
 		printf 'sendkey down 100\n'; sleep 1; \
 		printf 'sendkey down 100\n'; sleep 1; \
+		printf 'sendkey right 100\n'; sleep 1; \
+		printf 'sendkey down 100\n'; sleep 1; \
 		printf 'sendkey x 100\n'; sleep 2; printf 'quit\n') | \
 		timeout 30s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/mkdir-write.sd.img,format=raw \
@@ -716,20 +774,22 @@ qemu-mkdir-write-smoke: FORCE
 	! grep -q 'name=nuttx-storage-mkdir-ok' \
 		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
 	# Power-off entry: B at the card root returns to the boot options menu.
-	# The menu is [DD, explore, power off, LOG.TXT] (the power-off sentinel
-	# is appended at config load, before the explorer adds LOG.TXT), so
-	# DOWN x2 reaches it and A flushes the card and parks the device.  The
-	# marker value is the storage sync result (1 = flushed clean) and is
-	# the last event before the idle loop, so it cannot be evicted from the
-	# retained ring.
+	# The menu is [DD, explore, delay, power off, LOG.TXT] (the sentinels
+	# are appended at config load, before the explorer adds LOG.TXT).
+	# DOWN x2 reaches the Menu delay entry, RIGHT bumps the countdown from
+	# 60 to 61 (persisted), DOWN reaches power off, and A flushes the card
+	# and parks the device.  The marker value is the storage sync result
+	# (1 = flushed clean) and is the last event before the idle loop, so
+	# it cannot be evicted from the retained ring.
 	grep -q 'value=0x00000001 name=bootloader-poweroff' \
 		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
 	# boot.cfg must be persisted in the self-documenting format without the
-	# menu-only explore sentinel, and the delay must use the delay= form.
+	# menu-only explore sentinel, and the delay edit must have persisted
+	# delay=61.
 	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' -o \
 		::system/bootloader/boot.cfg \
 		$(BUILD_DIR)/qemu/boot-cfg-saved.txt
-	grep -q '^delay=60$$' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
+	grep -q '^delay=61$$' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
 	grep -q 'Double Dragon (USA).bin' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
 	grep -q 'LOG.TXT' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
 	! grep -qi 'explore' $(BUILD_DIR)/qemu/boot-cfg-saved.txt

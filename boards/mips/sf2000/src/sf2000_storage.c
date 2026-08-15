@@ -3160,6 +3160,13 @@ int sf2000_storage_sync(void)
       {
         return 0;
       }
+    /* On-device diagnostic: the byte 0x41 value seen here is what a host
+     * fsck would report as "dirty" (bit 0).  0x01 means a previous OS or
+     * host left the flag set and this flush is about to clear it; 0x00
+     * means the card was already clean.  The marker lets a log prove
+     * whether the clear ran and what it found. */
+    sf2000_retained_mark("nuttx-storage-dirty-byte",
+                         SF2000_RETAINED_KIND_BOOT, sync_scratch[65u]);
     if ((sync_scratch[65u] & 0x81u) != 0u)
       {
         sync_scratch[65u] &= (sf2000_u8)~0x81u;
@@ -3868,6 +3875,24 @@ int sf2000_storage_list_directory(const char *path,
       }
     result = sf2000_storage_list_directory_entries(
       fs, directory, root_directory, entries, capacity, count);
+    if (result == 0 && *count == 0u)
+      {
+        /* A zero-entry listing of a directory that resolved to a valid
+         * cluster is normally a stale controller/sector-cache read (the
+         * first directory sector came back as an all-zero end marker) -
+         * the same transient class the FAT walk already defends against
+         * with a fresh retry.  This shows up on hardware as the explorer
+         * flashing "directory empty" once when re-entering a parent
+         * directory after visiting a child, then listing correctly on the
+         * next attempt.  Drop every cached sector and re-list once from
+         * the media; a genuinely empty directory costs one extra bounded
+         * scan. */
+        sf2000_storage_cache_reset();
+        sf2000_retained_mark("nuttx-storage-relist",
+                             SF2000_RETAINED_KIND_BOOT, 1u);
+        result = sf2000_storage_list_directory_entries(
+          fs, directory, root_directory, entries, capacity, count);
+      }
 #ifdef SF2000_NUTTX_STORAGE_TEST
     if (result == 0 && strcmp(path, SF2000_STORAGE_ROOT) == 0)
       {

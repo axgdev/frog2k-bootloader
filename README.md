@@ -33,12 +33,14 @@ path.
 
 `system/bootloader/boot.cfg` is generated with a safe default (`0` only) and
 is self-documenting: comment lines start with `#`, the first value is the
-countdown in seconds (0--3600) spelled `delay=NNN` (a bare number is still
+countdown spelled `delay=NNN` where `-1` waits for input forever, `0` boots
+the default entry instantly (hold a button while powering on to cancel and
+open the menu), and `1`--`3600` count down seconds (a bare number is still
 accepted for compatibility), `sort=` selects the file-browser order
 (`dirs`, `name` or `none`), and every following non-empty line is a
-boot-list entry interpreted relative to the SD-card root. The `explore` and
-power-off menu entries are added in memory automatically and must not be
-listed in the file. A fully-qualified `/media/mmcblk0/...`,
+boot-list entry interpreted relative to the SD-card root. The `explore`,
+`Menu delay:` and power-off menu entries are added in memory automatically
+and must not be listed in the file. A fully-qualified `/media/mmcblk0/...`,
 `/media/mmcblk0p1/...`, `/media/mmcblk0p2/...`, or `/mnt/sd/...` path is also
 accepted when a different mounted partition is desired. For example:
 

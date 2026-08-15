@@ -48,7 +48,9 @@ recreates it with default settings.
 ### Boot Options menu (shown first)
 
 Lists your configured systems and boots one automatically after the
-countdown configured in `boot.cfg` (`delay=0` waits forever).
+countdown configured in `boot.cfg`: `delay=60` counts down from 60 seconds,
+`delay=0` boots the first entry instantly, and `delay=-1` waits for input
+forever.
 
 | Button   | Action                                    |
 |----------|-------------------------------------------|
@@ -58,11 +60,18 @@ countdown configured in `boot.cfg` (`delay=0` waits forever).
 | X / Y    | Move the selected entry up/down (saved immediately) |
 | SELECT   | Remove the selected entry (saved immediately) |
 | L / R    | Page the list up/down                     |
+| LEFT/RIGHT | On the “Menu delay:” entry, change the countdown (saved immediately) |
 
-The `explore` entry at the bottom opens the file browser, and the final
-entry — `Power off (safe to remove card)` — flushes the SD card, shows a
-“safe to remove” screen, and leaves the card clean; power-cycle the device
-to restart.
+The `explore` entry opens the file browser. The **Menu delay:** entry shows
+the current countdown (`infinite`, `instant`, or seconds) and is adjusted
+with the d-pad LEFT/RIGHT. The final entry — `Power off (safe to remove
+card)` — flushes the SD card, shows a “safe to remove” screen, and leaves
+the card clean; power-cycle the device to restart.
+
+With `delay=0` the default boots the moment the menu would appear; hold
+any button while powering on to cancel the automatic boot and open the
+menu instead. A boot that fails or is not a recognized OS falls back to
+the menu rather than looping.
 
 ### Explorer (file browser)
 
@@ -102,7 +111,8 @@ The file is plain text and self-documenting; you can edit it on a computer:
 # sf2000_bootloader configuration
 # --------------------------------
 # delay=: seconds to wait on the menu before the first boot-list
-#         entry starts automatically (0 = wait for input forever).
+#         entry starts automatically (0 = boot it instantly,
+#         -1 = wait for input forever).
 # sort=:  file browser order: dirs (folders first), name
 #         (alphabetical) or none (directory order).
 # Remaining lines: the boot list, one file path per line, relative
@@ -117,10 +127,12 @@ linux.asd
 ```
 
 Each system line is a path relative to the card root; the first entry is the
-default that boots when the timeout expires. The `explore` and power-off
-menu entries are added automatically and must **not** be listed in the
-file. Changes made from the menus are saved here immediately (with the
-comment header regenerated). Older files using a bare-number first line
+default that boots when the timeout expires. `delay=0` boots the default
+instantly (hold a button while powering on to cancel and open the menu),
+and `delay=-1` waits for input forever. The `explore`, `Menu delay:` and
+power-off menu entries are added automatically and must **not** be listed
+in the file. Changes made from the menus are saved here immediately (with
+the comment header regenerated). Older files using a bare-number first line
 (`60`) are still read fine.
 
 ## Logs and troubleshooting
