@@ -1377,6 +1377,38 @@ void sf2000_boardinitialize(void)
 
   sf2000_gma_live_scanout = 0;
   sf2000_panel_visible = 0;
+  /* The scanout framebuffer (SF2000_FRAMEBUFFER, the GMA descriptor
+   * target) and the GE render framebuffer (SF2000_RENDER_FRAMEBUFFER,
+   * where the frontend draws) are plain RAM that survives warm reboots.
+   * The previous OS session leaves its last rendered frame in them, and
+   * the ROM loader leaves arbitrary contents, so the panel would show that
+   * stale image the moment the backlight comes on below (run 348: the
+   * display shows whatever was last on screen before the reboot).  Clear
+   * both to solid black through the uncached KSEG1 alias before the
+   * backlight is enabled so the first visible frame is clean black. */
+  {
+    static const uint32_t clear_addresses[2] = { SF2000_FRAMEBUFFER,
+                                                 SF2000_RENDER_FRAMEBUFFER };
+    size_t clear_count = (size_t)SF2000_FRAMEBUFFER_STRIDE *
+                         SF2000_FRAMEBUFFER_H / sizeof(uint32_t);
+    unsigned int clear_which;
+
+    for (clear_which = 0u; clear_which < 2u; clear_which++)
+      {
+        volatile uint32_t *clear_word =
+          (volatile uint32_t *)SF2000_KSEG1(clear_addresses[clear_which]);
+        size_t clear_index;
+
+        for (clear_index = 0u; clear_index < clear_count; clear_index++)
+          {
+            clear_word[clear_index] = 0u;
+          }
+      }
+    __asm__ volatile("sync" : : : "memory");
+    sf2000_retained_mark("nuttx-framebuffer-clear",
+                         SF2000_RETAINED_KIND_BOOT,
+                         SF2000_RENDER_FRAMEBUFFER);
+  }
   /* The stock loader normally leaves the backlight on when it transfers
    * control to NuttX.  Establish that state explicitly so a storage retry or
    * a slow panel probe does not look like a reboot loop.  It is disabled just
@@ -1410,35 +1442,6 @@ void sf2000_boardinitialize(void)
       sf2000_retained_mark("nuttx-ge-init-fail", SF2000_RETAINED_KIND_BOOT,
                            0u);
     }
-  /* The scanout framebuffer is plain RAM at SF2000_FRAMEBUFFER.  The ROM
-   * loader leaves it with arbitrary contents, and the panel prime + RGB
-   * handoff below would otherwise display that garbage until the explorer's
-   * first frame.  Fill it with a solid boot color through the uncached
-   * KSEG1 alias (the same alias the frontend draws into and the GMA scans),
-   * so the first visible frame is a clean solid color instead of random
-   * pixels.  The fill is ~77K 16-bit stores (about a millisecond), hidden
-   * inside the panel bring-up that follows. */
-  {
-    volatile uint32_t *splash =
-      (volatile uint32_t *)SF2000_KSEG1(SF2000_FRAMEBUFFER);
-    size_t splash_words = (size_t)SF2000_FRAMEBUFFER_STRIDE *
-                          SF2000_FRAMEBUFFER_H / sizeof(uint32_t);
-    size_t splash_index;
-    /* rgb565(16, 64, 128): a medium blue that reads clearly as a boot
-     * splash without being as harsh as pure 0x001f.  The two-pixel word
-     * halves the number of uncached stores. */
-    uint16_t splash_color = 0x1210u;
-    uint32_t splash_word =
-      (uint32_t)splash_color | ((uint32_t)splash_color << 16);
-
-    for (splash_index = 0u; splash_index < splash_words; splash_index++)
-      {
-        splash[splash_index] = splash_word;
-      }
-    __asm__ volatile("sync" : : : "memory");
-    sf2000_retained_mark("nuttx-boot-splash", SF2000_RETAINED_KIND_BOOT,
-                         (uint32_t)splash_color);
-  }
   sf2000_audio_initialize(&g_audio, g_input.gb300);
   sf2000_retained_mark("nuttx-audio-route", SF2000_RETAINED_KIND_BOOT,
                        g_input.gb300 ? 2u : 1u);
