@@ -95,6 +95,19 @@ void sf2000_watchdog_storage_begin(uint32_t sector)
                        SF2000_WDT_STORAGE_COUNT);
 }
 
+void sf2000_watchdog_storage_tick(void)
+{
+  /* Reload the storage watchdog for the next sector of a bulk operation
+   * without touching the retained journal.  Per-sector begin/end pairs
+   * emit three markers each (begin, wdt-armed, done); whole-cluster
+   * zero-fills would otherwise flood the ring with csize x 6 markers and
+   * wrap it, evicting the early boot markers the smoke targets assert
+   * (run 334: nuttx-panel-te-ready lost to a wrapped ring).  One begin/
+   * end pair brackets the loop; this call keeps the deadline armed
+   * between sectors with no log traffic. */
+  sf2000_watchdog_load(SF2000_WDT_STORAGE_COUNT);
+}
+
 void sf2000_watchdog_storage_end(uint32_t sector, int result)
 {
   uint32_t value = sector & 0x7fffffffu;

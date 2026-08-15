@@ -156,6 +156,9 @@ static void sf2000_storage_cache_reset(void)
 
 static sf2000_u16 sf2000_storage_le16(const sf2000_u8 *data);
 static sf2000_u32 sf2000_storage_le32(const sf2000_u8 *data);
+static int sf2000_storage_make_short_name(const char *component,
+                                          size_t component_length,
+                                          sf2000_u8 name[11]);
 
 #ifdef SF2000_NUTTX_STORAGE_COMPARE
 static void sf2000_storage_compare_sector(sf2000_u32 sector,
@@ -819,23 +822,25 @@ static int sf2000_short_name(const sf2000_u8 *entry, char *output,
 static int sf2000_short_name_matches(const sf2000_u8 *entry,
                                      const char *component, size_t length)
 {
-  char short_name[13];
-  size_t short_length;
+  sf2000_u8 want[11];
   size_t i;
 
-  if (sf2000_short_name(entry, short_name, sizeof(short_name)) < 0)
+  /* Compare the 8.3 form of the component against the entry's name field.
+   * The old code required strlen(short_name) == component_length, which can
+   * never hold when the component is longer than its 8.3 form ("bootloader"
+   * truncates to "BOOTLOAD"): the driver could not find entries it had just
+   * created, so mkdir recreated system/bootloader on every boot and
+   * write_file reported the parent as missing (run 333). */
+  if (sf2000_storage_make_short_name(component, length, want) != 0)
     {
       return 0;
     }
-  short_length = strlen(short_name);
-  if (short_length != length)
+  for (i = 0u; i < 11u; i++)
     {
-      return 0;
-    }
-  for (i = 0; i < length; i++)
-    {
-      if (!sf2000_ascii_equal((unsigned char)component[i],
-                              (unsigned char)short_name[i]))
+      sf2000_u8 stored = entry[i] == 0x05u ? (sf2000_u8)0xe5u : entry[i];
+
+      /* 0x05 (kanji lead byte) is stored on disk as 0xE5. */
+      if (!sf2000_ascii_equal(stored, want[i]))
         {
           return 0;
         }
@@ -2417,6 +2422,47 @@ static int sf2000_storage_fat_read_value(const struct sf2000_fatfs *fs,
   return -2;
 }
 
+/* Keep the FAT32 FSINFO free-cluster count accurate after a claim so
+ * fsck.fat does not report "Free cluster summary wrong" on every check.
+ * The count is advisory, but a stale value is a visible blemish on an
+ * otherwise clean filesystem.  Only a structurally valid FSINFO is
+ * touched; FAT16 has no FSINFO, and a missing magic is left alone (some
+ * cards do not maintain one).  Failures are ignored: the allocation
+ * already succeeded and the count is a hint, not a correctness gate. */
+static void sf2000_storage_fsinfo_account(const struct sf2000_fatfs *fs,
+                                          sf2000_u8 *scratch)
+{
+  sf2000_u32 fsinfo_sector;
+  sf2000_u32 free_count;
+  sf2000_u8 *alias;
+  int result;
+
+  if (fs->fs_type != 3u || fs->volbase >= fs->fatbase)
+    return;
+  /* FSINFO lives in reserved sector 1 of the volume (before the FAT). */
+  fsinfo_sector = fs->volbase + 1u;
+  sf2000_watchdog_storage_begin(fsinfo_sector);
+  result = sf2000_sdio_read(fs->pdrv, scratch, fsinfo_sector, 1u);
+  sf2000_watchdog_storage_end(fsinfo_sector, result);
+  if (result != 0)
+    return;
+  if (sf2000_storage_le32(scratch) != 0x41615252u ||
+      sf2000_storage_le32(scratch + 484u) != 0x61417272u ||
+      sf2000_storage_le32(scratch + 508u) != 0xaa550000u)
+    return;
+  free_count = sf2000_storage_le32(scratch + 488u);
+  if (free_count == 0xffffffffu || free_count == 0u)
+    return;
+  alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+  free_count -= 1u;
+  alias[488u] = (sf2000_u8)(free_count & 0xffu);
+  alias[489u] = (sf2000_u8)((free_count >> 8) & 0xffu);
+  alias[490u] = (sf2000_u8)((free_count >> 16) & 0xffu);
+  alias[491u] = (sf2000_u8)((free_count >> 24) & 0xffu);
+  (void)sf2000_storage_persist_sector(fs, fsinfo_sector, scratch,
+                                      g_storage_fat_retry_sector);
+}
+
 /* Claim a free cluster (FAT entry 0) starting at `start`, mark it as the
  * end of chain in both FAT copies, and return it; 0 means the volume is
  * full or the FAT is unreadable.  The scan wraps around from n_fatent to
@@ -2452,6 +2498,7 @@ static int sf2000_storage_alloc_cluster(const struct sf2000_fatfs *fs,
                 {
                   return 0;
                 }
+              sf2000_storage_fsinfo_account(fs, scratch);
               return (int)cluster;
             }
         }
@@ -2663,23 +2710,54 @@ static int sf2000_storage_dir_extend(const struct sf2000_fatfs *fs,
       return -1;
     }
   sector = fs->database + (new_cluster - 2u) * fs->csize;
-  sf2000_watchdog_storage_begin(sector);
-  result = sf2000_sdio_read(fs->pdrv, scratch, sector, 1u);
-  sf2000_watchdog_storage_end(sector, result);
-  if (result != 0)
-    {
-      return -1;
-    }
-  alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
-  /* Only the first sector is zeroed: its slot-0 end marker (0x00) stops
-   * every directory scan, so the raw bytes in the remaining sectors of the
-   * new cluster are never interpreted as entries. */
-  memset(alias, 0, SF2000_STORAGE_SECTOR);
-  if (sf2000_storage_persist_sector(fs, sector, scratch,
-                                    g_storage_fat_retry_sector) != 0)
-    {
-      return -1;
-    }
+  {
+    sf2000_u32 zero_sector;
+    sf2000_u32 target;
+
+    alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+    memset(alias, 0, SF2000_STORAGE_SECTOR);
+    /* Zero the entire new cluster, not just its first sector: a freed
+     * cluster is not zeroed by every tool, and stale bytes in any sector
+     * would be reported as bad entries by fsck and could be misread as
+     * directory entries once the directory grows past the first sector
+     * (the same run-332/333 corruption class mkdir guards against).  One
+     * watchdog begin/end pair brackets the loop; per-sector iterations
+     * reload the storage deadline without journal traffic so a multi-
+     * sector cluster cannot wrap the retained ring. */
+    sf2000_watchdog_storage_begin(sector);
+    result = 0;
+    for (zero_sector = 0u; zero_sector < fs->csize; zero_sector++)
+      {
+        size_t pad;
+
+        target = sector + zero_sector;
+        sf2000_watchdog_storage_tick();
+        result = sf2000_sdio_write(fs->pdrv, scratch, target, 1u);
+        if (result == 0)
+          {
+            sf2000_watchdog_storage_tick();
+            result = sf2000_sdio_read(fs->pdrv, g_storage_fat_retry_sector,
+                                      target, 1u);
+            for (pad = 0u; result == 0 && pad < SF2000_STORAGE_SECTOR; pad++)
+              {
+                if (g_storage_fat_retry_sector[pad] != 0u)
+                  {
+                    result = -4;
+                    break;
+                  }
+              }
+          }
+        if (result != 0)
+          {
+            break;
+          }
+      }
+    sf2000_watchdog_storage_end(target, result);
+    if (result != 0)
+      {
+        return -1;
+      }
+  }
   *slot_sector = sector;
   *slot_offset = 0u;
   return 1;
@@ -3230,46 +3308,61 @@ int sf2000_storage_mkdir(const char *path)
                            SF2000_RETAINED_KIND_BOOT, 1u);
       return -5;
     }
-  /* Data first: zero the first sector of the new cluster, then persist the
-   * '.' and '..' dot entries.  A freshly allocated cluster can hold stale
-   * card data (a freed cluster is not zeroed by every tool), and leftover
-   * bytes after the dot entries would be misread as directory entries and
-   * reported as corrupt files by fsck (run 332).  Zeroing the first sector
-   * is sufficient: its slot-0 end marker (0x00) stops every directory scan,
-   * so the raw bytes in the remaining sectors are never interpreted as
-   * entries (the same rule dir_extend relies on).  The parent of the root
-   * is the root itself, which resolve_directory already returned (dirbase
-   * on FAT32, 0 on FAT16/12). */
+  /* Data first: zero the entire new cluster, then persist the '.' and '..'
+   * dot entries.  A freshly allocated cluster can hold stale card data (a
+   * freed cluster is not zeroed by every tool), and leftover bytes are
+   * misread as directory entries by fsck (runs 332/333: "Expected a valid
+   * '.' entry", "large number of bad entries", stale pgm.zip-style names
+   * recovered from a previously used cluster).  Every sector of the new
+   * cluster must be cleared, not just the first one: fsck walks the whole
+   * cluster chain and reports any non-zero slot, and a directory that grows
+   * past the first sector would otherwise inherit the stale bytes.  The
+   * parent of the root is the root itself, which resolve_directory already
+   * returned (dirbase on FAT32, 0 on FAT16/12). */
   first_sector = (sf2000_u32)((sf2000_u64)fs->database +
                               (sf2000_u64)(child_cluster - 2u) *
                               fs->csize);
   {
     sf2000_u8 *alias = (sf2000_u8 *)((uintptr_t)g_storage_write_sector +
                                      0x20000000u);
-    int pad;
+    sf2000_u32 zero_sector;
+    sf2000_u32 target;
 
     memset(alias, 0, SF2000_STORAGE_SECTOR);
     sf2000_watchdog_storage_begin(first_sector);
-    result = sf2000_sdio_write(fs->pdrv, g_storage_write_sector,
-                               first_sector, 1u);
-    sf2000_watchdog_storage_end(first_sector, result);
-    if (result == 0)
+    result = 0;
+    for (zero_sector = 0u; zero_sector < fs->csize; zero_sector++)
       {
-        /* The write source was built through the uncached alias, so verify
-         * the read-back against zero through a separate buffer (the
-         * write_file path uses the same rule). */
-        sf2000_watchdog_storage_begin(first_sector);
-        result = sf2000_sdio_read(fs->pdrv, mkdir_scratch, first_sector, 1u);
-        sf2000_watchdog_storage_end(first_sector, result);
-        for (pad = 0; result == 0 && pad < SF2000_STORAGE_SECTOR; pad++)
+        int pad;
+
+        target = first_sector + zero_sector;
+        sf2000_watchdog_storage_tick();
+        result = sf2000_sdio_write(fs->pdrv, g_storage_write_sector,
+                                   target, 1u);
+        if (result == 0)
           {
-            if (mkdir_scratch[pad] != 0u)
+            /* The write source was built through the uncached alias, so
+             * verify the read-back against zero through a separate buffer
+             * (the write_file path uses the same rule). */
+            sf2000_watchdog_storage_tick();
+            result = sf2000_sdio_read(fs->pdrv, mkdir_scratch, target, 1u);
+            for (pad = 0; result == 0 && pad < SF2000_STORAGE_SECTOR; pad++)
               {
-                result = -4;
-                break;
+                if (mkdir_scratch[pad] != 0u)
+                  {
+                    result = -4;
+                    break;
+                  }
               }
           }
+        if (result != 0)
+          {
+            break;
+          }
       }
+    /* Report the failing sector (the last one attempted); target persists
+     * past the loop, matching dir_extend's end call. */
+    sf2000_watchdog_storage_end(target, result);
     if (result != 0)
       {
         /* The cluster is already FAT-allocated here, so failing leaves it
@@ -3284,9 +3377,9 @@ int sf2000_storage_mkdir(const char *path)
   }
   {
     static const sf2000_u8 dot_name[11] =
-      { '.', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+      { '.', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
     static const sf2000_u8 dotdot_name[11] =
-      { '.', '.', 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+      { '.', '.', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ' };
 
     result = sf2000_storage_write_dir_entry(
       fs, first_sector, 0u, dot_name, SF2000_FAT_ATTR_DIRECTORY,
@@ -3298,9 +3391,20 @@ int sf2000_storage_mkdir(const char *path)
                              (sf2000_u32)result);
         return result;
       }
-    result = sf2000_storage_write_dir_entry(
-      fs, first_sector, 32u, dotdot_name, SF2000_FAT_ATTR_DIRECTORY,
-      parent_cluster, 0u, mkdir_scratch);
+    {
+      /* The '..' of a first-level directory points at the root, which is
+       * stored as cluster 0 in FAT (not the FAT32 root cluster number 2):
+       * fsck.fat rejects a '..' entry that names the root cluster itself
+       * ("Invalid '..' entry in the second slot").  Deeper directories
+       * point at their parent's cluster as usual. */
+      sf2000_u32 dotdot_target =
+        dir_root || (fs->fs_type == 3u && parent_cluster == fs->dirbase)
+        ? 0u : parent_cluster;
+
+      result = sf2000_storage_write_dir_entry(
+        fs, first_sector, 32u, dotdot_name, SF2000_FAT_ATTR_DIRECTORY,
+        dotdot_target, 0u, mkdir_scratch);
+    }
     if (result != 0)
       {
         sf2000_retained_mark("nuttx-storage-mkdir-dotdot",
@@ -3666,6 +3770,8 @@ int sf2000_storage_list_directory(const char *path,
           static sf2000_u8 mkdir_check[SF2000_STORAGE_SECTOR]
             __attribute__((aligned(SF2000_STORAGE_SECTOR)));
           sf2000_u32 mkdir_status = 0u;
+          sf2000_u32 mkdir_parent_cluster = 0u;
+          int mkdir_parent_root = 0;
 
           if (!mkdir_done)
             {
@@ -3729,13 +3835,29 @@ int sf2000_storage_list_directory(const char *path,
                                 (check_cluster - 2u) * fs->csize,
                                 mkdir_check) == 0 &&
                               mkdir_check[0] == '.' &&
+                              /* Dot names are space-padded (0x20) as FAT
+                               * requires; NUL padding made fsck report
+                               * "Bad short file name (.)" (run 333). */
+                              mkdir_check[1] == ' ' &&
                               mkdir_check[11] ==
                                 SF2000_FAT_ATTR_DIRECTORY &&
                               mkdir_check[32] == '.' &&
                               mkdir_check[33] == '.' &&
+                              mkdir_check[34] == ' ' &&
                               mkdir_check[43] ==
                                 SF2000_FAT_ATTR_DIRECTORY &&
-                              mkdir_check[64] == 0u)
+                              mkdir_check[64] == 0u &&
+                              /* '..' points at the parent directory's
+                               * cluster; here the parent is the sf2000
+                               * subdirectory, so the cluster must match.
+                               * (A root parent stores 0 instead.) */
+                              sf2000_storage_resolve_directory(
+                                fs, "/media/mmcblk0/sf2000",
+                                &mkdir_parent_cluster,
+                                &mkdir_parent_root) == 0 &&
+                              (sf2000_storage_le16(mkdir_check + 52u) << 16 |
+                               sf2000_storage_le16(mkdir_check + 58u)) ==
+                                mkdir_parent_cluster)
                             {
                               mkdir_status = 1u;
                             }
@@ -3802,6 +3924,12 @@ int sf2000_storage_list_directory(const char *path,
                              SF2000_RETAINED_KIND_BOOT, stress_passes);
         sf2000_retained_mark("nuttx-storage-test-unique",
                              SF2000_RETAINED_KIND_BOOT, unique_reads);
+        /* The in-place rewrite result is asserted by the smoke but its
+         * first emission sits mid-block where the stress/sector passes can
+         * evict it from the retained ring; repeat it with the other durable
+         * summary facts. */
+        sf2000_retained_mark("nuttx-storage-test-write",
+                             SF2000_RETAINED_KIND_BOOT, write_status);
 #ifdef SF2000_NUTTX_STORAGE_COMPARE
         /* The per-read compare breadcrumbs can be evicted by the dump
          * window when the stress pass exceeds the model's per-second

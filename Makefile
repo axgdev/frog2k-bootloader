@@ -117,7 +117,8 @@ QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 	qemu-stock-chain-no-r3-done-smoke \
 	qemu-stock-chain-compare-smoke qemu-boot-config-smoke \
 	qemu-linux-handoff-smoke qemu-unifrog-handoff-smoke \
-	qemu-unifrog-asd-handoff-smoke qemu-unifrog-bin-handoff-smoke clean
+	qemu-unifrog-asd-handoff-smoke qemu-unifrog-bin-handoff-smoke \
+	qemu-mkdir-write-smoke clean
 .PHONY: FORCE
 
 all: asd sdcard-log sdcard-boot-config
@@ -628,6 +629,91 @@ qemu-boot-config-smoke: FORCE
 	! grep -q 'GE invalid unmarked ring rewind' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.console
+
+# The mkdir/write regression (runs 332/333): a FAT32 card with 32KB clusters
+# (like the user's 64GB card), NO system/ directory, and stale 0xA5 data in
+# its free clusters.  Boot 1 must create system/bootloader and write
+# bootlog.txt into it; boot 2 must find the directories again (no duplicate
+# entries - the old code could not match the 8.3-truncated name of the
+# "bootloader" entry it had just created) and save boot.cfg from the
+# explorer.  The final image is validated with a real host fsck, which is
+# what caught the on-card corruption that the bootloader's own view missed.
+qemu-mkdir-write-smoke: FORCE
+	@test -x "$(QEMU_MKSD)" || \
+		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
+	@for tool in mformat mcopy mmd; do \
+		command -v $$tool >/dev/null 2>&1 || \
+		{ echo "missing mtools binary: $$tool (install mtools)" >&2; exit 2; }; \
+	done
+	$(MAKE) asd
+	@mkdir -p $(BUILD_DIR)/qemu
+	rm -f $(BUILD_DIR)/qemu/mkdir-write.sd.img
+	truncate -s 4294967296 $(BUILD_DIR)/qemu/mkdir-write.sd.img
+	python3 -c "import struct; f=open('$(BUILD_DIR)/qemu/mkdir-write.sd.img','r+b'); b=bytearray(512); b[446+4]=0x0c; struct.pack_into('<I',b,446+8,2048); struct.pack_into('<I',b,446+12,8388608); b[510]=0x55; b[511]=0xaa; f.write(b)"
+	python3 -c "img=open('$(BUILD_DIR)/qemu/mkdir-write.sd.img','r+b'); img.seek(1048576+96*512); blk=b'\xa5'*512; [img.write(blk) for _ in range(1048576)]; img.close()"
+	mformat -F -c 64 -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' ::
+	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' \
+		testdata/qemu-nuttx.cfg ::NUTTX.CFG
+	mmd -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' ::bios
+	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' $(ASD_IMAGE) \
+		::bios/bisrv.asd
+	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' \
+		testdata/qemu-boot.cfg ::bios/boot.cfg
+	truncate -s 65536 $(BUILD_DIR)/qemu/mkdir-write-log.bin
+	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' \
+		$(BUILD_DIR)/qemu/mkdir-write-log.bin ::LOG.TXT
+	mmd -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' ::sf2000
+	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' \
+		testdata/qemu-nuttx.cfg ::sf2000/NUTTX.CFG
+	# No system/ dir: the bootloader must create it.
+	timeout 25s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/mkdir-write.sd.img,format=raw \
+		-display none -serial none -monitor none -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/mkdir-write-boot1.log \
+		>$(BUILD_DIR)/qemu/mkdir-write-boot1.console 2>&1 || test $$? -eq 124
+	grep -q 'sf2000: loaded' $(BUILD_DIR)/qemu/mkdir-write-boot1.console
+	# ensure-log-created proves the whole ensure-dir chain worked: it only
+	# fires after both mkdir calls returned 0 (creating system/bootloader on
+	# this fresh card) AND the bootlog.txt write into the new directory
+	# succeeded (the run-333 failure).  The mkdir-ok markers themselves can
+	# be evicted from the retained ring by the long idle run.
+	grep -q 'name=bootloader-ensure-log-created' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot1.log
+	! grep -q 'name=bootloader-ensure-log ' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot1.log
+	# Boot 2: x=A interrupts the countdown, z=B opens the explorer, then
+	# backspace=SELECT adds the selected entry to the boot list and saves
+	# boot.cfg into the existing system/bootloader.  The default sort is
+	# dirs-first, so move past the three directories to LOG.TXT (a file)
+	# before pressing SELECT.
+	(sleep 6; printf 'sendkey x 100\n'; sleep 1; printf 'sendkey z 100\n'; \
+		sleep 2; printf 'sendkey down 100\n'; sleep 1; \
+		printf 'sendkey down 100\n'; sleep 1; \
+		printf 'sendkey down 100\n'; sleep 1; \
+		printf 'sendkey backspace 100\n'; sleep 3; printf 'quit\n') | \
+		timeout 20s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
+		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/mkdir-write.sd.img,format=raw \
+		-display none -serial none -monitor stdio -d guest_errors,unimp \
+		-D $(BUILD_DIR)/qemu/mkdir-write-boot2.log \
+		>$(BUILD_DIR)/qemu/mkdir-write-boot2.console 2>&1 || test $$? -eq 124
+	grep -q 'sf2000: loaded' $(BUILD_DIR)/qemu/mkdir-write-boot2.console
+	grep -q 'name=bootloader-config-saved' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
+	! grep -q 'name=bootloader-config-save-fail' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
+	# Idempotency: no directory was recreated on the second boot.
+	! grep -q 'name=nuttx-storage-mkdir-ok' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
+	# The real ground truth: a host fsck must find the final on-card image
+	# completely clean (no dot-entry repairs, no duplicate directories, no
+	# stale-data bad entries, no FSINFO drift).
+	dd if=$(BUILD_DIR)/qemu/mkdir-write.sd.img \
+		of=$(BUILD_DIR)/qemu/mkdir-write.part.img bs=512 skip=2048 count=8388608 status=none
+	! fsck.fat -n $(BUILD_DIR)/qemu/mkdir-write.part.img 2>&1 \
+		| grep -Ev '^fsck\.fat| files, '
+	! grep -Eq 'unexpected|assert|SF2000: exception' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot1.log \
+		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
 
 qemu-unifrog-handoff-smoke: FORCE
 	@test -x "$(QEMU_MKSD)" || \
