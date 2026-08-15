@@ -6,7 +6,9 @@
  * The stock boot ROM can load and enter an ASD payload, but it does not know
  * about the retained NuttX journal.  This loader therefore does the one job
  * which must happen before NuttX starts: recover the previous retained RAM
- * into the preallocated SD-root log.txt.  It then copies the raw NuttX image
+ * into the preallocated system/bootloader/bootlog.txt journal (falling
+ * back to the SD-root bootlog.txt/log.txt on older cards).  It then copies
+ * the raw NuttX image
  * to its linked address and enters it.
  *
  * This is deliberately freestanding and uses only the ROM FatFs/disk entry
@@ -1201,28 +1203,86 @@ static void bootlog_init(void)
 		return;
 	}
 	uart_puts("nuttx-loader: f_open begin\n");
-	rc = rom_f_open(&log_file, "bootlog.txt", FA_READ);
+	/* The ROM FatFs has no LFN support and matches directory names through
+	 * their exact 8.3 short form only: a lookup of the 10-character
+	 * "bootloader" never resolves.  The bootloader's working area is
+	 * therefore opened through the short-name spellings of the directory
+	 * that hosts the N+1 journal: "BOOTLOAD" when the NuttX writer created
+	 * it (direct 8.3 truncation, no alias) and "bootlo~1" when a host
+	 * tool created it (the DOS ~1 alias).  Either spelling reaches the same
+	 * directory; a card with neither falls back to the SD-root bootlog.txt
+	 * and finally to the sf2000_linux loader's log.txt.  The journal is
+	 * written to whichever file opened. */
+	rc = rom_f_open(&log_file, "system/BOOTLOAD/bootlog.txt", FA_READ);
 	uart_puts("nuttx-loader: f_open end rc=");
 	uart_hex((u32)rc);
 	uart_puts("\n");
 	if (rc != 0 || log_file.obj.fs == (void *)0 ||
 		log_file.obj.sclust < 2 || log_file.obj.objsize < LOG_SECTOR_SIZE) {
-		/* The bootlog.txt rename is preferred so the NuttX recovery never
-		 * collides with the sf2000_linux loader's log.txt.  A card that still
-		 * carries only log.txt must keep working, so fall back to it before
-		 * giving up on retained recovery. */
-		uart_puts("nuttx-loader: bootlog.txt unavailable rc=");
+		uart_puts("nuttx-loader: BOOTLOAD journal unavailable rc=");
 		uart_hex((u32)rc);
-		uart_puts(", trying log.txt\n");
-		rc = rom_f_open(&log_file, "log.txt", FA_READ);
+		uart_puts(", trying bootlo~1\n");
+		rc = rom_f_open(&log_file, "system/bootlo~1/bootlog.txt", FA_READ);
 		if (rc != 0 || log_file.obj.fs == (void *)0 ||
 			log_file.obj.sclust < 2 ||
 			log_file.obj.objsize < LOG_SECTOR_SIZE) {
-			loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
-			uart_puts("nuttx-loader: log.txt unavailable rc=");
+			uart_puts("nuttx-loader: bootlo~1 journal unavailable rc=");
 			uart_hex((u32)rc);
-			uart_puts("\n");
-			return;
+			uart_puts(", trying bootlog.txt\n");
+			rc = rom_f_open(&log_file, "bootlog.txt", FA_READ);
+			if (rc != 0 || log_file.obj.fs == (void *)0 ||
+				log_file.obj.sclust < 2 ||
+				log_file.obj.objsize < LOG_SECTOR_SIZE) {
+				uart_puts("nuttx-loader: bootlog.txt unavailable rc=");
+				uart_hex((u32)rc);
+				uart_puts(", trying log.txt\n");
+				rc = rom_f_open(&log_file, "log.txt", FA_READ);
+				if (rc != 0 || log_file.obj.fs == (void *)0 ||
+					log_file.obj.sclust < 2 ||
+					log_file.obj.objsize < LOG_SECTOR_SIZE) {
+					loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
+					uart_puts("nuttx-loader: log.txt unavailable rc=");
+					uart_hex((u32)rc);
+					uart_puts("\n");
+					return;
+				}
+			}
+		}
+	}
+	uart_puts("nuttx-loader: f_open end rc=");
+	uart_hex((u32)rc);
+	uart_puts("\n");
+	if (rc != 0 || log_file.obj.fs == (void *)0 ||
+		log_file.obj.sclust < 2 || log_file.obj.objsize < LOG_SECTOR_SIZE) {/* The bootloader owns system/bootloader/ (NuttX prepares the
+	 * directory and the preallocated bootlog.txt on the first boot), so
+	 * that is the primary N+1 journal.  The ROM FatFs is built without
+	 * LFN support, so the directory must be reachable through its plain
+	 * 8.3 short name: the NuttX writer stores "bootloader" as the direct
+	 * truncation "BOOTLOAD   " (no tilde alias), which matches the ROM
+	 * lookup; a card prepared with tools that use a "BOOTLO~1" style
+	 * alias would fail the open, so fall back to the SD-root bootlog.txt
+	 * and finally to the sf2000_linux loader's log.txt.  The journal is
+	 * written to whichever file opened. */
+		uart_puts("nuttx-loader: system bootlog unavailable rc=");
+		uart_hex((u32)rc);
+		uart_puts(", trying bootlog.txt\n");
+		rc = rom_f_open(&log_file, "bootlog.txt", FA_READ);
+		if (rc != 0 || log_file.obj.fs == (void *)0 ||
+			log_file.obj.sclust < 2 ||
+			log_file.obj.objsize < LOG_SECTOR_SIZE) {
+			uart_puts("nuttx-loader: bootlog.txt unavailable rc=");
+			uart_hex((u32)rc);
+			uart_puts(", trying log.txt\n");
+			rc = rom_f_open(&log_file, "log.txt", FA_READ);
+			if (rc != 0 || log_file.obj.fs == (void *)0 ||
+				log_file.obj.sclust < 2 ||
+				log_file.obj.objsize < LOG_SECTOR_SIZE) {
+				loader_diag[7] = 0x4f000000u | ((u32)rc & 0xffffu);
+				uart_puts("nuttx-loader: log.txt unavailable rc=");
+				uart_hex((u32)rc);
+				uart_puts("\n");
+				return;
+			}
 		}
 	}
 

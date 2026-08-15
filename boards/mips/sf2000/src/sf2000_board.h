@@ -14,14 +14,4 @@ int sf2000_ge_initialize(void);
 int sf2000_ge_copy_frame(void);
 void sf2000_ge_handoff_reset(void);
 
-struct sf2000_input;
-struct sf2000_audio;
-
-void sf2000_frontend_input_poll(void *context);
-int16_t sf2000_frontend_input_state(void *context, unsigned int port,
-                                    unsigned int device, unsigned int index,
-                                    unsigned int id);
-size_t sf2000_frontend_audio_write(void *context,
-                                   const int16_t *samples, size_t frames);
-
 #endif

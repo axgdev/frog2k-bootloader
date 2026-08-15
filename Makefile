@@ -47,9 +47,9 @@ NUTTX_BUILD_ARGS := EXTRAFLAGS=-I$(BUILD_DIR)
 NUTTX_CCACHE_ARG := CCACHE=$(CCACHE)
 SDCARD_DIR := $(BUILD_DIR)/sdcard
 BIOS_DIR := $(SDCARD_DIR)/bios
-SDCARD_LOG := $(SDCARD_DIR)/bootlog.txt
-SDCARD_CONFIG := $(SDCARD_DIR)/nuttx.cfg
-SDCARD_BOOT_CONFIG := $(BIOS_DIR)/boot.cfg
+BOOTLOADER_DIR := $(SDCARD_DIR)/system/bootloader
+SDCARD_LOG := $(BOOTLOADER_DIR)/bootlog.txt
+SDCARD_BOOT_CONFIG := $(BOOTLOADER_DIR)/boot.cfg
 RAW_IMAGE := $(BUILD_DIR)/sf2000-nuttx.bin
 ASD_IMAGE := $(BIOS_DIR)/bisrv.asd
 ASDPACK := $(BUILD_DIR)/asdpack
@@ -106,7 +106,7 @@ QEMU_UNIFROG_BIN_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-unifrog-bin.sd.img
 QEMU_UNIFROG_ASD_PARTITION := $(QEMU_UNIFROG_ASD_SD_IMAGE)@@1048576
 QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 
-.PHONY: all config kernel raw loader asd sdcard-log sdcard-config \
+.PHONY: all config kernel raw loader asd sdcard-log \
 	sdcard-boot-config check elf-audit \
 	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
 	qemu-stock-chain-smoke qemu-stock-chain-smoke-fat16 \
@@ -120,7 +120,7 @@ QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 	qemu-unifrog-asd-handoff-smoke qemu-unifrog-bin-handoff-smoke clean
 .PHONY: FORCE
 
-all: asd sdcard-log sdcard-config sdcard-boot-config
+all: asd sdcard-log sdcard-boot-config
 
 config: $(NUTTX_CONFIG) $(NUTTX_MAKEDEFS)
 
@@ -257,27 +257,18 @@ $(QEMU_DIRECT_ASD): $(QEMU_RAW_IMAGE) $(ASDPACK)
 	$(ASDPACK) --check $@
 
 sdcard-log:
-	@mkdir -p $(SDCARD_DIR)
+	@mkdir -p $(dir $(SDCARD_LOG))
 	@if test -f $(SDCARD_LOG) && test "$$(stat -c %s $(SDCARD_LOG))" -eq 262144; then :; else \
 		truncate -s 262144 $(SDCARD_LOG); \
 	fi
 
-sdcard-config:
-	@mkdir -p $(SDCARD_DIR)
-	@if test -f $(SDCARD_CONFIG); then :; else \
-		{ printf '%s\n' '# NuttX file explorer configuration' \
-			'# The default application starts at the SD-card root.' \
-			'# Select an ASD or BIN from the browser to boot it in place.'; \
-		} >$(SDCARD_CONFIG); \
-	fi
-
 sdcard-boot-config:
-	@mkdir -p $(BIOS_DIR)
+	@mkdir -p $(dir $(SDCARD_BOOT_CONFIG))
 	@if test -f $(SDCARD_BOOT_CONFIG); then :; else \
 		{ printf '%s\n' '2'; } >$(SDCARD_BOOT_CONFIG); \
 	fi
 
-check: asd sdcard-log sdcard-config sdcard-boot-config
+check: asd sdcard-log sdcard-boot-config
 	@test "$$(sed -n '1p' $(SDCARD_BOOT_CONFIG))" = 2
 	@test "$$(wc -l <$(SDCARD_BOOT_CONFIG))" -ge 1
 	$(MAKE) -C $(FRONTEND_DIR) -j$(JOBS) check
@@ -422,6 +413,19 @@ qemu-stock-chain-smoke: FORCE
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-nuttx.cfg '::sf2000/NUTTX.CFG'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::A7800/Double Dragon (USA).bin'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
+	# The bootloader's working area lives in system/bootloader on the card;
+	# preallocate its bootlog.txt there so the stock-chain run exercises the
+	# primary N+1 recovery path (the mksf2000sd helper only creates the SD
+	# root LOG.TXT fallback).  The ROM FatFs has no LFN support, so the
+	# loader reaches this directory through its 8.3 short-name alias
+	# ("BOOTLO~1" as staged by mtools, or "BOOTLOAD" when the NuttX writer
+	# created it); the smoke stages the mtools variant.
+	truncate -s 65536 $(BUILD_DIR)/qemu/qemu-bootlog.bin
+	mmd -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::SYSTEM
+	mmd -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::SYSTEM/BOOTLOADER
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
+		$(BUILD_DIR)/qemu/qemu-bootlog.bin \
+		'::SYSTEM/BOOTLOADER/BOOTLOG.TXT'
 	SF2000_SDIO_STALL_ONCE_LBA=$(QEMU_STOCK_STALL_LBA_HEX) \
 	SF2000_SDIO_STALE_ONCE_LBA=$(QEMU_STOCK_STALE_LBA) \
 	SF2000_SDIO_CORRUPT_SECTOR_LBA=$(QEMU_STOCK_CORRUPT_FAT_PRIMARY) \
@@ -442,8 +446,8 @@ qemu-stock-chain-smoke: FORCE
 	# Verify the loader's retained-log writes in the emulated FAT image, not
 	# only the later NuttX progress stream.  This catches a bad coalesced SD
 	# transaction while retaining the preallocated-file recovery contract.
-	mcopy -o -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::LOG.TXT \
-		$(QEMU_STOCK_LOG_EXTRACT)
+	mcopy -o -i '$(QEMU_STOCK_PARTITION_IMAGE)' \
+		::SYSTEM/BOOTLOADER/BOOTLOG.TXT $(QEMU_STOCK_LOG_EXTRACT)
 	grep -q 'loader mount=ok' $(QEMU_STOCK_LOG_EXTRACT)
 	grep -q 'stage loader-entry' $(QEMU_STOCK_LOG_EXTRACT)
 	grep -q 'stage loader-handoff' $(QEMU_STOCK_LOG_EXTRACT)
@@ -452,7 +456,7 @@ qemu-stock-chain-smoke: FORCE
 	# marker is the durable assertion that the explorer reached the card.
 	awk '/name=nuttx-panel-te-ready/ { ready=1 } END { exit !ready }' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000004 name=nuttx-panel-te-ready' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000006 name=nuttx-explorer-directory' $(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000007 name=nuttx-explorer-directory' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:\(USA\).bin' $(QEMU_STOCK_CHAIN_LOG)
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:A7800' $(QEMU_STOCK_CHAIN_LOG)
@@ -504,7 +508,7 @@ qemu-stock-chain-legacy-smoke: FORCE
 	# pass.  QEMU's controller trace is not wrapped and is the durable
 	# assertion that the legacy CMD8 response was injected.
 	grep -q 'SDIO native CMD8 legacy response' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
+	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
 qemu-stock-chain-malformed-cmd8-smoke: FORCE
@@ -516,7 +520,7 @@ qemu-stock-chain-malformed-cmd8-smoke: FORCE
 	# assertion; reaching the explorer under the e6/44 settings proves that
 	# the physical data-terminal path completed successfully.
 	grep -q 'SDIO native CMD8 malformed response' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
+	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
 qemu-stock-chain-no-r3-done-smoke: FORCE
@@ -529,7 +533,7 @@ qemu-stock-chain-no-r3-done-smoke: FORCE
 	# physical 0x900 malformed CMD8), so the native reader must complete the
 	# OCR exchange through the Linux-style start-bit-clear terminal state.
 	grep -q 'SDIO R3 command' $(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
+	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
 qemu-stock-chain-smoke-fat16: FORCE
@@ -542,7 +546,7 @@ qemu-stock-chain-stale-dma-smoke: FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_STALE_LBA=0
 	grep -q 'sdio injected successful stale DMA lba=0' \
 		$(QEMU_STOCK_CHAIN_LOG)
-	grep -q 'value=0x00000006 name=nuttx-explorer-directory' \
+	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
 qemu-stock-chain-fresh-fat-smoke: FORCE
@@ -567,9 +571,18 @@ qemu-boot-config-smoke: FORCE
 	@mkdir -p $(BUILD_DIR)/qemu
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_STOCK_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-boot.cfg ::bios/boot.cfg
-	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) '::Double Dragon (USA).bin'
+	# Primary path: the same config staged in system/bootloader so the
+	# smoke exercises the new location (the bios copy above covers the
+	# legacy-fallback path).
+	mmd -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::SYSTEM
+	mmd -i '$(QEMU_STOCK_PARTITION_IMAGE)' ::SYSTEM/BOOTLOADER
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' testdata/qemu-boot.cfg \
+		::system/bootloader/boot.cfg
+	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(RAW_IMAGE) '::Double Dragon (USA).bin'
 	mcopy -i '$(QEMU_STOCK_PARTITION_IMAGE)' $(ASD_IMAGE) ::nuttx.asd
-	(sleep 6; printf 'sendkey x 100\n'; sleep 1; printf 'sendkey z 100\n'; sleep 3; printf 'sendkey up\n'; sleep 1; printf 'sendkey x 100\n'; sleep 3; printf 'quit\n') | \
+	# Button contract: x=A (interrupts the countdown / opens files), z=B
+	# (back to explorer), up navigates, RET=START boots the selected file.
+	(sleep 6; printf 'sendkey x 100\n'; sleep 1; printf 'sendkey z 100\n'; sleep 3; printf 'sendkey up\n'; sleep 1; printf 'sendkey ret 100\n'; sleep 3; printf 'quit\n') | \
 		timeout 20s $(QEMU_BIN) -M sf2000 \
 		-bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(QEMU_STOCK_SD_IMAGE),format=raw \
@@ -590,12 +603,12 @@ qemu-boot-config-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'value=0x00000001 name=bootloader-config-explore' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -q 'value=0x00000004 name=nuttx-explorer-directory' \
+	# Root now also holds SYSTEM (the bootloader working area).
+	grep -q 'value=0x00000005 name=nuttx-explorer-directory' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -Eq 'name=nuttx-path-ex-[0-9a-f]{2}:Double Dra' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -q 'value=0x00040003 name=bootloader-explorer-selected' \
-		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	# START on nuttx.asd boots it through the vendor fastboot ABI.
 	grep -q 'name=bootloader-asd-direct' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -qi 'sf2000-bootloader: handoff /media/mmcblk0/nuttx.asd' \
@@ -966,7 +979,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.console
 
 clean:
-	rm -f $(RAW_IMAGE) $(ASD_IMAGE) $(ASDPACK) $(BUILD_ID_FILE) $(BUILD_ID_HEADER) $(SDCARD_LOG) $(SDCARD_CONFIG) $(SDCARD_BOOT_CONFIG) \
+	rm -f $(RAW_IMAGE) $(ASD_IMAGE) $(ASDPACK) $(BUILD_ID_FILE) $(BUILD_ID_HEADER) $(SDCARD_LOG) $(SDCARD_BOOT_CONFIG) \
 		$(QEMU_RAW_IMAGE) $(QEMU_DIRECT_ASD) \
 		$(QEMU_LOADER_ENTRY) $(QEMU_LOADER_OBJECT) \
 		$(QEMU_LOADER_BLOBS) $(QEMU_LOADER_BLOBS_OBJECT) \

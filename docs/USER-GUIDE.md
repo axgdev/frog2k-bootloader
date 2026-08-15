@@ -1,0 +1,125 @@
+# SF2000 Bootloader — User Guide
+
+The SF2000 bootloader replaces the console's stock operating-system loader.
+It is a small NuttX application that runs from the SD card, shows a boot
+menu, lets you browse the card, and boots Linux, UniFrog, or any other OS
+image (`.asd` or `.bin`) you place on the card.
+
+## Card layout
+
+Everything the bootloader owns lives in a dedicated folder so the rest of
+the card stays clean:
+
+```
+bios/
+  bisrv.asd              <- the bootloader itself (the stock ROM loader
+                            requires this exact location; do not move it)
+system/bootloader/
+  boot.cfg               <- your boot list, countdown, and sort preference
+  bootlog.txt            <- the boot log (written automatically)
+firmware/                <- any OS images (you may keep them anywhere)
+```
+
+- `bisrv.asd` must stay in `bios/` — the stock boot ROM refuses to load it
+  from anywhere else.
+- `system/bootloader/` is created automatically on the first boot if it is
+  missing. Older cards that kept `boot.cfg` in `bios/` keep working: the
+  bootloader reads the old file once and saves to the new location on the
+  first change.
+- The boot log is also written to `system/bootloader/bootlog.txt`. Each
+  power cycle the log is carried over and appended to (the “N+1” log), so a
+  crash right before a power loss can still be diagnosed.
+
+## Installation
+
+1. Format a microSD card as FAT32.
+2. Copy `bios/bisrv.asd` to the card's `bios/` folder.
+3. Copy your OS images anywhere on the card (for example `firmware/`).
+4. Insert the card and power on. The bootloader starts in a few seconds.
+
+You can delete `system/bootloader/boot.cfg` at any time — the bootloader
+recreates it with default settings.
+
+## Screens and controls
+
+### Boot Options menu (shown first)
+
+Lists your configured systems and boots one automatically after the
+countdown (default 2 seconds).
+
+| Button   | Action                          |
+|----------|---------------------------------|
+| UP/DOWN  | Select an entry                 |
+| A        | Boot the selected entry         |
+| B        | Open the Explorer               |
+| X / Y    | Move the selected entry up/down |
+| SELECT   | Remove the selected entry       |
+
+The `explore` entry at the bottom opens the Explorer.
+
+### Explorer (file browser)
+
+Browse every folder on the card, boot OS images, and read text files.
+Directories are listed first (toggleable).
+
+| Button   | Action                                     |
+|----------|--------------------------------------------|
+| UP/DOWN  | Move the cursor (hold to repeat)           |
+| A        | Open a folder, or read a text file         |
+| B        | Go up one folder (at the root: back to the Boot Options menu) |
+| L / R    | Page the listing up/down                   |
+| Y        | Cycle the sort mode (dirs-first / name / off) |
+| SELECT   | Add the file to the boot list, or remove it if already added |
+| START    | Boot the selected file                     |
+
+The bootloader's own working folder (`system/bootloader/`) is hidden from
+the Explorer — it is not bootable content.
+
+### Text reader
+
+`A` on a file shows its contents:
+
+- The whole file's own lines are shown (blank lines and indentation kept).
+- **UP/DOWN** scroll vertically, **L/R** pan horizontally when a line is
+  longer than the screen (a `>` marker on the right edge, or `<` on the
+  left, shows there is more text in that direction).
+- **A** or **B** exits back to the Explorer.
+- Files larger than the reader limit (4 KiB) ask for confirmation first and
+  then show the beginning with a note saying how much of the file is shown.
+
+## boot.cfg format
+
+The file is plain text; you can edit it on a computer:
+
+```
+2                 <- countdown in seconds (0 = wait forever)
+sort=dirs         <- optional: dirs, name, none
+firmware/unifrog.bin
+linux.asd
+explore           <- must be the last line
+```
+
+Each system line is a path relative to the card root. The last line is the
+`explore` entry. Changes made from the menus are saved here immediately.
+
+## Logs and troubleshooting
+
+- `system/bootloader/bootlog.txt` contains the retained diagnostic journal:
+  boot progress markers, the loader's N+1 log, and crash recovery
+  information. Keep it when reporting an issue.
+- **Blank screen, backlight on:** usually a card that was not unmounted
+  cleanly. Run `fsck.vfat -a` on the card on a computer, or just re-copy
+  the files.
+- **No boot menu:** make sure `bios/bisrv.asd` is in `bios/` and the card is
+  FAT32.
+- **Boots a file you did not mean to boot:** only `.bin`/`.asd` files with
+  an OS image signature are booted automatically; other files ask for
+  confirmation first.
+
+## Notes for developers
+
+- `make` builds the bootloader; `make check` runs the validation suite and
+  `make elf-audit` checks the image constraints. QEMU smoke targets simulate
+  the full boot chain.
+- The storage driver (native SDIO + manual FAT reader/writer) is in
+  `boards/mips/sf2000/src/sf2000_sdio.c` / `sf2000_storage.c`.

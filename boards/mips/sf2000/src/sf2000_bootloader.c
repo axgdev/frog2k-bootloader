@@ -23,7 +23,18 @@
 #define SF2000_BOOT_OPTION_CAP 64u
 #define SF2000_BOOT_CONFIG_MAX 4096u
 #define SF2000_BOOT_OPTION_TEXT_MAX 255u
-#define SF2000_BOOT_CONFIG_PATH "/media/mmcblk0/bios/boot.cfg"
+/* The bootloader owns a dedicated working area on the card: everything it
+ * persists (boot.cfg, the retained bootlog.txt the ROM loader recovers)
+ * lives under system/bootloader/.  bisrv.asd must stay in bios/ because
+ * the stock ROM loader requires it there.  Legacy cards that still keep
+ * boot.cfg in bios/ are read through SF2000_BOOT_CONFIG_LEGACY_PATH so an
+ * existing setup survives the move. */
+#define SF2000_BOOT_SYSTEM_DIR "/media/mmcblk0/system"
+#define SF2000_BOOT_SYSTEM_BOOTLOADER_DIR "/media/mmcblk0/system/bootloader"
+#define SF2000_BOOT_CONFIG_PATH "/media/mmcblk0/system/bootloader/boot.cfg"
+#define SF2000_BOOT_CONFIG_LEGACY_PATH "/media/mmcblk0/bios/boot.cfg"
+#define SF2000_BOOT_LOG_PATH "/media/mmcblk0/system/bootloader/bootlog.txt"
+#define SF2000_BOOT_LOG_SIZE 262144u
 /* Layout mirrors the sf2000_linux_frontend browser menu: a panel header
  * strip with title/subtitle, rounded accent-highlighted list rows, a
  * right-edge scrollbar and a panel footer with button hints.  The 5x7
@@ -218,8 +229,32 @@ static void sf2000_boot_sort_entries(size_t count)
     }
 }
 
+/* The bootloader's own working area (system/bootloader: boot.cfg, the
+ * retained bootlog) is not bootable content; keep it out of the explorer so
+ * a user cannot boot or read the bootloader's private files. */
+static int sf2000_boot_entry_hidden(const char *path, const char *name,
+                                    int directory)
+{
+  static const char suffix[] = "/system/";
+  size_t length;
+
+  if (!directory || name == NULL || name[0] == '\0')
+    {
+      return 0;
+    }
+  length = strlen(path);
+  if (length < sizeof(suffix) - 1u)
+    {
+      return 0;
+    }
+  return strcmp(path + length - (sizeof(suffix) - 1u), suffix) == 0 &&
+         strcmp(name, "bootloader") == 0;
+}
+
 static int sf2000_boot_reload(size_t *count)
 {
+  size_t i;
+  size_t kept = 0u;
   int result;
 
   memset(g_boot_entries, 0, sizeof(g_boot_entries));
@@ -231,6 +266,20 @@ static int sf2000_boot_reload(size_t *count)
       strcpy(g_boot_status, "Waiting for storage...");
       return -1;
     }
+  for (i = 0u; i < *count; i++)
+    {
+      if (sf2000_boot_entry_hidden(g_boot_path, g_boot_entries[i].name,
+                                   g_boot_entries[i].directory) != 0)
+        {
+          continue;
+        }
+      if (kept != i)
+        {
+          g_boot_entries[kept] = g_boot_entries[i];
+        }
+      kept++;
+    }
+  *count = kept;
   sf2000_boot_sort_entries(*count);
   g_boot_status[0] = '\0';
   return 0;
@@ -388,7 +437,7 @@ static void sf2000_boot_draw_options(
 
   sf2000_nuttx_frontend_clear(frontend, background);
   sf2000_boot_draw_header(frontend, "BOOT OPTIONS",
-                          "/media/mmcblk0/bios/boot.cfg", panel,
+                          SF2000_BOOT_CONFIG_PATH, panel,
                           header_color, muted);
 
   for (row = 0; row < visible && first + row < g_boot_option_count; row++)
@@ -606,18 +655,44 @@ static size_t sf2000_boot_reader_line_start(const char *data, size_t size,
   return byte;
 }
 
-/* Extract one physical line into `line`.  A line longer than the display
- * width is clipped; an empty line returns 0. */
+/* Length of one physical line in characters (the byte span up to its
+ * terminating newline). */
+static size_t sf2000_boot_reader_line_length(const char *data, size_t size,
+                                             size_t line_index)
+{
+  size_t byte = sf2000_boot_reader_line_start(data, size, line_index);
+  size_t length = 0u;
+
+  while (byte < size && data[byte] != '\n')
+    {
+      length++;
+      byte++;
+    }
+  return length;
+}
+
+/* Extract one physical line into `line`, skipping the first `skip`
+ * characters (horizontal panning).  A line longer than the display width
+ * is clipped; an empty line returns 0. */
 static size_t sf2000_boot_reader_line(const char *data, size_t size,
-                                      size_t line_index, char *line,
-                                      size_t capacity)
+                                      size_t line_index, size_t skip,
+                                      char *line, size_t capacity)
 {
   size_t byte = sf2000_boot_reader_line_start(data, size, line_index);
   size_t count = 0u;
+  size_t skipped = 0u;
 
-  while (byte < size && count + 1u < capacity && data[byte] != '\n')
+  while (byte < size && data[byte] != '\n')
     {
-      line[count++] = data[byte++];
+      if (skipped < skip)
+        {
+          skipped++;
+        }
+      else if (count + 1u < capacity)
+        {
+          line[count++] = data[byte];
+        }
+      byte++;
     }
   line[count] = '\0';
   return count;
@@ -626,7 +701,8 @@ static size_t sf2000_boot_reader_line(const char *data, size_t size,
 static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
                                     const char *name, const char *data,
                                     size_t data_size, uint32_t file_size,
-                                    size_t scroll, size_t total_lines)
+                                    size_t scroll, size_t hscroll,
+                                    size_t total_lines)
 {
   /* Palette mirrors the sf2000_linux_frontend ui_config defaults. */
   uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
@@ -650,7 +726,8 @@ static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
       char line[SF2000_BOOT_READER_CHARS_PER_LINE + 1u];
       size_t line_index = scroll + row;
       size_t start;
-      size_t count;
+      size_t length;
+      size_t visible;
 
       /* Past the last line (its start byte is at the end of the text); a
        * blank physical line still has a start before the end and is drawn. */
@@ -659,23 +736,33 @@ static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
         {
           break;
         }
-      count = sf2000_boot_reader_line(data, data_size, line_index, line,
-                                      sizeof(line));
+      length = sf2000_boot_reader_line_length(data, data_size, line_index);
+      visible = length > hscroll ? length - hscroll : 0u;
+      (void)sf2000_boot_reader_line(data, data_size, line_index, hscroll,
+                                    line, sizeof(line));
       sf2000_nuttx_frontend_draw_text(
         frontend, 10u,
         SF2000_BOOT_READER_TOP + row * SF2000_BOOT_READER_LINE_H, line,
-        text, background, 300u);
-      /* A line longer than the display width is clipped; draw a right-edge
-       * '>' (in the accent color, next to the last visible glyph) so the
-       * clipping is visible instead of silently cutting the line. */
-      if (count >= SF2000_BOOT_READER_CHARS_PER_LINE &&
-          start + SF2000_BOOT_READER_CHARS_PER_LINE < data_size &&
-          data[start + SF2000_BOOT_READER_CHARS_PER_LINE] != '\n')
+        text, background, 10u + SF2000_BOOT_READER_CHARS_PER_LINE * 6u +
+        SF2000_BOOT_READER_CHARS_PER_LINE);
+      /* The pan window still has content past the right edge: draw a '>'
+       * marker right after the last visible glyph.  draw_text's max_width
+       * is an absolute right bound, so pass a real x coordinate. */
+      if (visible > SF2000_BOOT_READER_CHARS_PER_LINE)
         {
           sf2000_nuttx_frontend_draw_text(
-            frontend, 10u + (SF2000_BOOT_READER_CHARS_PER_LINE - 1u) * 6u,
+            frontend, 10u + SF2000_BOOT_READER_CHARS_PER_LINE * 6u,
             SF2000_BOOT_READER_TOP + row * SF2000_BOOT_READER_LINE_H, ">",
-            accent, background, 12u);
+            accent, background,
+            10u + (SF2000_BOOT_READER_CHARS_PER_LINE + 1u) * 6u + 12u);
+        }
+      /* Panned right: show a left-edge '<' so the user knows content is
+       * hidden on the left. */
+      if (hscroll != 0u && visible != 0u)
+        {
+          sf2000_nuttx_frontend_draw_text(
+            frontend, 4u, SF2000_BOOT_READER_TOP + row * SF2000_BOOT_READER_LINE_H,
+            "<", accent, background, 16u);
         }
     }
   if (file_size > (uint32_t)data_size)
@@ -692,7 +779,7 @@ static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
   sf2000_boot_draw_scrollbar(frontend, total_lines,
                              SF2000_BOOT_READER_TEXT_LINES, scroll, panel,
                              accent);
-  sf2000_boot_draw_footer(frontend, "A/B:exit UP/DOWN:scroll L/R:page",
+  sf2000_boot_draw_footer(frontend, "A/B:exit UP/DOWN:scroll L/R:pan",
                           "", panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
@@ -782,7 +869,10 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
 {
   size_t data_size = 0u;
   size_t total_lines;
+  size_t longest_line = 0u;
   size_t scroll = 0u;
+  size_t hscroll = 0u;
+  size_t line;
   uint32_t previous = 0u;
   uint32_t previous_directional = 0u;
   unsigned int repeat_ticks = 0u;
@@ -800,6 +890,18 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
     }
   sf2000_boot_reader_sanitize(g_boot_reader_data, &data_size);
   total_lines = sf2000_boot_reader_line_count(g_boot_reader_data, data_size);
+  /* The horizontal pan ceiling: the right edge must be able to reach the
+   * end of the longest line in the file. */
+  for (line = 0u; line < total_lines; line++)
+    {
+      size_t length = sf2000_boot_reader_line_length(g_boot_reader_data,
+                                                     data_size, line);
+
+      if (length > longest_line)
+        {
+          longest_line = length;
+        }
+    }
   sf2000_retained_mark("bootloader-reader-open", SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)data_size);
   sf2000_input_poll(input);
@@ -851,18 +953,28 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
         }
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_L)) != 0u)
         {
-          scroll = scroll > SF2000_BOOT_READER_TEXT_LINES ?
-                   scroll - SF2000_BOOT_READER_TEXT_LINES : 0u;
-          redraw = 1;
+          size_t step = hscroll > SF2000_BOOT_READER_CHARS_PER_LINE / 2u ?
+            SF2000_BOOT_READER_CHARS_PER_LINE / 2u : hscroll;
+
+          if (step != 0u)
+            {
+              hscroll -= step;
+              redraw = 1;
+            }
         }
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_R)) != 0u)
         {
-          size_t page = scroll + SF2000_BOOT_READER_TEXT_LINES;
+          size_t ceiling = longest_line > SF2000_BOOT_READER_CHARS_PER_LINE ?
+            longest_line - SF2000_BOOT_READER_CHARS_PER_LINE : 0u;
+          size_t step = hscroll + SF2000_BOOT_READER_CHARS_PER_LINE / 2u <
+                        ceiling ? SF2000_BOOT_READER_CHARS_PER_LINE / 2u :
+                        ceiling - hscroll;
 
-          scroll = page + SF2000_BOOT_READER_TEXT_LINES < total_lines ?
-                   page : (total_lines > SF2000_BOOT_READER_TEXT_LINES ?
-                           total_lines - SF2000_BOOT_READER_TEXT_LINES : 0u);
-          redraw = 1;
+          if (step != 0u)
+            {
+              hscroll += step;
+              redraw = 1;
+            }
         }
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_A)) != 0u ||
           (pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)
@@ -876,7 +988,7 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
       if (redraw)
         {
           sf2000_boot_draw_reader(frontend, name, g_boot_reader_data,
-                                  data_size, file_size, scroll,
+                                  data_size, file_size, scroll, hscroll,
                                   total_lines);
           redraw = 0;
         }
@@ -1088,6 +1200,46 @@ static int sf2000_boot_config_finish(void)
   return sf2000_boot_config_add("explore");
 }
 
+/* Ensure the bootloader's working area exists on the card: the
+ * system/bootloader directory and the preallocated bootlog.txt that the
+ * ROM-phase loader recovers as its N+1 log.  The ROM loader cannot create
+ * directories or files, so NuttX prepares them once; the first boot after
+ * flashing still falls back to the SD-root bootlog.txt and later boots use
+ * the new location. */
+static int sf2000_boot_ensure_system_dir(void)
+{
+  static uint8_t g_boot_log_zeros[SF2000_BOOT_LOG_SIZE]
+    __attribute__((aligned(16u)));
+  static uint8_t g_boot_log_probe[512u]
+    __attribute__((aligned(16u)));
+  size_t probe = 0u;
+
+  if (sf2000_storage_mkdir(SF2000_BOOT_SYSTEM_DIR) != 0 ||
+      sf2000_storage_mkdir(SF2000_BOOT_SYSTEM_BOOTLOADER_DIR) != 0)
+    {
+      sf2000_retained_mark("bootloader-ensure-dir",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      return -1;
+    }
+  if (sf2000_storage_read_prefix(SF2000_BOOT_LOG_PATH, g_boot_log_probe,
+                                 sizeof(g_boot_log_probe), &probe) != 0 ||
+      probe != sizeof(g_boot_log_probe))
+    {
+      memset(g_boot_log_zeros, 0, sizeof(g_boot_log_zeros));
+      if (sf2000_storage_write_file(SF2000_BOOT_LOG_PATH,
+                                    g_boot_log_zeros,
+                                    sizeof(g_boot_log_zeros)) != 0)
+        {
+          sf2000_retained_mark("bootloader-ensure-log",
+                               SF2000_RETAINED_KIND_BOOT, 1u);
+          return -1;
+        }
+      sf2000_retained_mark("bootloader-ensure-log-created",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+    }
+  return 0;
+}
+
 static int sf2000_boot_config_load(unsigned int *delay_seconds)
 {
   size_t size = 0u;
@@ -1103,9 +1255,21 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
                                sizeof(g_boot_config_data) - 1u,
                                &size) != 0 || size == 0u)
     {
-      sf2000_retained_mark("bootloader-config-missing",
+      size = 0u;
+      /* Legacy cards keep their config in bios/boot.cfg; read it so an
+       * existing setup survives the move to system/bootloader.  The first
+       * save then writes the new location and later boots read it there. */
+      if (sf2000_storage_read_file(SF2000_BOOT_CONFIG_LEGACY_PATH,
+                                   g_boot_config_data,
+                                   sizeof(g_boot_config_data) - 1u,
+                                   &size) != 0 || size == 0u)
+        {
+          sf2000_retained_mark("bootloader-config-missing",
+                               SF2000_RETAINED_KIND_BOOT, 1u);
+          return -1;
+        }
+      sf2000_retained_mark("bootloader-config-legacy",
                            SF2000_RETAINED_KIND_BOOT, 1u);
-      return -1;
     }
   g_boot_config_data[size] = '\0';
   cursor = g_boot_config_data;
@@ -1200,13 +1364,15 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
   return g_boot_option_count != 0u ? 0 : -1;
 }
 
-/* Serialize the in-memory boot list back to /media/mmcblk0/bios/boot.cfg.
+/* Serialize the in-memory boot list back to system/bootloader/boot.cfg.
  * The delay is the first line, the sort mode (when non-default) is second,
  * then one line per option, and a trailing explore entry.  The storage
  * writer rewrites an existing file in place (growing its cluster chain when
  * needed) and creates the file when the card has none, so persistence works
- * on any card with a bios/ directory.  Returns 0 on success, -1 on write
- * failure, -2 when the serialized config would exceed the read buffer. */
+ * on any card.  The working directory is ensured first so a save without a
+ * preceding successful load still lands in the right place.  Returns 0 on
+ * success, -1 on write failure, -2 when the serialized config would exceed
+ * the read buffer. */
 static int sf2000_boot_config_save(void)
 {
   static const char *const sort_names[SF2000_BOOT_SORT_COUNT] =
@@ -1245,6 +1411,12 @@ static int sf2000_boot_config_save(void)
   g_boot_config_data[offset] = '\0';
   sf2000_retained_mark("bootloader-config-save-bytes",
                        SF2000_RETAINED_KIND_BOOT, (uint32_t)offset);
+  if (sf2000_boot_ensure_system_dir() != 0)
+    {
+      sf2000_retained_mark("bootloader-config-save-nodir",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      return -1;
+    }
   result = sf2000_storage_write_file(SF2000_BOOT_CONFIG_PATH,
                                      g_boot_config_data, offset);
   if (result != 0)
@@ -2361,6 +2533,7 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   sf2000_retained_mark("bootloader-loader-handoff-cp0",
                        SF2000_RETAINED_KIND_BOOT, loader_handoff_cp0);
 
+  (void)sf2000_boot_ensure_system_dir();
   have_config = sf2000_boot_config_load(&config_delay) == 0;
   config_ms = sf2000_boot_elapsed_ms();
   if (have_config)

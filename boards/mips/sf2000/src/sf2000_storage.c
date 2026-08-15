@@ -3100,6 +3100,182 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
 #endif
 }
 
+/* Create a single-level directory through the native FAT writer, used to
+ * own the bootloader's working area (system/bootloader).  The parent
+ * directory must already exist.  The ordering keeps an interrupted create
+ * safe: the dot entries are persisted first, and the directory entry that
+ * activates the new directory is written last.  Returns 0 when the
+ * directory already exists or was created, -1 on error, -2 when a regular
+ * file occupies the name, and -3 when the parent directory is missing. */
+int sf2000_storage_mkdir(const char *path)
+{
+#if defined(SF2000_NUTTX_QEMU) || !defined(SF2000_NUTTX_STORAGE_NATIVE)
+  (void)path;
+  return -1;
+#else
+  static sf2000_u8 mkdir_scratch[SF2000_STORAGE_SECTOR]
+    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+  const struct sf2000_fatfs *fs;
+  const char *fat_path;
+  const char *slash = NULL;
+  const char *name;
+  size_t name_length;
+  size_t parent_length;
+  size_t i;
+  char parent[SF2000_STORAGE_LFN_MAX + 1u];
+  sf2000_u8 name83[11];
+  char short_name[13];
+  sf2000_u32 parent_cluster = 0u;
+  sf2000_u32 entry_sector = 0u;
+  sf2000_u32 entry_offset = 0u;
+  sf2000_u32 child_cluster;
+  sf2000_u32 child_size = 0u;
+  sf2000_u8 attribute = 0u;
+  sf2000_u32 first_sector;
+  int dir_root = 0;
+  int result;
+
+  if (path == NULL)
+    {
+      return -1;
+    }
+  fat_path = sf2000_storage_fat_path(path);
+  i = strlen(fat_path);
+  while (i != 0u && fat_path[i - 1u] == '/')
+    {
+      i--;
+    }
+  if (i == 0u)
+    {
+      /* The card root already exists. */
+      return 0;
+    }
+  for (i = 0u; fat_path[i] != '\0'; i++)
+    {
+      if (fat_path[i] == '/')
+        {
+          slash = &fat_path[i];
+        }
+    }
+  parent_length = slash != NULL ? (size_t)(slash - fat_path) : 0u;
+  if (parent_length > SF2000_STORAGE_LFN_MAX)
+    {
+      return -1;
+    }
+  memcpy(parent, fat_path, parent_length);
+  parent[parent_length] = '\0';
+  name = slash != NULL ? slash + 1u : fat_path;
+  name_length = strlen(name);
+  if (name_length == 0u ||
+      sf2000_storage_make_short_name(name, name_length, name83) != 0)
+    {
+      return -1;
+    }
+  sf2000_mark_path("md", path);
+  if (sf2000_storage_snapshot_fs(&fs) != 0)
+    {
+      sf2000_retained_mark("nuttx-storage-mkdir-mount",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      return -1;
+    }
+  if (sf2000_storage_resolve_directory(fs, parent, &parent_cluster,
+                                       &dir_root) != 0)
+    {
+      sf2000_retained_mark("nuttx-storage-mkdir-parent",
+                           SF2000_RETAINED_KIND_BOOT,
+                           sf2000_storage_path_hash(parent));
+      return -3;
+    }
+  if (sf2000_storage_find_component(
+        fs, parent_cluster, dir_root, name, name_length, short_name,
+        sizeof(short_name), &child_cluster, &attribute, &child_size, NULL,
+        NULL) == 0)
+    {
+      /* The name is taken: a directory is fine, a regular file is not. */
+      if ((attribute & SF2000_FAT_ATTR_DIRECTORY) != 0u)
+        {
+          return 0;
+        }
+      sf2000_retained_mark("nuttx-storage-mkdir-conflict",
+                           SF2000_RETAINED_KIND_BOOT,
+                           sf2000_storage_path_hash(name));
+      return -2;
+    }
+  result = sf2000_storage_dir_free_slot(
+    fs, parent_cluster, dir_root, &entry_sector, &entry_offset,
+    mkdir_scratch);
+  if (result == 0 && !(dir_root && fs->fs_type == 2u))
+    {
+      result = sf2000_storage_dir_extend(
+        fs, parent_cluster, &entry_sector, &entry_offset, mkdir_scratch);
+    }
+  if (result != 1)
+    {
+      sf2000_retained_mark("nuttx-storage-mkdir-dirfull",
+                           SF2000_RETAINED_KIND_BOOT,
+                           ((sf2000_u32)dir_root << 24) | parent_cluster);
+      return -1;
+    }
+  child_cluster = (sf2000_u32)sf2000_storage_alloc_cluster(
+    fs, 2u, mkdir_scratch);
+  if (child_cluster == 0u)
+    {
+      sf2000_retained_mark("nuttx-storage-mkdir-full",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      return -5;
+    }
+  /* Data first: the '.' and '..' dot entries in the new directory.  The
+   * parent of the root is the root itself, which resolve_directory already
+   * returned (dirbase on FAT32, 0 on FAT16/12). */
+  first_sector = (sf2000_u32)((sf2000_u64)fs->database +
+                              (sf2000_u64)(child_cluster - 2u) *
+                              fs->csize);
+  {
+    static const sf2000_u8 dot_name[11] =
+      { '.', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const sf2000_u8 dotdot_name[11] =
+      { '.', '.', 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    result = sf2000_storage_write_dir_entry(
+      fs, first_sector, 0u, dot_name, SF2000_FAT_ATTR_DIRECTORY,
+      child_cluster, 0u, mkdir_scratch);
+    if (result != 0)
+      {
+        sf2000_retained_mark("nuttx-storage-mkdir-dot",
+                             SF2000_RETAINED_KIND_BOOT,
+                             (sf2000_u32)result);
+        return result;
+      }
+    result = sf2000_storage_write_dir_entry(
+      fs, first_sector, 32u, dotdot_name, SF2000_FAT_ATTR_DIRECTORY,
+      parent_cluster, 0u, mkdir_scratch);
+    if (result != 0)
+      {
+        sf2000_retained_mark("nuttx-storage-mkdir-dotdot",
+                             SF2000_RETAINED_KIND_BOOT,
+                             (sf2000_u32)result);
+        return result;
+      }
+  }
+  /* Activate the new directory last. */
+  result = sf2000_storage_write_dir_entry(
+    fs, entry_sector, entry_offset, name83, SF2000_FAT_ATTR_DIRECTORY,
+    child_cluster, 0u, mkdir_scratch);
+  if (result != 0)
+    {
+      sf2000_retained_mark("nuttx-storage-mkdir-entry",
+                           SF2000_RETAINED_KIND_BOOT,
+                           entry_sector | ((sf2000_u32)result << 24));
+      sf2000_storage_cache_reset();
+      return result;
+    }
+  sf2000_storage_cache_reset();
+  sf2000_retained_mark("nuttx-storage-mkdir-ok",
+                       SF2000_RETAINED_KIND_BOOT, child_cluster);
+  return 0;
+#endif
+}
+
 int sf2000_storage_list_directory(const char *path,
                                   struct sf2000_storage_entry *entries,
                                   size_t capacity, size_t *count)

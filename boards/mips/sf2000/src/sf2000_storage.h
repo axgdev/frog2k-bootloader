@@ -38,6 +38,12 @@ int sf2000_storage_read_prefix(const char *path, void *destination,
 int sf2000_storage_write_file(const char *path, const void *data,
                               size_t size);
 
+/* Create a single-level directory through the native FAT writer (parent
+ * must exist).  Returns 0 when the directory already exists or was created,
+ * -1 on error, -2 when a regular file occupies the name, and -3 when the
+ * parent directory is missing. */
+int sf2000_storage_mkdir(const char *path);
+
 unsigned int sf2000_storage_path_hash(const char *path);
 
 /* Total wall-clock time spent inside the native mount path (including any
