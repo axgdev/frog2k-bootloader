@@ -133,6 +133,7 @@ static uint32_t g_storage_mount_elapsed_ms;
 static sf2000_u8 g_storage_compare_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static unsigned int g_storage_compare_count;
+static sf2000_u8 g_storage_compare_match;
 
 extern int sf2000_stock_disk_read(uint8_t drive, void *buffer,
                                   uint32_t sector, uint32_t count);
@@ -499,6 +500,11 @@ static void sf2000_storage_compare_sector(sf2000_u32 sector,
                            SF2000_RETAINED_KIND_BOOT,
                            memcmp(native, g_storage_compare_sector,
                                   SF2000_STORAGE_SECTOR) == 0 ? 1u : 2u);
+      if (memcmp(native, g_storage_compare_sector,
+                 SF2000_STORAGE_SECTOR) == 0)
+        {
+          g_storage_compare_match = 1u;
+        }
     }
   else
     {
@@ -3224,12 +3230,58 @@ int sf2000_storage_mkdir(const char *path)
                            SF2000_RETAINED_KIND_BOOT, 1u);
       return -5;
     }
-  /* Data first: the '.' and '..' dot entries in the new directory.  The
-   * parent of the root is the root itself, which resolve_directory already
-   * returned (dirbase on FAT32, 0 on FAT16/12). */
+  /* Data first: zero the first sector of the new cluster, then persist the
+   * '.' and '..' dot entries.  A freshly allocated cluster can hold stale
+   * card data (a freed cluster is not zeroed by every tool), and leftover
+   * bytes after the dot entries would be misread as directory entries and
+   * reported as corrupt files by fsck (run 332).  Zeroing the first sector
+   * is sufficient: its slot-0 end marker (0x00) stops every directory scan,
+   * so the raw bytes in the remaining sectors are never interpreted as
+   * entries (the same rule dir_extend relies on).  The parent of the root
+   * is the root itself, which resolve_directory already returned (dirbase
+   * on FAT32, 0 on FAT16/12). */
   first_sector = (sf2000_u32)((sf2000_u64)fs->database +
                               (sf2000_u64)(child_cluster - 2u) *
                               fs->csize);
+  {
+    sf2000_u8 *alias = (sf2000_u8 *)((uintptr_t)g_storage_write_sector +
+                                     0x20000000u);
+    int pad;
+
+    memset(alias, 0, SF2000_STORAGE_SECTOR);
+    sf2000_watchdog_storage_begin(first_sector);
+    result = sf2000_sdio_write(fs->pdrv, g_storage_write_sector,
+                               first_sector, 1u);
+    sf2000_watchdog_storage_end(first_sector, result);
+    if (result == 0)
+      {
+        /* The write source was built through the uncached alias, so verify
+         * the read-back against zero through a separate buffer (the
+         * write_file path uses the same rule). */
+        sf2000_watchdog_storage_begin(first_sector);
+        result = sf2000_sdio_read(fs->pdrv, mkdir_scratch, first_sector, 1u);
+        sf2000_watchdog_storage_end(first_sector, result);
+        for (pad = 0; result == 0 && pad < SF2000_STORAGE_SECTOR; pad++)
+          {
+            if (mkdir_scratch[pad] != 0u)
+              {
+                result = -4;
+                break;
+              }
+          }
+      }
+    if (result != 0)
+      {
+        /* The cluster is already FAT-allocated here, so failing leaves it
+         * marked used with no directory entry (a lost cluster, cosmetic
+         * versus the corruption it prevents); unwinding the FAT chain on
+         * a card-write failure is not worth the added failure-path code. */
+        sf2000_retained_mark("nuttx-storage-mkdir-zero",
+                             SF2000_RETAINED_KIND_BOOT, first_sector);
+        sf2000_storage_cache_reset();
+        return result;
+      }
+  }
   {
     static const sf2000_u8 dot_name[11] =
       { '.', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -3446,18 +3498,6 @@ int sf2000_storage_list_directory(const char *path,
           sf2000_retained_mark("nuttx-storage-unique",
                                SF2000_RETAINED_KIND_BOOT, unique_reads);
 
-          /* Keep the long-name assertions useful after the stress pass has
-           * filled the retained journal.  Normal builds do not compile this
-           * block, and the browser has already decoded these names above. */
-          if (result == 0)
-            {
-              size_t path_index;
-
-              for (path_index = 0u; path_index < *count; path_index++)
-                {
-                  sf2000_mark_path("ex", entries[path_index].name);
-              }
-            }
         }
 
         {
@@ -3609,6 +3649,132 @@ int sf2000_storage_list_directory(const char *path,
                                SF2000_RETAINED_KIND_BOOT, grow_status);
         }
 
+        {
+          /* mkdir regression (run 332): a freshly allocated directory
+           * cluster can contain stale card data, because freed clusters are
+           * not zeroed by every tool, and leftover bytes after the dot
+           * entries are then misread as directory entries and reported as
+           * corrupt files by fsck.  Plant 0xa5 garbage in the first free
+           * cluster (the one the next mkdir will claim), create a
+           * directory there, and require the created directory to be
+           * clean: dot entries present and slot 2 an end marker.  Before
+           * the fix, slot 2 retained the planted garbage and the check
+           * failed. */
+          static uint8_t mkdir_done;
+          static sf2000_u8 mkdir_poison[SF2000_STORAGE_SECTOR]
+            __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+          static sf2000_u8 mkdir_check[SF2000_STORAGE_SECTOR]
+            __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+          sf2000_u32 mkdir_status = 0u;
+
+          if (!mkdir_done)
+            {
+              sf2000_u32 poison_cluster = 0u;
+
+              mkdir_done = 1u;
+              for (poison_cluster = 2u; poison_cluster < fs->n_fatent;
+                   poison_cluster++)
+                {
+                  sf2000_u32 poison_value = 0u;
+
+                  if (sf2000_storage_fat_read_value(
+                        fs, poison_cluster, &poison_value,
+                        mkdir_check) != 0)
+                    {
+                      poison_cluster = fs->n_fatent;
+                      break;
+                    }
+                  if (poison_value == 0u)
+                    {
+                      break;
+                    }
+                }
+              if (poison_cluster < fs->n_fatent)
+                {
+                  sf2000_u8 *poison_alias =
+                    (sf2000_u8 *)((uintptr_t)mkdir_poison + 0x20000000u);
+                  sf2000_u32 poison_sector = fs->database +
+                    (poison_cluster - 2u) * fs->csize;
+                  int mkdir_result;
+
+                  /* Poison only the first sector: that is where the dot
+                   * entries land and where leftover garbage becomes corrupt
+                   * entries; the end-marker invariant makes deeper sectors
+                   * unreachable, and one sector keeps the marker budget
+                   * small.  The coupling is deliberate: alloc_cluster takes
+                   * the first free FAT entry, so the next mkdir claims
+                   * exactly the cluster this test just poisoned. */
+                  memset(poison_alias, 0xa5, SF2000_STORAGE_SECTOR);
+                  sf2000_watchdog_storage_begin(poison_sector);
+                  mkdir_result = sf2000_sdio_write(
+                    fs->pdrv, mkdir_poison, poison_sector, 1u);
+                  sf2000_watchdog_storage_end(poison_sector, mkdir_result);
+                  if (mkdir_result == 0)
+                    {
+                      mkdir_result = sf2000_storage_mkdir(
+                        "/media/mmcblk0/sf2000/BOOTDIR");
+                      if (mkdir_result == 0)
+                        {
+                          sf2000_u32 check_cluster = 0u;
+                          int check_root = 0;
+                          int check_result = sf2000_storage_resolve_directory(
+                            fs, "/media/mmcblk0/sf2000/BOOTDIR",
+                            &check_cluster, &check_root);
+
+                          if (check_result == 0 &&
+                              check_cluster >= 2u &&
+                              check_cluster < fs->n_fatent &&
+                              sf2000_storage_read_sector(
+                                fs, fs->database +
+                                (check_cluster - 2u) * fs->csize,
+                                mkdir_check) == 0 &&
+                              mkdir_check[0] == '.' &&
+                              mkdir_check[11] ==
+                                SF2000_FAT_ATTR_DIRECTORY &&
+                              mkdir_check[32] == '.' &&
+                              mkdir_check[33] == '.' &&
+                              mkdir_check[43] ==
+                                SF2000_FAT_ATTR_DIRECTORY &&
+                              mkdir_check[64] == 0u)
+                            {
+                              mkdir_status = 1u;
+                            }
+                          else
+                            {
+                              mkdir_status = 4u;
+                            }
+                        }
+                      else
+                        {
+                          mkdir_status = 2u;
+                        }
+                    }
+                  else
+                    {
+                      mkdir_status = 3u;
+                    }
+                }
+              sf2000_storage_cache_reset();
+            }
+          sf2000_retained_mark("nuttx-storage-test-mkdir",
+                               SF2000_RETAINED_KIND_BOOT, mkdir_status);
+        }
+
+        /* Re-mark the root entry names last, immediately before the summary
+         * marks: the QEMU progress dump is incremental and can skip mid-run
+         * markers once the ring wraps, and these names are what the smoke
+         * asserts.  The browser has already decoded them above, so this is
+         * test-only duplicate traffic. */
+        if (result == 0)
+          {
+            size_t path_index;
+
+            for (path_index = 0u; path_index < *count; path_index++)
+              {
+                sf2000_mark_path("ex", entries[path_index].name);
+              }
+          }
+
         /* The detailed markers above are useful during a short run, but the
          * stress pass can wrap the retained journal.  Repeat the essential
          * results after all high-volume reads so QEMU and a quick power-cycle
@@ -3636,6 +3802,15 @@ int sf2000_storage_list_directory(const char *path,
                              SF2000_RETAINED_KIND_BOOT, stress_passes);
         sf2000_retained_mark("nuttx-storage-test-unique",
                              SF2000_RETAINED_KIND_BOOT, unique_reads);
+#ifdef SF2000_NUTTX_STORAGE_COMPARE
+        /* The per-read compare breadcrumbs can be evicted by the dump
+         * window when the stress pass exceeds the model's per-second
+         * progress budget; re-mark the durable aggregate result here with
+         * the other summary facts. */
+        sf2000_retained_mark("nuttx-storage-compare",
+                             SF2000_RETAINED_KIND_BOOT,
+                             g_storage_compare_match != 0u ? 1u : 0u);
+#endif
 #ifdef SF2000_NUTTX_STORAGE_NATIVE
         sf2000_retained_mark("nuttx-storage-backend",
                              SF2000_RETAINED_KIND_BOOT, 1u);

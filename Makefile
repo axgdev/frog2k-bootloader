@@ -476,6 +476,11 @@ qemu-stock-chain-smoke: FORCE
 		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000001 name=nuttx-storage-test-grow' \
 		$(QEMU_STOCK_CHAIN_LOG)
+	# mkdir must zero the freshly allocated directory cluster: the test
+	# poisons a free cluster with garbage and requires the directory
+	# created there to be clean (run 332 corrupted system/ otherwise).
+	grep -q 'value=0x00000001 name=nuttx-storage-test-mkdir' \
+		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-open' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
 	if grep -q 'value=0x00800010 name=nuttx-sdio-cache-fixed' \
