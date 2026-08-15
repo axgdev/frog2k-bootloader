@@ -30,6 +30,14 @@ int sf2000_storage_read_file(const char *path, void *destination,
 int sf2000_storage_read_prefix(const char *path, void *destination,
                                size_t capacity, size_t *size);
 
+/* Rewrite an existing regular file in place (same size or smaller) through
+ * the native memory-to-card DMA engine.  Growing the cluster chain is not
+ * supported (-2) because it would require FAT allocation.  Data sectors are
+ * written before the directory-entry size field, so an interrupted write
+ * leaves the old size rather than a corrupt filesystem. */
+int sf2000_storage_write_file(const char *path, const void *data,
+                              size_t size);
+
 unsigned int sf2000_storage_path_hash(const char *path);
 
 /* Total wall-clock time spent inside the native mount path (including any

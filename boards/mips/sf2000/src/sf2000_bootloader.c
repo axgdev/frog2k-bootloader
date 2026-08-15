@@ -46,6 +46,13 @@
 #define SF2000_BOOT_PROBE_BYTES 0x1020u
 #define SF2000_BOOT_CONFIRM_TIMEOUT_MS 10000u
 
+/* Explorer sort modes, persisted as sort= in boot.cfg.  Dirs-first is the
+ * default so directories always sit above files, each group alphabetical. */
+#define SF2000_BOOT_SORT_DIRS 0u
+#define SF2000_BOOT_SORT_NAME 1u
+#define SF2000_BOOT_SORT_NONE 2u
+#define SF2000_BOOT_SORT_COUNT 3u
+
 /* These are the exact virtual addresses used by MuFrog/Unifrog fastboot.
  * The physical range is 0x07000000..0x07fe0000; the KSEG0 aliases are
  * intentional because the vendor loader reads the staged file there and
@@ -121,11 +128,78 @@ struct sf2000_boot_option
 
 static struct sf2000_boot_option g_boot_options[SF2000_BOOT_OPTION_CAP];
 static size_t g_boot_option_count;
+static unsigned int g_boot_config_delay = 2u;
+static unsigned int g_boot_sort_mode = SF2000_BOOT_SORT_DIRS;
 
 static int sf2000_boot_is_root(void)
 {
   return strcmp(g_boot_path, "/media/mmcblk0/") == 0 ||
          strcmp(g_boot_path, "/media/mmcblk0") == 0;
+}
+
+static int sf2000_boot_compare_ci(const char *left, const char *right)
+{
+  while (*left != '\0' && *right != '\0')
+    {
+      char left_char = *left++;
+      char right_char = *right++;
+
+      if (left_char >= 'A' && left_char <= 'Z')
+        left_char = (char)(left_char + ('a' - 'A'));
+      if (right_char >= 'A' && right_char <= 'Z')
+        right_char = (char)(right_char + ('a' - 'A'));
+      if (left_char != right_char)
+        return left_char < right_char ? -1 : 1;
+    }
+  if (*left == '\0' && *right == '\0')
+    return 0;
+  return *left == '\0' ? -1 : 1;
+}
+
+/* Returns 1 when `entry` belongs before `other` in the active sort mode.
+ * Dirs-first keeps directories above files and sorts each group by name;
+ * name mode sorts everything alphabetically; none keeps FAT directory
+ * order (the pre-sort behavior). */
+static int sf2000_boot_sort_before(const struct sf2000_storage_entry *entry,
+                                   const struct sf2000_storage_entry *other)
+{
+  int name_order;
+
+  if (g_boot_sort_mode == SF2000_BOOT_SORT_NONE)
+    return 0;
+  name_order = sf2000_boot_compare_ci(entry->name, other->name);
+  if (g_boot_sort_mode == SF2000_BOOT_SORT_DIRS)
+    {
+      if (entry->directory && !other->directory)
+        return 1;
+      if (!entry->directory && other->directory)
+        return 0;
+    }
+  return name_order < 0;
+}
+
+/* Stable insertion sort over the in-memory entry array.  The listing is at
+ * most SF2000_BOOT_ENTRY_CAP entries, so an O(n^2) sort is trivially fast
+ * (the durable boot diag shows the whole listing at ~4 ms). */
+static void sf2000_boot_sort_entries(size_t count)
+{
+  size_t i;
+
+  if (g_boot_sort_mode == SF2000_BOOT_SORT_NONE || count < 2u)
+    return;
+  for (i = 1u; i < count; i++)
+    {
+      struct sf2000_storage_entry entry = g_boot_entries[i];
+      size_t j = i;
+
+      while (j != 0u &&
+             sf2000_boot_sort_before(&entry, &g_boot_entries[j - 1u]))
+        {
+          g_boot_entries[j] = g_boot_entries[j - 1u];
+          j--;
+        }
+      g_boot_entries[j] = entry;
+    }
 }
 
 static int sf2000_boot_reload(size_t *count)
@@ -141,6 +215,7 @@ static int sf2000_boot_reload(size_t *count)
       strcpy(g_boot_status, "Waiting for storage...");
       return -1;
     }
+  sf2000_boot_sort_entries(*count);
   g_boot_status[0] = '\0';
   return 0;
 }
@@ -272,7 +347,8 @@ static void sf2000_boot_draw(struct sf2000_nuttx_frontend *frontend,
         muted, background, 292u);
     }
   sf2000_boot_draw_scrollbar(frontend, count, visible, first, panel, accent);
-  sf2000_boot_draw_footer(frontend, "A:open/boot  B:back  L/R:page",
+  sf2000_boot_draw_footer(frontend,
+                          "A:open/boot B:back L/R:page Y:add SELECT:sort",
                           g_boot_status, panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
@@ -310,7 +386,8 @@ static void sf2000_boot_draw_options(
     }
   sf2000_boot_draw_scrollbar(frontend, g_boot_option_count, visible, first,
                              panel, accent);
-  sf2000_boot_draw_footer(frontend, "A:boot  B:explore  UP/DOWN:move",
+  sf2000_boot_draw_footer(frontend,
+                          "A:boot B:explore X/Y:move SELECT:remove",
                           g_boot_status, panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
@@ -646,6 +723,7 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
 
   g_boot_option_count = 0u;
   memset(g_boot_options, 0, sizeof(g_boot_options));
+  g_boot_sort_mode = SF2000_BOOT_SORT_DIRS;
   if (sf2000_storage_read_file(SF2000_BOOT_CONFIG_PATH,
                                g_boot_config_data,
                                sizeof(g_boot_config_data) - 1u,
@@ -700,7 +778,23 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
             }
           if (delay_seconds != NULL)
             *delay_seconds = (unsigned int)parsed;
+          g_boot_config_delay = (unsigned int)parsed;
           have_delay = 1;
+          continue;
+        }
+      if (strncmp(trimmed, "sort=", 5u) == 0)
+        {
+          const char *value = trimmed + 5u;
+
+          if (sf2000_boot_text_equal_ci(value, "dirs"))
+            g_boot_sort_mode = SF2000_BOOT_SORT_DIRS;
+          else if (sf2000_boot_text_equal_ci(value, "name"))
+            g_boot_sort_mode = SF2000_BOOT_SORT_NAME;
+          else if (sf2000_boot_text_equal_ci(value, "none"))
+            g_boot_sort_mode = SF2000_BOOT_SORT_NONE;
+          sf2000_retained_mark("bootloader-config-sort",
+                               SF2000_RETAINED_KIND_BOOT,
+                               g_boot_sort_mode);
           continue;
         }
       if (sf2000_boot_config_add(trimmed) != 0)
@@ -730,6 +824,185 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
                        SF2000_RETAINED_KIND_BOOT,
                        (uint32_t)g_boot_option_count);
   return g_boot_option_count != 0u ? 0 : -1;
+}
+
+/* Serialize the in-memory boot list back to /media/mmcblk0/bios/boot.cfg.
+ * The delay is the first line, the sort mode (when non-default) is second,
+ * then one line per option, and a trailing explore entry.  The rewrite is
+ * in-place and same-or-smaller only: sf2000_storage_write_file refuses to
+ * grow the file's cluster chain, which is what keeps this safe on a card
+ * with unsaved game state.  Returns 0 on success, -1 on write failure, -2
+ * when the serialized config would exceed the read buffer. */
+static int sf2000_boot_config_save(void)
+{
+  static const char *const sort_names[SF2000_BOOT_SORT_COUNT] =
+    { "dirs", "name", "none" };
+  size_t offset = 0u;
+  size_t i;
+  int result;
+
+  offset += (size_t)snprintf(g_boot_config_data + offset,
+                             sizeof(g_boot_config_data) - offset,
+                             "%u\n", g_boot_config_delay);
+  if (offset >= sizeof(g_boot_config_data))
+    return -2;
+  if (g_boot_sort_mode < SF2000_BOOT_SORT_COUNT)
+    {
+      offset += (size_t)snprintf(g_boot_config_data + offset,
+                                 sizeof(g_boot_config_data) - offset,
+                                 "sort=%s\n", sort_names[g_boot_sort_mode]);
+    }
+  for (i = 0u; i < g_boot_option_count && offset < sizeof(g_boot_config_data);
+       i++)
+    {
+      size_t line_length = strlen(g_boot_options[i].text);
+
+      if (offset + line_length + 2u >= sizeof(g_boot_config_data))
+        return -2;
+      memcpy(g_boot_config_data + offset, g_boot_options[i].text,
+             line_length);
+      offset += line_length;
+      g_boot_config_data[offset++] = '\n';
+    }
+  if (offset + 9u >= sizeof(g_boot_config_data))
+    return -2;
+  memcpy(g_boot_config_data + offset, "explore\n", 8u);
+  offset += 8u;
+  g_boot_config_data[offset] = '\0';
+  sf2000_retained_mark("bootloader-config-save-bytes",
+                       SF2000_RETAINED_KIND_BOOT, (uint32_t)offset);
+  result = sf2000_storage_write_file(SF2000_BOOT_CONFIG_PATH,
+                                     g_boot_config_data, offset);
+  if (result != 0)
+    {
+      sf2000_retained_mark("bootloader-config-save-fail",
+                           SF2000_RETAINED_KIND_BOOT,
+                           (uint32_t)-result);
+      return result;
+    }
+  sf2000_retained_mark("bootloader-config-saved",
+                       SF2000_RETAINED_KIND_BOOT, (uint32_t)offset);
+  return 0;
+}
+
+/* Map a boot.cfg persistence result to a one-line status message. */
+static void sf2000_boot_config_save_status(int result, const char *success)
+{
+  if (result == 0)
+    {
+      strcpy(g_boot_status, success);
+    }
+  else if (result == -3)
+    {
+      strcpy(g_boot_status, "No boot.cfg on card");
+    }
+  else if (result == -2)
+    {
+      strcpy(g_boot_status, "boot.cfg too large");
+    }
+  else
+    {
+      strcpy(g_boot_status, "boot.cfg write failed");
+    }
+}
+
+/* Append the selected explorer file to the boot list.  The persisted line is
+ * the path relative to the card root so a hand-edited boot.cfg keeps its
+ * shape; sf2000_boot_option_path() maps it back to a full path on load. */
+static int sf2000_boot_add_to_options(const char *name)
+{
+  static const char root[] = "/media/mmcblk0/";
+  size_t root_length = strlen(root);
+  char relative[SF2000_BOOT_PATH_MAX];
+  struct sf2000_boot_option *option;
+  size_t relative_length;
+
+  size_t i;
+
+  if (g_boot_option_count >=
+      sizeof(g_boot_options) / sizeof(g_boot_options[0]))
+    return -1;
+  if (sf2000_boot_child_path(relative, sizeof(relative), name) != 0)
+    return -1;
+  if (strncmp(relative, root, root_length) == 0)
+    memmove(relative, relative + root_length,
+            strlen(relative) - root_length + 1u);
+  else if (relative[0] == '/')
+    memmove(relative, relative + 1u, strlen(relative));
+  relative_length = strlen(relative);
+  if (relative_length == 0u ||
+      relative_length > SF2000_BOOT_OPTION_TEXT_MAX)
+    return -1;
+  /* Skip a duplicate: the same system should not appear twice in the list. */
+  for (i = 0u; i < g_boot_option_count; i++)
+    {
+      if (sf2000_boot_text_equal_ci(g_boot_options[i].text, relative))
+        return 1;
+    }
+  option = &g_boot_options[g_boot_option_count++];
+  memset(option, 0, sizeof(*option));
+  strcpy(option->text, relative);
+  if (sf2000_boot_option_path(option->path, sizeof(option->path),
+                              relative) != 0)
+    {
+      g_boot_option_count--;
+      return -1;
+    }
+  sf2000_retained_mark("bootloader-option-added",
+                       SF2000_RETAINED_KIND_BOOT,
+                       sf2000_storage_path_hash(relative));
+  return 0;
+}
+
+/* Move a boot-list entry one position up (-1) or down (+1).  The explore
+ * sentinel is pinned last by sf2000_boot_config_finish on load, so moves
+ * never cross it. */
+static int sf2000_boot_option_move(size_t *selected, int direction)
+{
+  size_t index = *selected;
+
+  if (index >= g_boot_option_count || g_boot_options[index].explore)
+    return -1;
+  if (direction < 0)
+    {
+      if (index == 0u)
+        return -1;
+      {
+        struct sf2000_boot_option option = g_boot_options[index];
+
+        g_boot_options[index] = g_boot_options[index - 1u];
+        g_boot_options[index - 1u] = option;
+      }
+      (*selected)--;
+    }
+  else
+    {
+      if (index + 1u >= g_boot_option_count ||
+          g_boot_options[index + 1u].explore)
+        return -1;
+      {
+        struct sf2000_boot_option option = g_boot_options[index];
+
+        g_boot_options[index] = g_boot_options[index + 1u];
+        g_boot_options[index + 1u] = option;
+      }
+      (*selected)++;
+    }
+  return 0;
+}
+
+/* Remove a boot-list entry (never the explore sentinel). */
+static int sf2000_boot_option_remove(size_t selected)
+{
+  size_t i;
+
+  if (selected >= g_boot_option_count ||
+      g_boot_options[selected].explore)
+    return -1;
+  for (i = selected + 1u; i < g_boot_option_count; i++)
+    g_boot_options[i - 1u] = g_boot_options[i];
+  g_boot_option_count--;
+  return 0;
 }
 
 static int sf2000_boot_is_file(const struct sf2000_storage_entry *entry)
@@ -1467,6 +1740,62 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
                      selected + visible : g_boot_option_count - 1u;
           redraw = 1;
         }
+      /* Boot-list editing: X moves the selected entry up, Y moves it down,
+       * SELECT removes it.  Every change is persisted to boot.cfg
+       * immediately so a power loss cannot lose the edited boot order. */
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_X)) != 0u)
+        {
+          int save_result;
+
+          if (sf2000_boot_option_move(&selected, -1) == 0)
+            {
+              save_result = sf2000_boot_config_save();
+              sf2000_boot_config_save_status(save_result,
+                                             "Moved up - saved");
+            }
+          else
+            {
+              strcpy(g_boot_status, "Cannot move up");
+            }
+          redraw = 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_Y)) != 0u)
+        {
+          int save_result;
+
+          if (sf2000_boot_option_move(&selected, 1) == 0)
+            {
+              save_result = sf2000_boot_config_save();
+              sf2000_boot_config_save_status(save_result,
+                                             "Moved down - saved");
+            }
+          else
+            {
+              strcpy(g_boot_status, "Cannot move down");
+            }
+          redraw = 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_SELECT)) != 0u)
+        {
+          int save_result;
+
+          if (sf2000_boot_option_remove(selected) == 0)
+            {
+              if (selected >= g_boot_option_count &&
+                  g_boot_option_count != 0u)
+                {
+                  selected = g_boot_option_count - 1u;
+                }
+              save_result = sf2000_boot_config_save();
+              sf2000_boot_config_save_status(save_result,
+                                             "Removed - saved");
+            }
+          else
+            {
+              strcpy(g_boot_status, "Cannot remove explore");
+            }
+          redraw = 1;
+        }
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)
         {
           sf2000_retained_mark("bootloader-config-explore",
@@ -1722,6 +2051,78 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
         {
           selected = selected + visible < count ? selected + visible :
                     count - 1u;
+          redraw = 1;
+        }
+      /* SELECT cycles the explorer sort mode (dirs-first, name, directory
+       * order) and persists it to boot.cfg; Y adds the selected file to the
+       * boot list.  Both writes are in-place and keep the current options. */
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_SELECT)) != 0u)
+        {
+          static const char *const sort_status[SF2000_BOOT_SORT_COUNT] =
+            { "Sort: Dirs first", "Sort: Name", "Sort: Directory order" };
+          size_t sort_selected = selected;
+          int save_result;
+
+          if (count != 0u && sort_selected < count)
+            {
+              sort_selected = (size_t)-1;
+              /* Keep the same file under the cursor when the order changes:
+               * remember its name, re-sort, then re-locate it. */
+              {
+                char selected_name[SF2000_STORAGE_NAME_MAX + 1u];
+                size_t i;
+
+                strcpy(selected_name, g_boot_entries[selected].name);
+                g_boot_sort_mode =
+                  (g_boot_sort_mode + 1u) % SF2000_BOOT_SORT_COUNT;
+                sf2000_boot_sort_entries(count);
+                for (i = 0u; i < count; i++)
+                  {
+                    if (strcmp(g_boot_entries[i].name, selected_name) == 0)
+                      {
+                        sort_selected = i;
+                        break;
+                      }
+                  }
+              }
+              if (sort_selected != (size_t)-1)
+                selected = sort_selected;
+            }
+          else
+            {
+              g_boot_sort_mode =
+                (g_boot_sort_mode + 1u) % SF2000_BOOT_SORT_COUNT;
+            }
+          save_result = sf2000_boot_config_save();
+          sf2000_boot_config_save_status(save_result,
+                                          sort_status[g_boot_sort_mode]);
+          sf2000_retained_mark("bootloader-sort-mode",
+                               SF2000_RETAINED_KIND_BOOT, g_boot_sort_mode);
+          redraw = 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_Y)) != 0u &&
+          count != 0u && selected < count &&
+          sf2000_boot_is_file(&g_boot_entries[selected]))
+        {
+          int add_result;
+          int save_result;
+
+          add_result = sf2000_boot_add_to_options(
+            g_boot_entries[selected].name);
+          if (add_result == 1)
+            {
+              strcpy(g_boot_status, "Already in boot list");
+            }
+          else if (add_result != 0)
+            {
+              strcpy(g_boot_status, "Boot list is full");
+            }
+          else
+            {
+              save_result = sf2000_boot_config_save();
+              sf2000_boot_config_save_status(save_result,
+                                             "Added to boot list");
+            }
           redraw = 1;
         }
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)

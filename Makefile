@@ -462,6 +462,10 @@ qemu-stock-chain-smoke: FORCE
 	grep -q 'value=0x00000003 name=nuttx-storage-test-probe' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000001 name=nuttx-storage-test-manual' \
 		$(QEMU_STOCK_CHAIN_LOG)
+	# The native memory-to-card DMA write path (CMD24, 0x24/0x2c pair) must
+	# round-trip a same-length rewrite of an existing file and restore it.
+	grep -q 'value=0x00000001 name=nuttx-storage-test-write' \
+		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-open' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
 	if grep -q 'value=0x00800010 name=nuttx-sdio-cache-fixed' \

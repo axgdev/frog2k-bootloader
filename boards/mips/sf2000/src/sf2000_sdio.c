@@ -95,8 +95,18 @@
 #define SF2000_SDIO_NATIVE_MAX_BLOCKS  128u
 #define SF2000_SDIO_NATIVE_OCR         0x40ff8000u
 #define SF2000_SDIO_NATIVE_DMA_START   0x01u
+/* The memory-to-card DMA engine starts with 3 (Linux hc15_start_dma:
+ * data->flags & MMC_DATA_READ ? 0x01 : 0x03); writing 1 for a write would
+ * arm the card-to-memory engine with a stale read address. */
+#define SF2000_SDIO_NATIVE_DMA_START_WRITE 0x03u
 #define SF2000_SDIO_NATIVE_DMA_DONE    0x40u
 #define SF2000_SDIO_NATIVE_DMA_ERROR   0x80u
+/* Post-write card busy window.  The data phase completes when the
+ * controller has handed the block to the card; DAT0 then stays low while
+ * the card programs its flash.  A follow-up command issued inside that
+ * window can be rejected by the card, so hold one millisecond before the
+ * next command on this rare, small-file path (boot.cfg). */
+#define SF2000_SDIO_NATIVE_WRITE_BUSY_US 1000u
 #define SF2000_SDIO_NATIVE_PHYS_MASK   0x1fffffffu
 
 enum sf2000_sdio_native_response
@@ -129,6 +139,7 @@ struct sf2000_sdio_native_state
 static struct sf2000_sdio_native_state g_sf2000_sdio_native;
 static uint32_t g_sf2000_sdio_native_commands;
 static uint32_t g_sf2000_sdio_native_reads;
+static uint32_t g_sf2000_sdio_native_writes;
 static uint32_t g_sf2000_sdio_native_waits;
 static uint32_t g_sf2000_sdio_native_recoveries;
 
@@ -1766,6 +1777,94 @@ static int sf2000_sdio_native_transfer(void *buffer, uint32_t sector,
   return result;
 }
 
+/* Memory-to-card data phase, mirroring sf2000_sdio_native_transfer with the
+ * write register pair and the write command encoding.  The HC15xx exposes
+ * independent DMA pairs: 0x20/0x28 for card-to-memory, 0x24/0x2c for
+ * memory-to-card, and the engine is armed through the same DMA_CTRL byte
+ * with a different start value (3 for writes).  Linux writes the data-write
+ * bit into the command index as well (hc15_run_command: !read_data ->
+ * cmdidx |= 0x80), so the 0x80 bit distinguishes a write data phase from a
+ * read data phase, mirroring the no-data bit used for CMD55/CMD12. */
+static int sf2000_sdio_native_transfer_write(const void *buffer,
+                                             uint32_t sector,
+                                             uint32_t count)
+{
+  uintptr_t start = (uintptr_t)buffer;
+  uint32_t physical = (uint32_t)(start & SF2000_SDIO_NATIVE_PHYS_MASK);
+  uint32_t argument = sector;
+  uint32_t length = count * SF2000_SDIO_NATIVE_SECTOR;
+  uint8_t opcode = count == 1u ? 24u : 25u;
+  uint8_t command_control =
+    sf2000_sdio_native_command_control(SF2000_SDIO_NATIVE_ADTC,
+                                       SF2000_SDIO_NATIVE_R1, 0);
+  uint8_t command_index = 0x40u | opcode | 0x80u;
+  uint8_t status = 0u;
+  uint32_t response = 0u;
+  int result;
+
+  if (!g_sf2000_sdio_native.high_capacity)
+    {
+      if (sector > 0x007fffffu)
+        return -EOVERFLOW;
+      argument = sector * SF2000_SDIO_NATIVE_SECTOR;
+    }
+  sf2000_sdio_native_clear_pending();
+  if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
+    sf2000_sdio_native_recover_controller();
+  /* The DMA engine reads the payload from RAM.  Flush the KSEG0 alias so a
+   * cached build of the buffer cannot feed stale lines to the controller. */
+  up_flush_dcache(start, start + length);
+  SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) = SF2000_SDIO_NATIVE_SECTOR;
+  SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) = (uint8_t)(count - 1u);
+  SF2000_REG8(SF2000_SDIO_COUNT_HI) = (uint8_t)((count - 1u) >> 8);
+  SF2000_REG32(SF2000_SDIO_DMA_WR_ADDR) = physical;
+  SF2000_REG32(SF2000_SDIO_DMA_WR_LEN) = length;
+  SF2000_REG32(SF2000_SDIO_DMA_CTRL) = SF2000_SDIO_NATIVE_DMA_START_WRITE;
+  SF2000_REG32(SF2000_SDIO_ARGUMENT) = argument;
+  SF2000_REG8(SF2000_SDIO_COMMAND) = command_index;
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) = command_control;
+  SF2000_REG8(SF2000_SDIO_RESP_CTRL) =
+    (uint8_t)(SF2000_REG8(SF2000_SDIO_RESP_CTRL) | 1u);
+  sf2000_sdio_native_io_barrier();
+  result = sf2000_sdio_native_wait(opcode, command_control,
+                                   SF2000_SDIO_NATIVE_R1, NULL, &status);
+  if (result == 0)
+    {
+      response = sf2000_sdio_native_short_response(NULL, NULL);
+      /* Same R1 status validation as the read path: a card can answer a
+       * block write with a genuine error while the DMA engine raises DONE. */
+      if ((response & 0xfff9c000u) != 0u)
+        {
+          sf2000_sdio_native_mark("native-sdio-wr-r1-error",
+                                  response & 0xfff9c000u);
+          result = -EIO;
+        }
+    }
+  if (result == 0 && count > 1u)
+    result = sf2000_sdio_native_command(
+      12u, 0u, SF2000_SDIO_NATIVE_AC, SF2000_SDIO_NATIVE_R1, 0, &response);
+  if (result == 0)
+    {
+      /* Let the card release DAT0 before the next command on this rare
+       * path (the bootloader rewrites a one-sector boot.cfg). */
+      up_udelay(SF2000_SDIO_NATIVE_WRITE_BUSY_US);
+    }
+  if (g_sf2000_sdio_native_writes < 8u || result != 0)
+    {
+      sf2000_sdio_native_mark("native-sdio-wr-lba", sector);
+      sf2000_sdio_native_mark("native-sdio-wr-blocks", count);
+      sf2000_sdio_native_mark("native-sdio-wr-dma", physical);
+      sf2000_sdio_native_mark("native-sdio-wr-ctl",
+                              (uint32_t)command_index |
+                              ((uint32_t)command_control << 8));
+      if (result != 0)
+        sf2000_sdio_native_mark("native-sdio-write-fail",
+                                sector | ((uint32_t)status << 24));
+    }
+  g_sf2000_sdio_native_writes++;
+  return result;
+}
+
 int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
                      uint32_t count)
 {
@@ -1808,6 +1907,54 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
           if (result == 0)
             break;
           sf2000_sdio_native_mark("native-sdio-reinit", (uint32_t)-result);
+          g_sf2000_sdio_native.ready = 0u;
+          sf2000_watchdog_storage_begin(sector + completed);
+        }
+      if (attempt == 2u)
+        return -EIO;
+      completed += chunk;
+    }
+  return 0;
+}
+
+int sf2000_sdio_write(uint8_t drive, const void *buffer, uint32_t sector,
+                      uint32_t count)
+{
+  const uint8_t *source = buffer;
+  uint32_t completed = 0u;
+
+  if (drive != 0u || buffer == NULL || count == 0u ||
+      ((uintptr_t)buffer & 31u) != 0u ||
+      ((uintptr_t)buffer & (SF2000_SDIO_NATIVE_SECTOR - 1u)) != 0u)
+    return -EINVAL;
+
+  while (completed < count)
+    {
+      uint32_t chunk = count - completed;
+      unsigned int attempt;
+
+      if (chunk > SF2000_SDIO_NATIVE_MAX_BLOCKS)
+        chunk = SF2000_SDIO_NATIVE_MAX_BLOCKS;
+      for (attempt = 0u; attempt < 2u; attempt++)
+        {
+          int result;
+
+          if (!g_sf2000_sdio_native.ready &&
+              sf2000_sdio_native_card_init() != 0)
+            {
+              g_sf2000_sdio_native.ready = 0u;
+              sf2000_watchdog_storage_begin(sector + completed);
+              sf2000_retained_mark("native-sdio-wr-card-retry",
+                                   SF2000_RETAINED_KIND_BOOT, attempt + 1u);
+              continue;
+            }
+          result = sf2000_sdio_native_transfer_write(
+            source + completed * SF2000_SDIO_NATIVE_SECTOR,
+            sector + completed, chunk);
+          if (result == 0)
+            break;
+          sf2000_sdio_native_mark("native-sdio-wr-reinit",
+                                  (uint32_t)-result);
           g_sf2000_sdio_native.ready = 0u;
           sf2000_watchdog_storage_begin(sector + completed);
         }
@@ -2043,6 +2190,19 @@ int sf2000_sdio_read(uint8_t drive, void *buffer, uint32_t sector,
         }
     }
   return 0;
+}
+
+int sf2000_sdio_write(uint8_t drive, const void *buffer, uint32_t sector,
+                      uint32_t count)
+{
+  (void)drive;
+  (void)buffer;
+  (void)sector;
+  (void)count;
+  /* The legacy (stock-host) backend is read-only; the boot.cfg writer is
+   * native-only so a legacy build fails closed instead of corrupting the
+   * card with an unproven byte-control write sequence. */
+  return -ENOTSUP;
 }
 
 #endif
