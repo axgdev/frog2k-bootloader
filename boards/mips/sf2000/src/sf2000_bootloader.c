@@ -2420,8 +2420,12 @@ static int sf2000_boot_image(const char *path, int is_asd)
   sf2000_retained_mark("bootloader-image-ready",
                        SF2000_RETAINED_KIND_BOOT, (uint32_t)payload_size);
   sf2000_retained_raw_mark(0x66u, (uint32_t)payload_size);
-  printf("sf2000-bootloader: handoff %s bytes=%u dest=0x%08x\n",
-         path, (unsigned int)payload_size, (unsigned int)destination);
+  /* No printf here, deliberately: the delay=0 instant path reaches this
+   * point before nx_start, where libc stdio (fs_getfilep -> this_task) is
+   * not safe and can fault on the uninitialized TCB pointer (silent
+   * exception loop, recovered by the storage watchdog - runs 340/341).
+   * The handoff parameters are already captured in the retained marks and
+   * the image block above. */
   sf2000_watchdog_handoff_stop();
   {
     /* Linux alone needs the panel bus parked before its userspace display
