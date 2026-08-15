@@ -2817,6 +2817,53 @@ static int sf2000_storage_write_dir_entry(const struct sf2000_fatfs *fs,
 
 #endif /* SF2000_NUTTX_STORAGE_NATIVE && !SF2000_NUTTX_QEMU */
 
+/* Flush the card so it can be removed safely.  Every write in this driver
+ * already goes through a write + read-back verify (persist_sector), so there
+ * is no dirty buffer queue; sync() resets the metadata cache and forces one
+ * final write + verify of the FAT32 FSINFO sector, which commits any state
+ * the card still holds internally and proves the media is still readable.
+ * Returns 0 when the card is in a known-good, flushed state. */
+int sf2000_storage_sync(void)
+{
+#ifndef SF2000_NUTTX_QEMU
+  sf2000_storage_cache_reset();
+#endif
+#if defined(SF2000_NUTTX_STORAGE_NATIVE) && !defined(SF2000_NUTTX_QEMU)
+  {
+    const struct sf2000_fatfs *fs;
+    static sf2000_u8 sync_scratch[SF2000_STORAGE_SECTOR]
+      __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+    int result;
+
+    if (sf2000_storage_native_mount(&fs) != 0)
+      {
+        return -1;
+      }
+    /* Only FAT32 carries a writable FSINFO sector; FAT16 has nothing to
+     * force and every write is already verified on the fly. */
+    if (fs->fs_type != 3u || fs->volbase >= fs->fatbase)
+      {
+        return 0;
+      }
+    sf2000_watchdog_storage_begin(fs->volbase + 1u);
+    result = sf2000_sdio_read(fs->pdrv, sync_scratch, fs->volbase + 1u, 1u);
+    sf2000_watchdog_storage_end(fs->volbase + 1u, result);
+    if (result != 0)
+      {
+        return -1;
+      }
+    if (sf2000_storage_le32(sync_scratch) != 0x41615252u)
+      {
+        return 0;
+      }
+    return sf2000_storage_persist_sector(fs, fs->volbase + 1u, sync_scratch,
+                                         g_storage_fat_retry_sector);
+  }
+#else
+  return 0;
+#endif
+}
+
 /* Persist a regular file through the native SDIO write path.  An existing
  * file is rewritten in place and its cluster chain is grown with freshly
  * allocated clusters when the new content no longer fits; a missing file is

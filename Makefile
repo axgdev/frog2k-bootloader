@@ -690,8 +690,12 @@ qemu-mkdir-write-smoke: FORCE
 		sleep 2; printf 'sendkey down 100\n'; sleep 1; \
 		printf 'sendkey down 100\n'; sleep 1; \
 		printf 'sendkey down 100\n'; sleep 1; \
-		printf 'sendkey backspace 100\n'; sleep 3; printf 'quit\n') | \
-		timeout 20s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
+		printf 'sendkey backspace 100\n'; sleep 1; \
+		printf 'sendkey z 100\n'; sleep 1; \
+		printf 'sendkey down 100\n'; sleep 1; \
+		printf 'sendkey down 100\n'; sleep 1; \
+		printf 'sendkey x 100\n'; sleep 2; printf 'quit\n') | \
+		timeout 30s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/mkdir-write.sd.img,format=raw \
 		-display none -serial none -monitor stdio -d guest_errors,unimp \
 		-D $(BUILD_DIR)/qemu/mkdir-write-boot2.log \
@@ -703,6 +707,15 @@ qemu-mkdir-write-smoke: FORCE
 		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
 	# Idempotency: no directory was recreated on the second boot.
 	! grep -q 'name=nuttx-storage-mkdir-ok' \
+		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
+	# Power-off entry: B at the card root returns to the boot options menu.
+	# The menu is [DD, explore, power off, LOG.TXT] (the power-off sentinel
+	# is appended at config load, before the explorer adds LOG.TXT), so
+	# DOWN x2 reaches it and A flushes the card and parks the device.  The
+	# marker value is the storage sync result (1 = flushed clean) and is
+	# the last event before the idle loop, so it cannot be evicted from the
+	# retained ring.
+	grep -q 'value=0x00000001 name=bootloader-poweroff' \
 		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
 	# The real ground truth: a host fsck must find the final on-card image
 	# completely clean (no dot-entry repairs, no duplicate directories, no

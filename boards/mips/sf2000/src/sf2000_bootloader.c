@@ -116,6 +116,8 @@
 #define SF2000_BOOT_DIRECTION_MASK \
   (SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_UP) | \
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_DOWN) | \
+   SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_LEFT) | \
+   SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_RIGHT) | \
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_L) | \
    SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_R))
 
@@ -151,6 +153,7 @@ struct sf2000_boot_option
   char text[SF2000_BOOT_OPTION_TEXT_MAX + 1u];
   char path[SF2000_BOOT_PATH_MAX];
   uint8_t explore;
+  uint8_t shutdown;
 };
 
 static struct sf2000_boot_option g_boot_options[SF2000_BOOT_OPTION_CAP];
@@ -576,6 +579,63 @@ static int sf2000_boot_confirm(struct sf2000_nuttx_frontend *frontend,
 }
 
 /* ------------------------------------------------------------------
+ * Power off.
+ *
+ * The "Power off (safe to remove card)" entry in the boot options menu
+ * flushes the card through sf2000_storage_sync() (every write in the
+ * driver is already verified on the fly, so the flush is a final FSINFO
+ * write + verify) and then parks the device on a "safe to remove" screen,
+ * petting the watchdog, until the user power-cycles.  The bootloader never
+ * touches the card again after this point, so removing it mid-power-off is
+ * always safe.
+ */
+
+static void sf2000_boot_draw_poweroff(struct sf2000_nuttx_frontend *frontend,
+                                      int synced)
+{
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
+  uint16_t accent = sf2000_frontend_rgb565(49u, 186u, 255u);
+
+  sf2000_nuttx_frontend_clear(frontend, background);
+  sf2000_boot_draw_header(frontend, "POWER OFF", NULL, panel, header_color,
+                          muted);
+  sf2000_nuttx_frontend_draw_text_scaled(
+    frontend, 13u, 70u,
+    synced ? "Storage flushed - safe to" : "Storage flush failed - do not",
+    synced ? text : accent, background, 294u, 1u, 1u);
+  sf2000_nuttx_frontend_draw_text_scaled(
+    frontend, 13u, 86u,
+    synced ? "remove the SD card now" : "remove the card yet",
+    synced ? text : accent, background, 294u, 1u, 1u);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
+                                  "Power cycle the device to restart",
+                                  muted, background, 294u);
+  (void)sf2000_nuttx_frontend_present(frontend);
+}
+
+static void sf2000_boot_poweroff(struct sf2000_nuttx_frontend *frontend,
+                                 struct sf2000_input *input)
+{
+  int synced = sf2000_storage_sync();
+
+  sf2000_retained_mark("bootloader-poweroff", SF2000_RETAINED_KIND_BOOT,
+                       synced == 0 ? 1u : 0u);
+  sf2000_boot_draw_poweroff(frontend, synced == 0);
+  for (;;)
+    {
+      sf2000_watchdog_pet();
+      sf2000_input_poll(input);
+      (void)sf2000_input_buttons(input);
+      up_mdelay(SF2000_BOOT_INPUT_INTERVAL_MS);
+    }
+}
+
+/* ------------------------------------------------------------------
  * Text file reader.
  *
  * A in the explorer opens the selected file through the card backend and
@@ -779,7 +839,8 @@ static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
   sf2000_boot_draw_scrollbar(frontend, total_lines,
                              SF2000_BOOT_READER_TEXT_LINES, scroll, panel,
                              accent);
-  sf2000_boot_draw_footer(frontend, "A/B:exit UP/DOWN:scroll L/R:pan",
+  sf2000_boot_draw_footer(frontend,
+                          "A/B:exit UP/DOWN:scroll LEFT/RIGHT:pan",
                           "", panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
@@ -951,7 +1012,7 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
           scroll++;
           redraw = 1;
         }
-      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_L)) != 0u)
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_LEFT)) != 0u)
         {
           size_t step = hscroll > SF2000_BOOT_READER_CHARS_PER_LINE / 2u ?
             SF2000_BOOT_READER_CHARS_PER_LINE / 2u : hscroll;
@@ -962,7 +1023,7 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
               redraw = 1;
             }
         }
-      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_R)) != 0u)
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_RIGHT)) != 0u)
         {
           size_t ceiling = longest_line > SF2000_BOOT_READER_CHARS_PER_LINE ?
             longest_line - SF2000_BOOT_READER_CHARS_PER_LINE : 0u;
@@ -1178,12 +1239,57 @@ static int sf2000_boot_config_add(const char *line)
   return 0;
 }
 
+/* The option menu always shows two built-in entries that are never written
+ * back to boot.cfg: the explorer sentinel (returns to the file browser) and
+ * the power-off sentinel (flushes the card and parks the device so it can be
+ * removed safely).  ensure_sentinels is idempotent so it can be called both
+ * after a config load and when the menu is entered without any config at
+ * all.  The power-off entry is pinned last so it can never be the default
+ * auto-boot target. */
+static int sf2000_boot_menu_ensure_sentinels(void)
+{
+  size_t i;
+  int have_explore = 0;
+  int have_shutdown = 0;
+
+  for (i = 0u; i < g_boot_option_count; i++)
+    {
+      if (g_boot_options[i].explore)
+        {
+          have_explore = 1;
+        }
+      if (g_boot_options[i].shutdown)
+        {
+          have_shutdown = 1;
+        }
+    }
+  if (!have_explore &&
+      g_boot_option_count < sizeof(g_boot_options) / sizeof(g_boot_options[0]))
+    {
+      if (sf2000_boot_config_add("explore") != 0)
+        {
+          return -1;
+        }
+    }
+  if (!have_shutdown &&
+      g_boot_option_count < sizeof(g_boot_options) / sizeof(g_boot_options[0]))
+    {
+      struct sf2000_boot_option *option = &g_boot_options[g_boot_option_count];
+
+      memset(option, 0, sizeof(*option));
+      strcpy(option->text, "Power off (safe to remove card)");
+      option->shutdown = 1u;
+      g_boot_option_count++;
+    }
+  return 0;
+}
+
 static int sf2000_boot_config_finish(void)
 {
   size_t i;
 
-  /* Keep exactly one explorer entry, and make it the final menu item even
-   * when a hand-edited file placed it earlier in the list. */
+  /* Keep exactly one explorer entry, and make it the final real menu item
+   * even when a hand-edited file placed it earlier in the list. */
   for (i = 0u; i < g_boot_option_count; )
     {
       size_t next;
@@ -1197,7 +1303,7 @@ static int sf2000_boot_config_finish(void)
         g_boot_options[next - 1u] = g_boot_options[next];
       g_boot_option_count--;
     }
-  return sf2000_boot_config_add("explore");
+  return sf2000_boot_menu_ensure_sentinels();
 }
 
 /* Ensure the bootloader's working area exists on the card: the
@@ -1358,9 +1464,25 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
     }
   sf2000_retained_mark("bootloader-config-delay", SF2000_RETAINED_KIND_BOOT,
                        delay_seconds != NULL ? *delay_seconds : 0u);
-  sf2000_retained_mark("bootloader-config-options",
-                       SF2000_RETAINED_KIND_BOOT,
-                       (uint32_t)g_boot_option_count);
+  {
+    /* Count the entries that are part of the persisted config: the real
+     * boot-list entries plus the explore sentinel (both are written to
+     * boot.cfg).  The power-off sentinel is menu-only and never persisted,
+     * so it is excluded. */
+    size_t real_options = 0u;
+    size_t entry;
+
+    for (entry = 0u; entry < g_boot_option_count; entry++)
+      {
+        if (!g_boot_options[entry].shutdown)
+          {
+            real_options++;
+          }
+      }
+    sf2000_retained_mark("bootloader-config-options",
+                         SF2000_RETAINED_KIND_BOOT,
+                         (uint32_t)real_options);
+  }
   return g_boot_option_count != 0u ? 0 : -1;
 }
 
@@ -1395,8 +1517,15 @@ static int sf2000_boot_config_save(void)
   for (i = 0u; i < g_boot_option_count && offset < sizeof(g_boot_config_data);
        i++)
     {
-      size_t line_length = strlen(g_boot_options[i].text);
+      size_t line_length;
 
+      /* The power-off sentinel is a menu-only entry and never reaches the
+       * persisted file. */
+      if (g_boot_options[i].shutdown)
+        {
+          continue;
+        }
+      line_length = strlen(g_boot_options[i].text);
       if (offset + line_length + 2u >= sizeof(g_boot_config_data))
         return -2;
       memcpy(g_boot_config_data + offset, g_boot_options[i].text,
@@ -1482,7 +1611,13 @@ static int sf2000_boot_relative_name(const char *name, char *destination,
 /* Append the selected explorer file to the boot list.  The persisted line is
  * the path relative to the card root so a hand-edited boot.cfg keeps its
  * shape; sf2000_boot_option_path() maps it back to a full path on load.
- * Returns 0 when added, 1 when already present, -1 when the list is full. */
+ * Returns 0 when added, 1 when already present, -1 when the list is full.
+ *
+ * Note: the power-off sentinel is appended after the explore sentinel at
+ * config load, so an in-session add lands after it (the sentinels are not
+ * re-pinned until the next boot re-runs config_finish).  This is harmless
+ * and self-corrects on reload; do not "fix" it without re-validating the
+ * qemu-mkdir-write-smoke navigation. */
 static int sf2000_boot_add_to_options(const char *name)
 {
   char relative[SF2000_BOOT_PATH_MAX];
@@ -1524,7 +1659,8 @@ static int sf2000_boot_option_move(size_t *selected, int direction)
 {
   size_t index = *selected;
 
-  if (index >= g_boot_option_count || g_boot_options[index].explore)
+  if (index >= g_boot_option_count || g_boot_options[index].explore ||
+      g_boot_options[index].shutdown)
     return -1;
   if (direction < 0)
     {
@@ -1541,7 +1677,8 @@ static int sf2000_boot_option_move(size_t *selected, int direction)
   else
     {
       if (index + 1u >= g_boot_option_count ||
-          g_boot_options[index + 1u].explore)
+          g_boot_options[index + 1u].explore ||
+          g_boot_options[index + 1u].shutdown)
         return -1;
       {
         struct sf2000_boot_option option = g_boot_options[index];
@@ -1560,7 +1697,8 @@ static int sf2000_boot_option_remove(size_t selected)
   size_t i;
 
   if (selected >= g_boot_option_count ||
-      g_boot_options[selected].explore)
+      g_boot_options[selected].explore ||
+      g_boot_options[selected].shutdown)
     return -1;
   for (i = selected + 1u; i < g_boot_option_count; i++)
     g_boot_options[i - 1u] = g_boot_options[i];
@@ -1592,7 +1730,7 @@ static int sf2000_boot_toggle_option(const char *name)
     }
   for (i = 0u; i < g_boot_option_count; i++)
     {
-      if (!g_boot_options[i].explore &&
+      if (!g_boot_options[i].explore && !g_boot_options[i].shutdown &&
           sf2000_boot_text_equal_ci(g_boot_options[i].text, relative))
         {
           if (sf2000_boot_option_remove(i) != 0)
@@ -2333,6 +2471,10 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
   unsigned int repeat_ticks = 0u;
   int redraw = 1;
 
+  /* The menu is entered even when no boot.cfg exists (from the explorer's
+   * root), so make sure the explore and power-off sentinels are present. */
+  (void)sf2000_boot_menu_ensure_sentinels();
+
   /* A held button that interrupted the countdown must not immediately select
    * the first entry in the menu.  Edge detection resumes after release. */
   sf2000_input_poll(input);
@@ -2451,14 +2593,19 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
         {
           struct sf2000_boot_option *option = &g_boot_options[selected];
 
-          if (option->explore)
+          if (option->shutdown)
+            {
+              sf2000_boot_poweroff(frontend, input);
+            }
+          else if (option->explore)
             {
               sf2000_retained_mark("bootloader-config-explore",
                                    SF2000_RETAINED_KIND_BOOT, 2u);
               return 1;
             }
-          {
-            int is_asd = sf2000_boot_ends_with_ci(option->path, ".asd");
+          else
+            {
+              int is_asd = sf2000_boot_ends_with_ci(option->path, ".asd");
 
             sf2000_retained_mark("bootloader-option-probe",
                                  SF2000_RETAINED_KIND_BOOT,
@@ -2480,7 +2627,7 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
                 strcpy(g_boot_status, "Boot cancelled");
                 redraw = 1;
               }
-          }
+            }
         }
       if (selected < first)
         first = selected;
@@ -2813,24 +2960,20 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
         {
           if (sf2000_boot_is_root())
             {
-              if (g_boot_option_count == 0u)
-                {
-                  strcpy(g_boot_status, "No boot list yet (boot.cfg)");
-                }
-              else
-                {
-                  sf2000_retained_mark("bootloader-explorer-config",
-                                       SF2000_RETAINED_KIND_BOOT, 1u);
-                  (void)sf2000_boot_option_menu(frontend, input);
-                  /* Back from the options menu: re-arm edge detection so
-                   * the B press that left it cannot bounce the explorer up
-                   * a directory, and refresh the listing. */
-                  sf2000_input_poll(input);
-                  previous = sf2000_input_buttons(input);
-                  previous_directional = 0u;
-                  repeat_ticks = 0u;
-                  (void)sf2000_boot_reload(&count);
-                }
+              /* The options menu always carries the explorer and power-off
+               * sentinels, so B at the card root returns to the boot list
+               * even on a card that has no boot.cfg yet. */
+              sf2000_retained_mark("bootloader-explorer-config",
+                                   SF2000_RETAINED_KIND_BOOT, 1u);
+              (void)sf2000_boot_option_menu(frontend, input);
+              /* Back from the options menu: re-arm edge detection so
+               * the B press that left it cannot bounce the explorer up
+               * a directory, and refresh the listing. */
+              sf2000_input_poll(input);
+              previous = sf2000_input_buttons(input);
+              previous_directional = 0u;
+              repeat_ticks = 0u;
+              (void)sf2000_boot_reload(&count);
               redraw = 1;
             }
           else

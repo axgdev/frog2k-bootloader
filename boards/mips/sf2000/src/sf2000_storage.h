@@ -44,6 +44,12 @@ int sf2000_storage_write_file(const char *path, const void *data,
  * parent directory is missing. */
 int sf2000_storage_mkdir(const char *path);
 
+/* Flush the card so it can be removed safely: resets the metadata cache and
+ * forces a final write + verify of the FAT32 FSINFO sector.  Returns 0 when
+ * the card is in a known-good, flushed state.  The bootloader's "power off"
+ * menu entry calls this before telling the user the card can be removed. */
+int sf2000_storage_sync(void);
+
 unsigned int sf2000_storage_path_hash(const char *path);
 
 /* Total wall-clock time spent inside the native mount path (including any
