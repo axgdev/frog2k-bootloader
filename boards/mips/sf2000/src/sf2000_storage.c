@@ -727,7 +727,7 @@ static void sf2000_lfn_add(struct sf2000_lfn_state *state,
   state->expected--;
 }
 
-static sf2000_u8 sf2000_short_name_checksum(const sf2000_u8 *entry)
+static sf2000_u8 sf2000_short_name_checksum_bytes(const sf2000_u8 name[11])
 {
   sf2000_u8 checksum = 0;
   unsigned int i;
@@ -735,9 +735,14 @@ static sf2000_u8 sf2000_short_name_checksum(const sf2000_u8 *entry)
   for (i = 0; i < 11u; i++)
     {
       checksum = (sf2000_u8)(((checksum & 1u) != 0u ? 0x80u : 0u) +
-                             (checksum >> 1) + entry[i]);
+                             (checksum >> 1) + name[i]);
     }
   return checksum;
+}
+
+static sf2000_u8 sf2000_short_name_checksum(const sf2000_u8 *entry)
+{
+  return sf2000_short_name_checksum_bytes(entry);
 }
 
 static int sf2000_ascii_equal(unsigned char left, unsigned char right)
@@ -2580,15 +2585,34 @@ static int sf2000_storage_make_short_name(const char *component,
 /* Find a free directory slot (first byte 0x00 end marker or 0xe5 deleted)
  * in the given directory.  Returns 1 with the sector/offset, 0 when the
  * directory has no free slot, and negative on error. */
-static int sf2000_storage_dir_free_slot(const struct sf2000_fatfs *fs,
-                                        sf2000_u32 directory,
-                                        int root_directory,
-                                        sf2000_u32 *slot_sector,
-                                        sf2000_u32 *slot_offset,
-                                        sf2000_u8 *scratch)
+/* Find a run of `slots_needed` consecutive free directory slots (0x00 end
+ * marker or 0xe5 deleted).  A run may span sector boundaries within one
+ * cluster (those sectors are contiguous in the data area) but never a
+ * cluster boundary; when no run fits the caller extends the directory,
+ * which hands back a fresh zeroed cluster whose start is a guaranteed run.
+ * A named entry reserves one slot per 13 characters of long name plus the
+ * 8.3 slot, so the short entry lands at the end of the run directly after
+ * its VFAT long-name entries.  Returns 1 with the run's first slot, 0 when
+ * the directory has no fitting run (extend it), negative on error. */
+static int sf2000_storage_reserve_dir_slots(const struct sf2000_fatfs *fs,
+                                            sf2000_u32 directory,
+                                            int root_directory,
+                                            size_t slots_needed,
+                                            sf2000_u32 *slot_sector,
+                                            sf2000_u32 *slot_offset,
+                                            sf2000_u8 *scratch)
 {
   sf2000_u32 scanned = 0u;
+  size_t consecutive = 0u;
+  sf2000_u32 run_sector = 0u;
+  sf2000_u32 run_offset = 0u;
 
+  if (slots_needed == 0u ||
+      (sf2000_u64)slots_needed * 32u >
+      (sf2000_u64)fs->csize * SF2000_STORAGE_SECTOR)
+    {
+      return -1;
+    }
   if (root_directory && fs->fs_type == 2u)
     {
       sf2000_u32 sectors =
@@ -2609,9 +2633,21 @@ static int sf2000_storage_dir_free_slot(const struct sf2000_fatfs *fs,
             {
               if (scratch[offset] == 0x00u || scratch[offset] == 0xe5u)
                 {
-                  *slot_sector = fs->dirbase + sector;
-                  *slot_offset = offset;
-                  return 1;
+                  if (consecutive == 0u)
+                    {
+                      run_sector = fs->dirbase + sector;
+                      run_offset = offset;
+                    }
+                  if (++consecutive >= slots_needed)
+                    {
+                      *slot_sector = run_sector;
+                      *slot_offset = run_offset;
+                      return 1;
+                    }
+                }
+              else
+                {
+                  consecutive = 0u;
                 }
             }
         }
@@ -2629,6 +2665,9 @@ static int sf2000_storage_dir_free_slot(const struct sf2000_fatfs *fs,
       sf2000_u32 next;
       int next_result;
 
+      /* A run never spans a cluster boundary: the next cluster's sectors are
+       * not contiguous with this cluster's, and the caller extends instead. */
+      consecutive = 0u;
       for (sector_in_cluster = 0u; sector_in_cluster < fs->csize;
            sector_in_cluster++)
         {
@@ -2645,9 +2684,21 @@ static int sf2000_storage_dir_free_slot(const struct sf2000_fatfs *fs,
             {
               if (scratch[offset] == 0x00u || scratch[offset] == 0xe5u)
                 {
-                  *slot_sector = sector;
-                  *slot_offset = offset;
-                  return 1;
+                  if (consecutive == 0u)
+                    {
+                      run_sector = sector;
+                      run_offset = offset;
+                    }
+                  if (++consecutive >= slots_needed)
+                    {
+                      *slot_sector = run_sector;
+                      *slot_offset = run_offset;
+                      return 1;
+                    }
+                }
+              else
+                {
+                  consecutive = 0u;
                 }
             }
           if (scanned >= SF2000_STORAGE_DIRECTORY_SCAN_SECTORS)
@@ -2815,6 +2866,229 @@ static int sf2000_storage_write_dir_entry(const struct sf2000_fatfs *fs,
                                        g_storage_write_sector);
 }
 
+/* Whether a component needs VFAT long-name entries: any lowercase letter,
+ * a base or extension beyond the 8.3 limits, or a character that is not
+ * legal in an 8.3 name.  A clean uppercase 8.3 name (e.g. BIOS) is stored
+ * as a plain short entry so the directory layout stays minimal. */
+static int sf2000_storage_lfn_needed(const char *name, size_t length)
+{
+  size_t base = 0u;
+  size_t ext = 0u;
+  int seen_dot = 0;
+  size_t i;
+
+  if (length == 0u)
+    {
+      return 0;
+    }
+  for (i = 0u; i < length; i++)
+    {
+      unsigned char c = (unsigned char)name[i];
+
+      if (c == '.')
+        {
+          if (seen_dot)
+            {
+              return 1;
+            }
+          seen_dot = 1;
+          continue;
+        }
+      if (seen_dot)
+        {
+          ext++;
+        }
+      else
+        {
+          base++;
+        }
+      if (c >= 'a' && c <= 'z')
+        {
+          return 1;
+        }
+      if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+            c == '\'' || c == '(' || c == ')' || c == '-' || c == '@' ||
+            c == '^' || c == '_' || c == '`' || c == '{' || c == '}' ||
+            c == '~'))
+        {
+          return 1;
+        }
+    }
+  if (base == 0u || base > 8u || ext > 3u)
+    {
+      return 1;
+    }
+  return 0;
+}
+
+/* Number of VFAT long-name entries a name needs: 13 UTF-16 characters fit
+ * per entry (5 + 6 + 2). */
+static size_t sf2000_storage_lfn_count(size_t length)
+{
+  return (length + 12u) / 13u;
+}
+
+/* Build one 32-byte VFAT long-name entry.  Directory entries hold the name
+ * in reverse chunk order: entry_index 0 is the tail of the name and carries
+ * the 0x40 last-entry flag, entry_index (count-1) holds the first 13
+ * characters immediately before the short entry.  The byte layout matches
+ * the reader in sf2000_lfn_add (character offsets 1/3/5/7/9, 14..24,
+ * 28/30), the 8.3 checksum is entry[13], and the name is padded with one
+ * 0x0000 terminator then 0xffff fill.  Non-ASCII bytes are stored as '?'
+ * so the name never carries invalid UTF-16. */
+static void sf2000_storage_build_lfn_entry(sf2000_u8 entry[32],
+                                           const char *component,
+                                           size_t component_length,
+                                           const sf2000_u8 short_name[11],
+                                           size_t entry_index,
+                                           size_t entry_count)
+{
+  static const sf2000_u8 offsets[13] =
+    { 1u, 3u, 5u, 7u, 9u, 14u, 16u, 18u, 20u, 22u, 24u, 28u, 30u };
+  size_t chunk = entry_count - 1u - entry_index;
+  size_t base = chunk * 13u;
+  size_t i;
+
+  memset(entry, 0, 32u);
+  entry[0] = (sf2000_u8)(entry_count - entry_index);
+  if (entry_index == 0u)
+    {
+      entry[0] |= 0x40u;
+    }
+  entry[11] = SF2000_FAT_ATTR_LFN;
+  entry[12] = 0u;
+  entry[13] = sf2000_short_name_checksum_bytes(short_name);
+  for (i = 0u; i < 13u; i++)
+    {
+      sf2000_u16 character = 0xffffu;
+
+      if (base + i < component_length)
+        {
+          unsigned char c = (unsigned char)component[base + i];
+
+          character = c < 0x80u ? (sf2000_u16)c : (sf2000_u16)0x003fu;
+        }
+      else if (base + i == component_length)
+        {
+          character = 0u;
+        }
+      entry[offsets[i]] = (sf2000_u8)(character & 0xffu);
+      entry[offsets[i] + 1u] = (sf2000_u8)(character >> 8);
+    }
+}
+
+/* Build the 32-byte short (8.3) entry for a created file or directory; the
+ * layout matches write_dir_entry (creation date/time, FAT32 cluster-high
+ * word, size). */
+static void sf2000_storage_build_short_entry(sf2000_u8 entry[32],
+                                             const sf2000_u8 name[11],
+                                             sf2000_u8 attribute,
+                                             sf2000_u32 cluster,
+                                             sf2000_u32 size,
+                                             sf2000_u8 fs_type)
+{
+  sf2000_u16 date = (sf2000_u16)((46u << 9) | (1u << 5) | 1u);
+
+  memset(entry, 0, 32u);
+  memcpy(entry, name, 11u);
+  entry[11] = attribute;
+  entry[14] = 0u;
+  entry[15] = 0u;
+  entry[16] = (sf2000_u8)(date & 0xffu);
+  entry[17] = (sf2000_u8)(date >> 8);
+  entry[18] = (sf2000_u8)(date & 0xffu);
+  entry[19] = (sf2000_u8)(date >> 8);
+  if (fs_type == 3u)
+    {
+      entry[20] = (sf2000_u8)((cluster >> 16) & 0xffu);
+      entry[21] = (sf2000_u8)((cluster >> 24) & 0xffu);
+    }
+  entry[22] = 0u;
+  entry[23] = 0u;
+  entry[24] = (sf2000_u8)(date & 0xffu);
+  entry[25] = (sf2000_u8)(date >> 8);
+  entry[26] = (sf2000_u8)(cluster & 0xffu);
+  entry[27] = (sf2000_u8)((cluster >> 8) & 0xffu);
+  entry[28] = (sf2000_u8)(size & 0xffu);
+  entry[29] = (sf2000_u8)((size >> 8) & 0xffu);
+  entry[30] = (sf2000_u8)((size >> 16) & 0xffu);
+  entry[31] = (sf2000_u8)((size >> 24) & 0xffu);
+}
+
+/* Activate a newly created file or directory: write its VFAT long-name
+ * entries (when the name needs them) followed by the 8.3 entry into the run
+ * of slots reserved by sf2000_storage_reserve_dir_slots.  The run may cross
+ * a sector boundary within the cluster; each sector is read once, patched
+ * through the uncached alias, and persisted with a read-back verify.  Names
+ * that need no long name fall through to write_dir_entry unchanged. */
+static int sf2000_storage_write_named_entry(
+  const struct sf2000_fatfs *fs, sf2000_u32 run_sector, sf2000_u32 run_offset,
+  const char *component, size_t component_length, const sf2000_u8 name[11],
+  sf2000_u8 attribute, sf2000_u32 cluster, sf2000_u32 size, sf2000_u8 *scratch)
+{
+  size_t lfn_entries;
+  size_t entry_index;
+  sf2000_u32 current_sector = 0xffffffffu;
+  int have_sector = 0;
+  int result;
+
+  if (component == NULL ||
+      !sf2000_storage_lfn_needed(component, component_length))
+    {
+      return sf2000_storage_write_dir_entry(fs, run_sector, run_offset, name,
+                                            attribute, cluster, size, scratch);
+    }
+  lfn_entries = sf2000_storage_lfn_count(component_length);
+  for (entry_index = 0u; entry_index <= lfn_entries; entry_index++)
+    {
+      sf2000_u32 absolute = run_offset + (sf2000_u32)(entry_index * 32u);
+      sf2000_u32 target_sector = run_sector +
+        absolute / SF2000_STORAGE_SECTOR;
+      sf2000_u32 target_offset = absolute % SF2000_STORAGE_SECTOR;
+      sf2000_u8 entry[32];
+
+      if (target_sector != current_sector)
+        {
+          if (have_sector)
+            {
+              result = sf2000_storage_persist_sector(
+                fs, current_sector, scratch, g_storage_write_sector);
+              if (result != 0)
+                {
+                  return result;
+                }
+            }
+          sf2000_watchdog_storage_begin(target_sector);
+          result = sf2000_sdio_read(fs->pdrv, scratch, target_sector, 1u);
+          sf2000_watchdog_storage_end(target_sector, result);
+          if (result != 0)
+            {
+              return result;
+            }
+          current_sector = target_sector;
+          have_sector = 1;
+        }
+      if (entry_index < lfn_entries)
+        {
+          sf2000_storage_build_lfn_entry(entry, component, component_length,
+                                         name, entry_index, lfn_entries);
+        }
+      else
+        {
+          sf2000_storage_build_short_entry(entry, name, attribute, cluster,
+                                           size, fs->fs_type);
+        }
+      {
+        sf2000_u8 *alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+
+        memcpy(alias + target_offset, entry, 32u);
+      }
+    }
+  return sf2000_storage_persist_sector(fs, current_sector, scratch,
+                                       g_storage_write_sector);
+}
+
 #endif /* SF2000_NUTTX_STORAGE_NATIVE && !SF2000_NUTTX_QEMU */
 
 /* Flush the card so it can be removed safely.  Every write in this driver
@@ -2975,8 +3249,11 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
                                sf2000_storage_path_hash(parent));
           return -3;
         }
-      result = sf2000_storage_dir_free_slot(
-        fs, cluster, dir_root, &entry_sector, &entry_offset, write_scratch);
+      result = sf2000_storage_reserve_dir_slots(
+        fs, cluster, dir_root,
+        1u + (sf2000_storage_lfn_needed(name, name_length) ?
+              sf2000_storage_lfn_count(name_length) : 0u),
+        &entry_sector, &entry_offset, write_scratch);
       if (result == 0 && !(dir_root && fs->fs_type == 2u))
         {
           result = sf2000_storage_dir_extend(
@@ -3210,9 +3487,10 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
       /* Activate the new file: the directory entry is written last so a
        * crash before this point leaks only allocated clusters and never
        * exposes a partial file. */
-      result = sf2000_storage_write_dir_entry(
-        fs, entry_sector, entry_offset, name83, SF2000_FAT_ATTR_ARCHIVE,
-        first_cluster, (sf2000_u32)size, g_storage_write_dir_sector);
+      result = sf2000_storage_write_named_entry(
+        fs, entry_sector, entry_offset, name, name_length, name83,
+        SF2000_FAT_ATTR_ARCHIVE, first_cluster, (sf2000_u32)size,
+        g_storage_write_dir_sector);
       if (result != 0)
         {
           sf2000_retained_mark("nuttx-storage-write-entry-fail",
@@ -3332,9 +3610,11 @@ int sf2000_storage_mkdir(const char *path)
                            sf2000_storage_path_hash(name));
       return -2;
     }
-  result = sf2000_storage_dir_free_slot(
-    fs, parent_cluster, dir_root, &entry_sector, &entry_offset,
-    mkdir_scratch);
+  result = sf2000_storage_reserve_dir_slots(
+    fs, parent_cluster, dir_root,
+    1u + (sf2000_storage_lfn_needed(name, name_length) ?
+          sf2000_storage_lfn_count(name_length) : 0u),
+    &entry_sector, &entry_offset, mkdir_scratch);
   if (result == 0 && !(dir_root && fs->fs_type == 2u))
     {
       result = sf2000_storage_dir_extend(
@@ -3461,9 +3741,9 @@ int sf2000_storage_mkdir(const char *path)
       }
   }
   /* Activate the new directory last. */
-  result = sf2000_storage_write_dir_entry(
-    fs, entry_sector, entry_offset, name83, SF2000_FAT_ATTR_DIRECTORY,
-    child_cluster, 0u, mkdir_scratch);
+  result = sf2000_storage_write_named_entry(
+    fs, entry_sector, entry_offset, name, name_length, name83,
+    SF2000_FAT_ATTR_DIRECTORY, child_cluster, 0u, mkdir_scratch);
   if (result != 0)
     {
       sf2000_retained_mark("nuttx-storage-mkdir-entry",
