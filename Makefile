@@ -29,14 +29,13 @@ SF2000_NUTTX_STORAGE_COMPARE ?= 0
 BUILD_DIR := $(PROJECT_DIR)/build
 SOURCE_COMMIT := $(shell git -C $(PROJECT_DIR) rev-parse --short=12 HEAD 2>/dev/null || printf '%s' unknown)
 SOURCE_DIRTY := $(shell if test -n "$$(git -C $(PROJECT_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
-FRONTEND_DIR ?= $(PROJECT_DIR)/../sf2000_nuttx_frontend
-FRONTEND_DIR := $(abspath $(FRONTEND_DIR))
-FRONTEND_COMMIT := $(shell git -C $(FRONTEND_DIR) rev-parse --short=12 HEAD 2>/dev/null || printf '%s' unknown)
-FRONTEND_DIRTY := $(shell if test -n "$$(git -C $(FRONTEND_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
+# The UI frontend is vendored in this repository (frontend/), so the build
+# has no source dependency outside sf2000_bootloader except the toolchain.
+FRONTEND_DIR := $(PROJECT_DIR)/frontend
 CORE_STAMP := none
 APP_STAMP := bootloader
 STORAGE_STAMP := native$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_COMPARE)),-compare,)$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_TEST)),-test,)
-BUILD_ID ?= $(SOURCE_COMMIT)-$(APP_STAMP)-$(FRONTEND_COMMIT)-$(CORE_STAMP)-$(STORAGE_STAMP)$(SOURCE_DIRTY)$(FRONTEND_DIRTY)
+BUILD_ID ?= $(SOURCE_COMMIT)-$(APP_STAMP)-$(CORE_STAMP)-$(STORAGE_STAMP)$(SOURCE_DIRTY)
 BUILD_ID_FILE := $(BUILD_DIR)/nuttx-build-id
 BUILD_ID_HEADER := $(BUILD_DIR)/sf2000_build_id.h
 NUTTX_PROFILE_FILE := $(BUILD_DIR)/nuttx-build-profile
@@ -64,6 +63,10 @@ LOADER_BLOBS := $(BUILD_DIR)/nuttx-loader-blobs.S
 LOADER_BLOBS_OBJECT := $(BUILD_DIR)/nuttx-loader-blobs.o
 LOADER_ELF := $(BUILD_DIR)/nuttx-loader.elf
 LOADER_BIN := $(BUILD_DIR)/nuttx-loader.bin
+# The variables below are needed only by the qemu-* smoke targets (not by
+# make asd / make check / make elf-audit).  QEMU, the stock firmware blob,
+# the SD-image helper, and the OS payloads all live outside this repository;
+# override them to point at your own checkouts when running the smokes.
 QEMU_BIN ?= /tmp/sf2000-qemu/qemu-10.2.2/build/qemu-system-mipsel
 QEMU_FIRMWARE ?= /root/sf2000_qemu/firmware/SF2000_XMC_XM25QH40B_4mbit_bugfix.bin
 QEMU_LOG := $(BUILD_DIR)/qemu/nuttx-smoke.log

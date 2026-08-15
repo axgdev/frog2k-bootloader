@@ -2,8 +2,7 @@
 
 -include $(TOPDIR)/Make.defs
 
-FRONTEND_DIR ?= $(TOPDIR)/../sf2000_nuttx_frontend
-FRONTEND_DIR := $(abspath $(FRONTEND_DIR))
+FRONTEND_DIR ?= $(abspath $(TOPDIR)/../..)/frontend
 CFLAGS += -I$(FRONTEND_DIR)/include
 
 ifneq ($(strip $(SF2000_NUTTX_QEMU)),)
@@ -28,7 +27,8 @@ ASRCS = sf2000_boot_handoff.S sf2000_stock_disk.S
 
 # NuttX's dependency generator expects each board source to be addressable
 # by a local filename. Stage a generated copy for the build; the frontend
-# remains a single authoritative source file owned by the sibling project.
+# source is vendored in this repository (frontend/), so the build has no
+# dependency on an external checkout.
 sf2000_nuttx_frontend.c: $(FRONTEND_DIR)/src/sf2000_nuttx_frontend.c
 	$(Q) cp -f $< $@
 

@@ -15,5 +15,8 @@
 /arch/mips/src/sf2000/*.o
 /arch/mips/src/sf2000/*.a
 
+# vendored frontend host-test build dir
+/frontend/build/
+
 # commandcode
 .commandcode/*
