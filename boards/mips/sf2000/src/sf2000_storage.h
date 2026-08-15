@@ -35,6 +35,7 @@ int sf2000_storage_read_prefix(const char *path, void *destination,
  * leaves the old size rather than a corrupt filesystem. */
 int sf2000_storage_write_file(const char *path, const void *data,
                               size_t size);
+int sf2000_storage_preallocate(const char *path, size_t size);
 
 /* Create a single-level directory through the native FAT writer (parent
  * must exist).  Returns 0 when the directory already exists or was created,

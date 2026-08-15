@@ -473,6 +473,11 @@ qemu-stock-chain-smoke: FORCE
 		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000001 name=nuttx-storage-test-grow' \
 		$(QEMU_STOCK_CHAIN_LOG)
+	# Preallocation must produce a directory entry with the exact final
+	# size and a fully linked FAT chain without writing any data sectors
+	# (the bootloader's bootlog.txt path after a card wipe).
+	grep -q 'value=0x00000001 name=nuttx-storage-test-prealloc' \
+		$(QEMU_STOCK_CHAIN_LOG)
 	# mkdir must zero the freshly allocated directory cluster: the test
 	# poisons a free cluster with garbage and requires the directory
 	# created there to be clean (run 332 corrupted system/ otherwise).

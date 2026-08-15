@@ -3120,7 +3120,9 @@ int sf2000_storage_sync(void)
  * stale pre-write sectors cannot be served.  Returns 0 on success, -1 on
  * error, -3 when the parent directory is missing, -4 on a read-back
  * mismatch, and -5 when the volume has no free clusters. */
-int sf2000_storage_write_file(const char *path, const void *data, size_t size)
+static int sf2000_storage_write_file_common(const char *path,
+                                            const void *data, size_t size,
+                                            int preallocate)
 {
 #if defined(SF2000_NUTTX_QEMU)
   /* QEMU storage builds compile out the manual FAT parser; fail closed. */
@@ -3152,7 +3154,7 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
   int existing;
   int result;
 
-  if (path == NULL || data == NULL)
+  if (path == NULL || (data == NULL && !preallocate))
     return -1;
   fat_path = sf2000_storage_fat_path(path);
   if (fat_path[0] == '\0')
@@ -3282,6 +3284,23 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
             (sf2000_u8 *)((uintptr_t)g_storage_write_sector +
                           0x20000000u);
 
+          if (preallocate)
+            {
+              /* Preallocation (bootlog.txt): the ROM loader rewrites the
+               * file from position 0 on the next boot, so the data content
+               * does not matter - only the directory-entry size and a fully
+               * linked cluster chain.  Advance the counters without touching
+               * the card; the shared cluster-advance block below allocates
+               * and links each next cluster exactly as a real write would,
+               * minus the bulk data sectors and their read-back verify. */
+              size_t step = chunk;
+
+              if (step > SF2000_STORAGE_SECTOR)
+                step = SF2000_STORAGE_SECTOR;
+              written += step;
+              cluster_index++;
+              continue;
+            }
           if (chunk > SF2000_STORAGE_SECTOR)
             chunk = SF2000_STORAGE_SECTOR;
           memset(alias, 0, SF2000_STORAGE_SECTOR);
@@ -3475,6 +3494,24 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
                        (sf2000_u32)size);
   return 0;
 #endif
+}
+
+/* Verified single-file write: every data sector is read back and compared
+ * against the payload before the file is considered persisted (see
+ * sf2000_storage_write_file_common). */
+int sf2000_storage_write_file(const char *path, const void *data, size_t size)
+{
+  return sf2000_storage_write_file_common(path, data, size, 0);
+}
+
+/* Preallocate a file of the given size without writing the data sectors:
+ * the ROM loader rewrites bootlog.txt from position 0 on the next boot, so
+ * only the directory-entry size and a fully linked cluster chain matter.
+ * This turns the ~2s 256KB zero-fill into a handful of FAT and directory
+ * sector writes. */
+int sf2000_storage_preallocate(const char *path, size_t size)
+{
+  return sf2000_storage_write_file_common(path, NULL, size, 1);
 }
 
 /* Create a single-level directory through the native FAT writer, used to
@@ -4064,6 +4101,66 @@ int sf2000_storage_list_directory(const char *path,
                                SF2000_RETAINED_KIND_BOOT, create_status);
           sf2000_retained_mark("nuttx-storage-test-grow",
                                SF2000_RETAINED_KIND_BOOT, grow_status);
+        }
+
+        {
+          /* preallocate path (run 347): the bootloader creates the 256KB
+           * bootlog.txt with sf2000_storage_preallocate so a first boot
+           * after a card wipe no longer spends ~2s zero-filling the file.
+           * Prealloc must (a) write a directory entry carrying the exact
+           * final size and (b) fully link the FAT chain, even though no
+           * data sectors are written.  Assert both: read the file back
+           * (size must equal the requested size), then overwrite it with
+           * a real payload and require a byte-exact round trip, which
+           * fails if any cluster in the chain is unlinked. */
+          static const size_t prealloc_size =
+            (size_t)SF2000_STORAGE_SECTOR * 40u;
+          static sf2000_u8 prealloc_read[SF2000_STORAGE_SECTOR * 40u];
+          static sf2000_u8 prealloc_payload[SF2000_STORAGE_SECTOR * 40u];
+          size_t prealloc_read_size = 0u;
+          size_t prealloc_index;
+          sf2000_u32 prealloc_status = 0u;
+
+          if (sf2000_storage_preallocate(
+                "/media/mmcblk0/sf2000/PREALLOC.TXT",
+                prealloc_size) == 0 &&
+              sf2000_storage_read_file(
+                "/media/mmcblk0/sf2000/PREALLOC.TXT", prealloc_read,
+                sizeof(prealloc_read), &prealloc_read_size) == 0 &&
+              prealloc_read_size == prealloc_size)
+            {
+              for (prealloc_index = 0u;
+                   prealloc_index < sizeof(prealloc_payload);
+                   prealloc_index++)
+                {
+                  prealloc_payload[prealloc_index] =
+                    (sf2000_u8)('p' + (prealloc_index % 26u));
+                }
+              if (sf2000_storage_write_file(
+                    "/media/mmcblk0/sf2000/PREALLOC.TXT",
+                    prealloc_payload,
+                    sizeof(prealloc_payload)) == 0 &&
+                  sf2000_storage_read_file(
+                    "/media/mmcblk0/sf2000/PREALLOC.TXT",
+                    prealloc_read, sizeof(prealloc_read),
+                    &prealloc_read_size) == 0 &&
+                  prealloc_read_size == prealloc_size &&
+                  memcmp(prealloc_read, prealloc_payload,
+                         sizeof(prealloc_payload)) == 0)
+                {
+                  prealloc_status = 1u;
+                }
+              else
+                {
+                  prealloc_status = 2u;
+                }
+            }
+          else
+            {
+              prealloc_status = 3u;
+            }
+          sf2000_retained_mark("nuttx-storage-test-prealloc",
+                               SF2000_RETAINED_KIND_BOOT, prealloc_status);
         }
 
         {

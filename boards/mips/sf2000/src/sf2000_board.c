@@ -434,13 +434,18 @@ static void sf2000_panel_prepare_gb300(void)
 
 /* Panel reset widths.  A panel that answers the pre-reset probe (see
  * sf2000_panel_prepare) was just initialized by the ROM loader or the
- * previous OS: it only needs the proven short sequence - the ST7789
- * datasheet requires >=10 us of RESX low and <=5 ms (or 120 ms at power-up)
- * after deassert, so the Linux-proven 120/40/120 ms sequence is ~4000x the
- * specification.  Only a panel that does not answer (0 or 0xffff) may be
- * mid-transaction from an unclean shutdown, in which case the widest proven
- * MuFrog recovery pulses (500/500/500 ms) are used - a short pulse
- * previously left that wedged state active on some physical panels. */
+ * previous OS, so this is a warm reset, not a power-on: the ST7789
+ * datasheet requires only >=10 us of RESX low and ~5 ms after deassert
+ * before commands (120 ms applies only at power-on, which the ROM loader
+ * already handled).  10/10/20 ms keeps a 1000x margin on the low pulse and
+ * 4x on the post-deassert settle, cutting the previous 120/40/120 ms warm
+ * sequence (about 4000x the specification) down to ~40 ms total.  Only a
+ * panel that does not answer (0 or 0xffff) may be mid-transaction from an
+ * unclean shutdown, in which case the widest proven MuFrog recovery pulses
+ * (500/500/500 ms) are used - a short pulse previously left that wedged
+ * state active on some physical panels.  If the tightened warm reset fails
+ * to produce a known panel family, the post-reset verification in
+ * sf2000_panel_prepare falls back to the wide recovery automatically. */
 static void sf2000_panel_reset(uint32_t probe_id)
 {
   if (probe_id != 0u && probe_id != 0xffffu)
@@ -448,11 +453,11 @@ static void sf2000_panel_reset(uint32_t probe_id)
       sf2000_retained_mark("nuttx-panel-reset-path",
                            SF2000_RETAINED_KIND_BOOT, 1u);
       sf2000_gpio_set(1u, 1);
-      up_mdelay(120);
+      up_mdelay(10);
       sf2000_gpio_set(1u, 0);
-      up_mdelay(40);
+      up_mdelay(10);
       sf2000_gpio_set(1u, 1);
-      up_mdelay(120);
+      up_mdelay(20);
       return;
     }
 
@@ -1405,6 +1410,35 @@ void sf2000_boardinitialize(void)
       sf2000_retained_mark("nuttx-ge-init-fail", SF2000_RETAINED_KIND_BOOT,
                            0u);
     }
+  /* The scanout framebuffer is plain RAM at SF2000_FRAMEBUFFER.  The ROM
+   * loader leaves it with arbitrary contents, and the panel prime + RGB
+   * handoff below would otherwise display that garbage until the explorer's
+   * first frame.  Fill it with a solid boot color through the uncached
+   * KSEG1 alias (the same alias the frontend draws into and the GMA scans),
+   * so the first visible frame is a clean solid color instead of random
+   * pixels.  The fill is ~77K 16-bit stores (about a millisecond), hidden
+   * inside the panel bring-up that follows. */
+  {
+    volatile uint32_t *splash =
+      (volatile uint32_t *)SF2000_KSEG1(SF2000_FRAMEBUFFER);
+    size_t splash_words = (size_t)SF2000_FRAMEBUFFER_STRIDE *
+                          SF2000_FRAMEBUFFER_H / sizeof(uint32_t);
+    size_t splash_index;
+    /* rgb565(16, 64, 128): a medium blue that reads clearly as a boot
+     * splash without being as harsh as pure 0x001f.  The two-pixel word
+     * halves the number of uncached stores. */
+    uint16_t splash_color = 0x1210u;
+    uint32_t splash_word =
+      (uint32_t)splash_color | ((uint32_t)splash_color << 16);
+
+    for (splash_index = 0u; splash_index < splash_words; splash_index++)
+      {
+        splash[splash_index] = splash_word;
+      }
+    __asm__ volatile("sync" : : : "memory");
+    sf2000_retained_mark("nuttx-boot-splash", SF2000_RETAINED_KIND_BOOT,
+                         (uint32_t)splash_color);
+  }
   sf2000_audio_initialize(&g_audio, g_input.gb300);
   sf2000_retained_mark("nuttx-audio-route", SF2000_RETAINED_KIND_BOOT,
                        g_input.gb300 ? 2u : 1u);

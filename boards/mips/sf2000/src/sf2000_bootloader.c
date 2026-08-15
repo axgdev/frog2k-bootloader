@@ -1547,8 +1547,6 @@ static int sf2000_boot_config_finish(void)
  * the new location. */
 static int sf2000_boot_ensure_system_dir(void)
 {
-  static uint8_t g_boot_log_zeros[SF2000_BOOT_LOG_SIZE]
-    __attribute__((aligned(16u)));
   static uint8_t g_boot_log_probe[512u]
     __attribute__((aligned(16u)));
   size_t probe = 0u;
@@ -1564,10 +1562,8 @@ static int sf2000_boot_ensure_system_dir(void)
                                  sizeof(g_boot_log_probe), &probe) != 0 ||
       probe != sizeof(g_boot_log_probe))
     {
-      memset(g_boot_log_zeros, 0, sizeof(g_boot_log_zeros));
-      if (sf2000_storage_write_file(SF2000_BOOT_LOG_PATH,
-                                    g_boot_log_zeros,
-                                    sizeof(g_boot_log_zeros)) != 0)
+      if (sf2000_storage_preallocate(SF2000_BOOT_LOG_PATH,
+                                     SF2000_BOOT_LOG_SIZE) != 0)
         {
           sf2000_retained_mark("bootloader-ensure-log",
                                SF2000_RETAINED_KIND_BOOT, 1u);
