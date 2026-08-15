@@ -463,8 +463,14 @@ qemu-stock-chain-smoke: FORCE
 	grep -q 'value=0x00000001 name=nuttx-storage-test-manual' \
 		$(QEMU_STOCK_CHAIN_LOG)
 	# The native memory-to-card DMA write path (CMD24, 0x24/0x2c pair) must
-	# round-trip a same-length rewrite of an existing file and restore it.
+	# round-trip a same-length rewrite of an existing file and restore it,
+	# and the manual FAT writer must create a brand-new file and grow an
+	# existing chain past its current allocation.
 	grep -q 'value=0x00000001 name=nuttx-storage-test-write' \
+		$(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000001 name=nuttx-storage-test-create' \
+		$(QEMU_STOCK_CHAIN_LOG)
+	grep -q 'value=0x00000001 name=nuttx-storage-test-grow' \
 		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-open' $(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)

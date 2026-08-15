@@ -828,11 +828,11 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
 
 /* Serialize the in-memory boot list back to /media/mmcblk0/bios/boot.cfg.
  * The delay is the first line, the sort mode (when non-default) is second,
- * then one line per option, and a trailing explore entry.  The rewrite is
- * in-place and same-or-smaller only: sf2000_storage_write_file refuses to
- * grow the file's cluster chain, which is what keeps this safe on a card
- * with unsaved game state.  Returns 0 on success, -1 on write failure, -2
- * when the serialized config would exceed the read buffer. */
+ * then one line per option, and a trailing explore entry.  The storage
+ * writer rewrites an existing file in place (growing its cluster chain when
+ * needed) and creates the file when the card has none, so persistence works
+ * on any card with a bios/ directory.  Returns 0 on success, -1 on write
+ * failure, -2 when the serialized config would exceed the read buffer. */
 static int sf2000_boot_config_save(void)
 {
   static const char *const sort_names[SF2000_BOOT_SORT_COUNT] =
@@ -894,7 +894,11 @@ static void sf2000_boot_config_save_status(int result, const char *success)
     }
   else if (result == -3)
     {
-      strcpy(g_boot_status, "No boot.cfg on card");
+      strcpy(g_boot_status, "bios/ missing on card");
+    }
+  else if (result == -5)
+    {
+      strcpy(g_boot_status, "card full");
     }
   else if (result == -2)
     {

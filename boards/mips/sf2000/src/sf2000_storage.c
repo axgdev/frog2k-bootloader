@@ -21,6 +21,7 @@
  * chunk and re-test the ceiling only after the next silicon cycle. */
 #define SF2000_STORAGE_FILE_CHUNK_SECTORS 16u
 #define SF2000_FAT_ATTR_DIRECTORY 0x10u
+#define SF2000_FAT_ATTR_ARCHIVE 0x20u
 #define SF2000_FAT_ATTR_LFN 0x0fu
 #define SF2000_FAT_ATTR_VOLUME 0x08u
 #define SF2000_STORAGE_LFN_MAX 255u
@@ -2203,17 +2204,519 @@ static sf2000_u8 g_storage_write_dir_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 #endif
 
-/* Rewrite an existing regular file in place through the native SDIO write
- * path.  Only same-or-smaller content is supported: growing the cluster
- * chain would require FAT allocation, which the bootloader deliberately
- * never performs (an interrupted allocation can corrupt the card).  boot.cfg
- * is a few hundred bytes on the shipping FAT32 cards (8KB clusters), so the
- * original chain always covers the rewritten file; -2 is returned when it
- * would not.  The data sectors are written first and the directory-entry
- * size field last, so a power loss mid-write leaves the old size (and a
- * partially rewritten file) rather than a corrupt filesystem: no FAT entry
- * and no cluster chain is ever modified, which is what keeps this path safe
- * to run on a card with unsaved game state. */
+/* The write helpers below are used only by sf2000_storage_write_file's
+ * manual-FAT implementation, which QEMU builds compile out, and they
+ * reference the native-only sector buffers; keep them under the same guard
+ * as the native body so a legacy or QEMU build never sees them. */
+#if defined(SF2000_NUTTX_STORAGE_NATIVE) && !defined(SF2000_NUTTX_QEMU)
+
+/* Persist one sector through the native DMA write path and read it back for
+ * a full 512-byte comparison.  The source buffer must already be coherent in
+ * RAM (built through the uncached alias, or freshly DMA'd and then patched
+ * through the alias); the write transfer additionally writes back any dirty
+ * cached lines before starting the engine.  The metadata cache is discarded
+ * so a pre-write copy of this sector can never be served stale afterwards. */
+static int sf2000_storage_persist_sector(const struct sf2000_fatfs *fs,
+                                         sf2000_u32 sector,
+                                         const sf2000_u8 *buffer,
+                                         sf2000_u8 *verify_buffer)
+{
+  int result;
+
+  sf2000_watchdog_storage_begin(sector);
+  result = sf2000_sdio_write(fs->pdrv, buffer, sector, 1u);
+  sf2000_watchdog_storage_end(sector, result);
+  if (result == 0)
+    {
+      sf2000_watchdog_storage_begin(sector);
+      result = sf2000_sdio_read(fs->pdrv, verify_buffer, sector, 1u);
+      sf2000_watchdog_storage_end(sector, result);
+      if (result == 0 &&
+          memcmp(verify_buffer, buffer, SF2000_STORAGE_SECTOR) != 0)
+        {
+          result = -4;
+        }
+    }
+  sf2000_storage_cache_reset();
+  return result;
+}
+
+/* Patch one FAT entry (primary or mirror copy) through the uncached alias
+ * and persist the sector.  A FAT16 entry can straddle the 511/0 boundary;
+ * that legal layout is patched across both sectors. */
+static int sf2000_storage_patch_fat_sector(const struct sf2000_fatfs *fs,
+                                           sf2000_u32 sector,
+                                           sf2000_u32 entry_offset,
+                                           sf2000_u32 entry_bytes,
+                                           sf2000_u32 value,
+                                           sf2000_u8 *scratch)
+{
+  sf2000_u8 *alias;
+  int result;
+
+  sf2000_watchdog_storage_begin(sector);
+  result = sf2000_sdio_read(fs->pdrv, scratch, sector, 1u);
+  sf2000_watchdog_storage_end(sector, result);
+  if (result != 0)
+    {
+      return result;
+    }
+  alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+  if (entry_offset + entry_bytes <= SF2000_STORAGE_SECTOR)
+    {
+      if (entry_bytes == 4u)
+        {
+          alias[entry_offset + 0u] = (sf2000_u8)(value & 0xffu);
+          alias[entry_offset + 1u] = (sf2000_u8)((value >> 8) & 0xffu);
+          alias[entry_offset + 2u] = (sf2000_u8)((value >> 16) & 0xffu);
+          alias[entry_offset + 3u] = (sf2000_u8)((value >> 24) & 0x0fu);
+        }
+      else
+        {
+          alias[entry_offset + 0u] = (sf2000_u8)(value & 0xffu);
+          alias[entry_offset + 1u] = (sf2000_u8)((value >> 8) & 0xffu);
+        }
+      return sf2000_storage_persist_sector(fs, sector, scratch,
+                                           g_storage_fat_retry_sector);
+    }
+  if (entry_bytes == 2u && entry_offset == SF2000_STORAGE_SECTOR - 1u)
+    {
+      alias[SF2000_STORAGE_SECTOR - 1u] = (sf2000_u8)(value & 0xffu);
+      result = sf2000_storage_persist_sector(fs, sector, scratch,
+                                             g_storage_fat_retry_sector);
+      if (result != 0)
+        {
+          return result;
+        }
+      sf2000_watchdog_storage_begin(sector + 1u);
+      result = sf2000_sdio_read(fs->pdrv, scratch, sector + 1u, 1u);
+      sf2000_watchdog_storage_end(sector + 1u, result);
+      if (result != 0)
+        {
+          return result;
+        }
+      alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+      alias[0u] = (sf2000_u8)((value >> 8) & 0xffu);
+      return sf2000_storage_persist_sector(fs, sector + 1u, scratch,
+                                           g_storage_fat_retry_sector);
+    }
+  return -1;
+}
+
+/* Write a FAT entry to both FAT copies (create, link, or end-of-chain). */
+static int sf2000_storage_fat_write(const struct sf2000_fatfs *fs,
+                                    sf2000_u32 cluster, sf2000_u32 value,
+                                    sf2000_u8 *scratch)
+{
+  sf2000_u32 entry_bytes = fs->fs_type == 3u ? 4u : 2u;
+  sf2000_u32 offset;
+  sf2000_u32 sector;
+  sf2000_u32 entry_offset;
+  int result;
+
+  if (cluster < 2u || cluster >= fs->n_fatent ||
+      fs->fs_type < 2u || fs->fs_type > 3u)
+    {
+      return -1;
+    }
+  offset = cluster * entry_bytes;
+  sector = fs->fatbase + offset / SF2000_STORAGE_SECTOR;
+  entry_offset = offset % SF2000_STORAGE_SECTOR;
+  result = sf2000_storage_patch_fat_sector(
+    fs, sector, entry_offset, entry_bytes, value, scratch);
+  if (result != 0)
+    {
+      return result;
+    }
+  if (fs->n_fats > 1u && fs->fsize != 0u)
+    {
+      result = sf2000_storage_patch_fat_sector(
+        fs, sector + fs->fsize, entry_offset, entry_bytes, value, scratch);
+    }
+  sf2000_storage_cache_reset();
+  return result;
+}
+
+/* Read the raw FAT entry for a cluster (primary copy; the allocation scan
+ * runs before any write in the session, so the mirrored copy is not needed). */
+static int sf2000_storage_fat_read_value(const struct sf2000_fatfs *fs,
+                                         sf2000_u32 cluster,
+                                         sf2000_u32 *value,
+                                         sf2000_u8 *scratch)
+{
+  sf2000_u32 entry_bytes = fs->fs_type == 3u ? 4u : 2u;
+  sf2000_u32 offset = cluster * entry_bytes;
+  sf2000_u32 sector = fs->fatbase + offset / SF2000_STORAGE_SECTOR;
+  sf2000_u32 entry_offset = offset % SF2000_STORAGE_SECTOR;
+  int result;
+
+  if (cluster < 2u || cluster >= fs->n_fatent ||
+      fs->fs_type < 2u || fs->fs_type > 3u)
+    {
+      return -1;
+    }
+  result = sf2000_storage_read_sector(fs, sector, scratch);
+  if (result != 0)
+    {
+      return result;
+    }
+  if (entry_offset + entry_bytes <= SF2000_STORAGE_SECTOR)
+    {
+      *value = fs->fs_type == 3u ?
+        sf2000_storage_le32(scratch + entry_offset) & 0x0fffffffu :
+        sf2000_storage_le16(scratch + entry_offset);
+      return 0;
+    }
+  if (entry_bytes == 2u && entry_offset == SF2000_STORAGE_SECTOR - 1u)
+    {
+      result = sf2000_storage_read_sector(fs, sector + 1u,
+                                          g_storage_fat_retry_sector);
+      if (result != 0)
+        {
+          return result;
+        }
+      *value = (sf2000_u32)scratch[SF2000_STORAGE_SECTOR - 1u] |
+        ((sf2000_u32)g_storage_fat_retry_sector[0] << 8);
+      return 0;
+    }
+  return -2;
+}
+
+/* Claim a free cluster (FAT entry 0) starting at `start`, mark it as the
+ * end of chain in both FAT copies, and return it; 0 means the volume is
+ * full or the FAT is unreadable.  The scan wraps around from n_fatent to
+ * cluster 2 so a hint past the last free cluster cannot falsely report a
+ * full volume. */
+static int sf2000_storage_alloc_cluster(const struct sf2000_fatfs *fs,
+                                        sf2000_u32 start,
+                                        sf2000_u8 *scratch)
+{
+  sf2000_u32 eoc = fs->fs_type == 3u ? 0x0fffffffu : 0xffffu;
+  sf2000_u32 pass;
+
+  if (start < 2u)
+    {
+      start = 2u;
+    }
+  for (pass = 0u; pass < 2u; pass++)
+    {
+      sf2000_u32 cluster;
+
+      for (cluster = start; cluster < fs->n_fatent; cluster++)
+        {
+          sf2000_u32 value;
+
+          if (sf2000_storage_fat_read_value(fs, cluster, &value,
+                                            scratch) != 0)
+            {
+              return 0;
+            }
+          if (value == 0u)
+            {
+              if (sf2000_storage_fat_write(fs, cluster, eoc, scratch) != 0)
+                {
+                  return 0;
+                }
+              return (int)cluster;
+            }
+        }
+      start = 2u;
+    }
+  return 0;
+}
+
+/* Build an 8.3 short name from a path component (uppercase, truncated,
+ * invalid characters mapped to '_').  Returns 0 on success. */
+static int sf2000_storage_make_short_name(const char *component,
+                                          size_t component_length,
+                                          sf2000_u8 name[11])
+{
+  char base[9];
+  char ext[4];
+  size_t base_length = 0u;
+  size_t ext_length = 0u;
+  const char *dot = NULL;
+  size_t i;
+
+  for (i = 0u; i < component_length; i++)
+    {
+      if (component[i] == '.')
+        {
+          dot = &component[i];
+          break;
+        }
+    }
+  if (dot != NULL)
+    {
+      base_length = (size_t)(dot - component);
+      ext_length = component_length - base_length - 1u;
+      if (base_length > 8u)
+        base_length = 8u;
+      if (ext_length > 3u)
+        ext_length = 3u;
+      memcpy(base, component, base_length);
+      memcpy(ext, dot + 1u, ext_length);
+    }
+  else
+    {
+      base_length = component_length;
+      if (base_length > 8u)
+        base_length = 8u;
+      memcpy(base, component, base_length);
+      ext_length = 0u;
+    }
+  if (base_length == 0u)
+    {
+      return -1;
+    }
+  memset(name, ' ', 11u);
+  for (i = 0u; i < base_length; i++)
+    {
+      char c = base[i];
+
+      if (c >= 'a' && c <= 'z')
+        c = (char)(c - ('a' - 'A'));
+      if (c == ' ' || c == '/' || c == '\\' || c == ':' || c == '*' ||
+          c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+        c = '_';
+      name[i] = (sf2000_u8)c;
+    }
+  for (i = 0u; i < ext_length; i++)
+    {
+      char c = ext[i];
+
+      if (c >= 'a' && c <= 'z')
+        c = (char)(c - ('a' - 'A'));
+      if (c == ' ' || c == '/' || c == '\\' || c == ':' || c == '*' ||
+          c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+        c = '_';
+      name[8u + i] = (sf2000_u8)c;
+    }
+  return 0;
+}
+
+/* Find a free directory slot (first byte 0x00 end marker or 0xe5 deleted)
+ * in the given directory.  Returns 1 with the sector/offset, 0 when the
+ * directory has no free slot, and negative on error. */
+static int sf2000_storage_dir_free_slot(const struct sf2000_fatfs *fs,
+                                        sf2000_u32 directory,
+                                        int root_directory,
+                                        sf2000_u32 *slot_sector,
+                                        sf2000_u32 *slot_offset,
+                                        sf2000_u8 *scratch)
+{
+  sf2000_u32 scanned = 0u;
+
+  if (root_directory && fs->fs_type == 2u)
+    {
+      sf2000_u32 sectors =
+        ((sf2000_u32)fs->n_rootdir * 32u + SF2000_STORAGE_SECTOR - 1u) /
+        SF2000_STORAGE_SECTOR;
+      sf2000_u32 sector;
+
+      for (sector = 0u; sector < sectors; sector++)
+        {
+          sf2000_u32 offset;
+
+          if (sf2000_storage_read_sector(fs, fs->dirbase + sector,
+                                         scratch) != 0)
+            {
+              return -1;
+            }
+          for (offset = 0u; offset < SF2000_STORAGE_SECTOR; offset += 32u)
+            {
+              if (scratch[offset] == 0x00u || scratch[offset] == 0xe5u)
+                {
+                  *slot_sector = fs->dirbase + sector;
+                  *slot_offset = offset;
+                  return 1;
+                }
+            }
+        }
+      return 0;
+    }
+
+  if (directory < 2u || fs->csize == 0u)
+    {
+      return -1;
+    }
+  while (directory >= 2u && directory < fs->n_fatent &&
+         scanned < SF2000_STORAGE_DIRECTORY_SCAN_SECTORS)
+    {
+      sf2000_u32 sector_in_cluster;
+      sf2000_u32 next;
+      int next_result;
+
+      for (sector_in_cluster = 0u; sector_in_cluster < fs->csize;
+           sector_in_cluster++)
+        {
+          sf2000_u32 sector = fs->database +
+            (directory - 2u) * fs->csize + sector_in_cluster;
+          sf2000_u32 offset;
+
+          scanned++;
+          if (sf2000_storage_read_sector(fs, sector, scratch) != 0)
+            {
+              return -1;
+            }
+          for (offset = 0u; offset < SF2000_STORAGE_SECTOR; offset += 32u)
+            {
+              if (scratch[offset] == 0x00u || scratch[offset] == 0xe5u)
+                {
+                  *slot_sector = sector;
+                  *slot_offset = offset;
+                  return 1;
+                }
+            }
+          if (scanned >= SF2000_STORAGE_DIRECTORY_SCAN_SECTORS)
+            {
+              return -1;
+            }
+        }
+      next_result = sf2000_storage_fat_next(fs, directory, &next,
+                                            g_storage_fat_retry_sector);
+      if (next_result == 1)
+        {
+          return 0;
+        }
+      if (next_result != 0 || next == directory)
+        {
+          return -1;
+        }
+      directory = next;
+    }
+  return -1;
+}
+
+/* Grow a directory by one cluster: allocate a fresh cluster, link it to the
+ * chain tail, zero its first sector, and hand back slot (first sector, 0). */
+static int sf2000_storage_dir_extend(const struct sf2000_fatfs *fs,
+                                     sf2000_u32 directory,
+                                     sf2000_u32 *slot_sector,
+                                     sf2000_u32 *slot_offset,
+                                     sf2000_u8 *scratch)
+{
+  sf2000_u32 tail = directory;
+  sf2000_u32 new_cluster;
+  sf2000_u32 sector;
+  sf2000_u8 *alias;
+  int result;
+
+  while (1)
+    {
+      sf2000_u32 next;
+
+      result = sf2000_storage_fat_next(fs, tail, &next,
+                                       g_storage_fat_retry_sector);
+      if (result == 1)
+        {
+          break;
+        }
+      if (result != 0 || next == tail || next < 2u || next >= fs->n_fatent)
+        {
+          return -1;
+        }
+      tail = next;
+    }
+  new_cluster = (sf2000_u32)sf2000_storage_alloc_cluster(fs, 2u, scratch);
+  if (new_cluster == 0u)
+    {
+      return -1;
+    }
+  if (sf2000_storage_fat_write(fs, tail, new_cluster, scratch) != 0)
+    {
+      return -1;
+    }
+  sector = fs->database + (new_cluster - 2u) * fs->csize;
+  sf2000_watchdog_storage_begin(sector);
+  result = sf2000_sdio_read(fs->pdrv, scratch, sector, 1u);
+  sf2000_watchdog_storage_end(sector, result);
+  if (result != 0)
+    {
+      return -1;
+    }
+  alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+  /* Only the first sector is zeroed: its slot-0 end marker (0x00) stops
+   * every directory scan, so the raw bytes in the remaining sectors of the
+   * new cluster are never interpreted as entries. */
+  memset(alias, 0, SF2000_STORAGE_SECTOR);
+  if (sf2000_storage_persist_sector(fs, sector, scratch,
+                                    g_storage_fat_retry_sector) != 0)
+    {
+      return -1;
+    }
+  *slot_sector = sector;
+  *slot_offset = 0u;
+  return 1;
+}
+
+/* Write a fresh 32-byte directory entry through the uncached alias and
+ * persist the sector.  Used only to activate a newly created file; existing
+ * files are updated in place by patching their size field. */
+static int sf2000_storage_write_dir_entry(const struct sf2000_fatfs *fs,
+                                          sf2000_u32 sector,
+                                          sf2000_u32 offset,
+                                          const sf2000_u8 name[11],
+                                          sf2000_u8 attribute,
+                                          sf2000_u32 cluster,
+                                          sf2000_u32 size,
+                                          sf2000_u8 *scratch)
+{
+  sf2000_u8 *alias;
+  sf2000_u16 date = (sf2000_u16)((46u << 9) | (1u << 5) | 1u);
+  int result;
+
+  sf2000_watchdog_storage_begin(sector);
+  result = sf2000_sdio_read(fs->pdrv, scratch, sector, 1u);
+  sf2000_watchdog_storage_end(sector, result);
+  if (result != 0)
+    {
+      return result;
+    }
+  alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
+  memset(alias + offset, 0, 32u);
+  memcpy(alias + offset, name, 11u);
+  alias[offset + 11u] = attribute;
+  alias[offset + 14u] = 0u;
+  alias[offset + 15u] = 0u;
+  alias[offset + 16u] = (sf2000_u8)(date & 0xffu);
+  alias[offset + 17u] = (sf2000_u8)(date >> 8);
+  alias[offset + 18u] = (sf2000_u8)(date & 0xffu);
+  alias[offset + 19u] = (sf2000_u8)(date >> 8);
+  if (fs->fs_type == 3u)
+    {
+      alias[offset + 20u] = (sf2000_u8)((cluster >> 16) & 0xffu);
+      alias[offset + 21u] = (sf2000_u8)((cluster >> 24) & 0xffu);
+    }
+  alias[offset + 22u] = 0u;
+  alias[offset + 23u] = 0u;
+  alias[offset + 24u] = (sf2000_u8)(date & 0xffu);
+  alias[offset + 25u] = (sf2000_u8)(date >> 8);
+  alias[offset + 26u] = (sf2000_u8)(cluster & 0xffu);
+  alias[offset + 27u] = (sf2000_u8)((cluster >> 8) & 0xffu);
+  alias[offset + 28u] = (sf2000_u8)(size & 0xffu);
+  alias[offset + 29u] = (sf2000_u8)((size >> 8) & 0xffu);
+  alias[offset + 30u] = (sf2000_u8)((size >> 16) & 0xffu);
+  alias[offset + 31u] = (sf2000_u8)((size >> 24) & 0xffu);
+  return sf2000_storage_persist_sector(fs, sector, scratch,
+                                       g_storage_write_sector);
+}
+
+#endif /* SF2000_NUTTX_STORAGE_NATIVE && !SF2000_NUTTX_QEMU */
+
+/* Persist a regular file through the native SDIO write path.  An existing
+ * file is rewritten in place and its cluster chain is grown with freshly
+ * allocated clusters when the new content no longer fits; a missing file is
+ * created in its directory, so the bootloader can persist boot.cfg even on
+ * a card that does not ship one.  The ordering keeps an interrupted write
+ * safe: data sectors first, FAT links second (create/grow), and the
+ * directory entry that activates the file last; a power loss before
+ * activation leaks only allocated clusters and never exposes a partial file
+ * or a corrupt directory.  Every sector written through the DMA engine is
+ * read back and compared, and the metadata cache is discarded afterwards so
+ * stale pre-write sectors cannot be served.  Returns 0 on success, -1 on
+ * error, -3 when the parent directory is missing, -4 on a read-back
+ * mismatch, and -5 when the volume has no free clusters. */
 int sf2000_storage_write_file(const char *path, const void *data, size_t size)
 {
 #if defined(SF2000_NUTTX_QEMU) || !defined(SF2000_NUTTX_STORAGE_NATIVE)
@@ -2224,6 +2727,10 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
   (void)size;
   return -1;
 #else
+  static sf2000_u8 write_scratch[SF2000_STORAGE_SECTOR]
+    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+  static sf2000_u8 write_fat_scratch[SF2000_STORAGE_SECTOR]
+    __attribute__((aligned(SF2000_STORAGE_SECTOR)));
   const char *fat_path;
   const struct sf2000_fatfs *fs;
   sf2000_u32 cluster = 0u;
@@ -2231,11 +2738,16 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
   sf2000_u8 attribute = 0u;
   sf2000_u32 entry_sector = 0u;
   sf2000_u32 entry_offset = 0u;
+  sf2000_u32 first_cluster = 0u;
   sf2000_u32 bytes_per_cluster;
-  sf2000_u32 existing_clusters;
   sf2000_u32 needed_clusters;
   sf2000_u32 cluster_index = 0u;
+  char parent[SF2000_STORAGE_LFN_MAX + 1u];
+  const char *name = NULL;
+  size_t name_length = 0u;
+  sf2000_u8 name83[11];
   size_t written = 0u;
+  int existing;
   int result;
 
   if (path == NULL || data == NULL)
@@ -2250,43 +2762,101 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
                            SF2000_RETAINED_KIND_BOOT, 1u);
       return -1;
     }
-  if (sf2000_storage_resolve_file(fs, fat_path, &cluster, &file_size,
-                                  &attribute, &entry_sector,
-                                  &entry_offset) != 0 ||
-      entry_sector == 0u)
-    {
-      sf2000_retained_mark("nuttx-storage-write-missing",
-                           SF2000_RETAINED_KIND_BOOT,
-                           sf2000_storage_path_hash(fat_path));
-      return -3;
-    }
-  if ((attribute & SF2000_FAT_ATTR_DIRECTORY) != 0u)
-    {
-      sf2000_retained_mark("nuttx-storage-write-open",
-                           SF2000_RETAINED_KIND_BOOT,
-                           cluster | ((sf2000_u32)attribute << 24));
-      return -1;
-    }
   bytes_per_cluster = (sf2000_u32)fs->csize * SF2000_STORAGE_SECTOR;
-  existing_clusters = bytes_per_cluster == 0u ? 0u :
-    (file_size + bytes_per_cluster - 1u) / bytes_per_cluster;
   needed_clusters = bytes_per_cluster == 0u ? 0u :
     ((sf2000_u32)size + bytes_per_cluster - 1u) / bytes_per_cluster;
-  if (needed_clusters > existing_clusters)
+  existing = sf2000_storage_resolve_file(fs, fat_path, &cluster, &file_size,
+                                         &attribute, &entry_sector,
+                                         &entry_offset) == 0 &&
+             entry_sector != 0u;
+  if (existing)
     {
-      sf2000_retained_mark("nuttx-storage-write-grow",
-                           SF2000_RETAINED_KIND_BOOT,
-                           (existing_clusters << 16) | needed_clusters);
-      return -2;
+      if ((attribute & SF2000_FAT_ATTR_DIRECTORY) != 0u)
+        {
+          sf2000_retained_mark("nuttx-storage-write-open",
+                               SF2000_RETAINED_KIND_BOOT,
+                               cluster | ((sf2000_u32)attribute << 24));
+          return -1;
+        }
+    }
+  else
+    {
+      /* Create: resolve the parent directory, claim a free directory slot
+       * (extending the directory chain when it is full), and allocate the
+       * first cluster of the new file.  The chain is extended further on
+       * demand by the shared write loop below. */
+      const char *slash = NULL;
+      size_t i;
+      size_t parent_length;
+      int dir_root;
+
+      for (i = 0u; fat_path[i] != '\0'; i++)
+        {
+          if (fat_path[i] == '/')
+            slash = &fat_path[i];
+        }
+      parent_length = slash != NULL ? (size_t)(slash - fat_path) : 0u;
+      if (parent_length > SF2000_STORAGE_LFN_MAX)
+        return -1;
+      memcpy(parent, fat_path, parent_length);
+      parent[parent_length] = '\0';
+      name = slash != NULL ? slash + 1u : fat_path;
+      name_length = strlen(name);
+      if (name_length == 0u ||
+          sf2000_storage_make_short_name(name, name_length, name83) != 0)
+        {
+          return -1;
+        }
+      if (sf2000_storage_resolve_directory(fs, parent, &cluster,
+                                           &dir_root) != 0)
+        {
+          sf2000_retained_mark("nuttx-storage-write-parent",
+                               SF2000_RETAINED_KIND_BOOT,
+                               sf2000_storage_path_hash(parent));
+          return -3;
+        }
+      result = sf2000_storage_dir_free_slot(
+        fs, cluster, dir_root, &entry_sector, &entry_offset, write_scratch);
+      if (result == 0 && !(dir_root && fs->fs_type == 2u))
+        {
+          result = sf2000_storage_dir_extend(
+            fs, cluster, &entry_sector, &entry_offset, write_scratch);
+        }
+      if (result != 1)
+        {
+          sf2000_retained_mark("nuttx-storage-write-dirfull",
+                               SF2000_RETAINED_KIND_BOOT,
+                               ((sf2000_u32)dir_root << 24) | cluster);
+          return -1;
+        }
+      if (size > 0u)
+        {
+          first_cluster = (sf2000_u32)sf2000_storage_alloc_cluster(
+            fs, 2u, write_fat_scratch);
+          if (first_cluster == 0u)
+            {
+              sf2000_retained_mark("nuttx-storage-write-full",
+                                   SF2000_RETAINED_KIND_BOOT,
+                                   needed_clusters);
+              return -5;
+            }
+          cluster = first_cluster;
+        }
+      else
+        {
+          cluster = 0u;
+        }
     }
   sf2000_retained_mark("nuttx-storage-write-begin",
                        SF2000_RETAINED_KIND_BOOT,
                        (entry_sector & 0x00ffffffu) |
                        (entry_offset << 24));
   /* Build each sector through the uncached KSEG1 alias so the DMA engine
-   * reads freshly built bytes from RAM even though up_flush_dcache is a
-   * no-op on this target.  The final sector is zero-padded so stale bytes
-   * beyond the new EOF cannot confuse a prefix probe. */
+   * reads freshly built bytes from RAM; the write transfer additionally
+   * writes back any dirty cached lines before starting the engine.  The
+   * final sector is zero-padded so stale bytes beyond the new EOF cannot
+   * confuse a prefix probe.  When the chain ends with data remaining, a
+   * fresh cluster is allocated, linked, and written (create and grow). */
   while (written < size)
     {
       sf2000_u32 sector_offset;
@@ -2377,70 +2947,122 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
       if (written >= size)
         break;
       {
-        static sf2000_u8 fat_sector[SF2000_STORAGE_SECTOR]
-          __attribute__((aligned(SF2000_STORAGE_SECTOR)));
         sf2000_u32 next;
+        int next_result = sf2000_storage_fat_next(
+          fs, cluster, &next, write_fat_scratch);
 
-        result = sf2000_storage_fat_next(fs, cluster, &next, fat_sector);
-        if (result != 0)
+        if (next_result == 0)
           {
-            sf2000_retained_mark("nuttx-storage-write-fat",
-                                 SF2000_RETAINED_KIND_BOOT,
-                                 cluster | ((sf2000_u32)result << 24));
-            return -1;
+            cluster = next;
+            continue;
           }
-        cluster = next;
+        if (next_result == 1)
+          {
+            /* End of chain with data remaining: allocate and link a fresh
+             * cluster (used by create and by grow). */
+            sf2000_u32 new_cluster = (sf2000_u32)sf2000_storage_alloc_cluster(
+              fs, cluster + 1u, write_fat_scratch);
+
+            if (new_cluster == 0u)
+              {
+                sf2000_retained_mark("nuttx-storage-write-full",
+                                     SF2000_RETAINED_KIND_BOOT,
+                                     needed_clusters);
+                return -5;
+              }
+            if (sf2000_storage_fat_write(fs, cluster, new_cluster,
+                                         write_fat_scratch) != 0)
+              {
+                sf2000_retained_mark("nuttx-storage-write-link",
+                                     SF2000_RETAINED_KIND_BOOT, cluster);
+                return -1;
+              }
+            cluster = new_cluster;
+            continue;
+          }
+        sf2000_retained_mark("nuttx-storage-write-fat",
+                             SF2000_RETAINED_KIND_BOOT,
+                             cluster | ((sf2000_u32)next_result << 24));
+        return -1;
       }
     }
-  /* Update the directory-entry size field only when it changed.  The whole
-   * entry sector is re-read and written back through the uncached alias so
-   * the DMA engine reads the new size from RAM. */
-  if ((sf2000_u32)size != file_size)
-    {
-      sf2000_u8 *alias =
-        (sf2000_u8 *)((uintptr_t)g_storage_write_dir_sector +
-                      0x20000000u);
-      sf2000_u32 size_word = (sf2000_u32)size;
 
-      if (sf2000_storage_read_sector(fs, entry_sector,
-                                     g_storage_write_dir_sector) != 0)
+  if (existing)
+    {
+      /* Update the directory-entry size field only when it changed.  The
+       * entry sector is read fresh through the DMA engine so RAM holds the
+       * current directory bytes: building it through the cache and patching
+       * only the size via the alias fed stale RAM to the write DMA on run
+       * 327 and emptied the bios/ directory. */
+      if ((sf2000_u32)size != file_size)
         {
-          sf2000_retained_mark("nuttx-storage-write-dir-read",
-                               SF2000_RETAINED_KIND_BOOT, entry_sector);
-          return -1;
-        }
-      alias[entry_offset + 28u] = (sf2000_u8)(size_word & 0xffu);
-      alias[entry_offset + 29u] = (sf2000_u8)((size_word >> 8) & 0xffu);
-      alias[entry_offset + 30u] = (sf2000_u8)((size_word >> 16) & 0xffu);
-      alias[entry_offset + 31u] = (sf2000_u8)((size_word >> 24) & 0xffu);
-      sf2000_watchdog_storage_begin(entry_sector);
-      result = sf2000_sdio_write(fs->pdrv, g_storage_write_dir_sector,
-                                 entry_sector, 1u);
-      sf2000_watchdog_storage_end(entry_sector, result);
-      /* Read the entry sector back and confirm the size field landed; a
-       * silent write failure would otherwise leave the old size with the
-       * new data, which the config parser could mis-trim. */
-      if (result == 0)
-        {
+          sf2000_u8 *alias =
+            (sf2000_u8 *)((uintptr_t)g_storage_write_dir_sector +
+                          0x20000000u);
+          sf2000_u32 size_word = (sf2000_u32)size;
+
           sf2000_watchdog_storage_begin(entry_sector);
-          result = sf2000_sdio_read(fs->pdrv, g_storage_write_sector,
+          result = sf2000_sdio_read(fs->pdrv, g_storage_write_dir_sector,
                                     entry_sector, 1u);
           sf2000_watchdog_storage_end(entry_sector, result);
-          if (result == 0 &&
-              (sf2000_storage_le32(g_storage_write_sector +
-                                   entry_offset + 28u) != size_word))
+          if (result != 0)
             {
-              result = -4;
+              sf2000_retained_mark("nuttx-storage-write-dir-read",
+                                   SF2000_RETAINED_KIND_BOOT, entry_sector);
+              return -1;
+            }
+          alias[entry_offset + 28u] = (sf2000_u8)(size_word & 0xffu);
+          alias[entry_offset + 29u] = (sf2000_u8)((size_word >> 8) & 0xffu);
+          alias[entry_offset + 30u] = (sf2000_u8)((size_word >> 16) & 0xffu);
+          alias[entry_offset + 31u] = (sf2000_u8)((size_word >> 24) & 0xffu);
+          sf2000_watchdog_storage_begin(entry_sector);
+          result = sf2000_sdio_write(fs->pdrv, g_storage_write_dir_sector,
+                                     entry_sector, 1u);
+          sf2000_watchdog_storage_end(entry_sector, result);
+          /* Read the entry sector back and confirm the size field landed; a
+           * silent write failure would otherwise leave the old size with the
+           * new data, which the config parser could mis-trim. */
+          if (result == 0)
+            {
+              sf2000_watchdog_storage_begin(entry_sector);
+              result = sf2000_sdio_read(fs->pdrv, g_storage_write_sector,
+                                        entry_sector, 1u);
+              sf2000_watchdog_storage_end(entry_sector, result);
+              if (result == 0 &&
+                  (sf2000_storage_le32(g_storage_write_sector +
+                                       entry_offset + 28u) != size_word))
+                {
+                  result = -4;
+                }
+            }
+          if (result != 0)
+            {
+              sf2000_retained_mark("nuttx-storage-write-dir-fail",
+                                   SF2000_RETAINED_KIND_BOOT,
+                                   entry_sector | ((sf2000_u32)result << 24));
+              sf2000_storage_cache_reset();
+              return result == -4 ? -4 : result;
             }
         }
+    }
+  else
+    {
+      /* Activate the new file: the directory entry is written last so a
+       * crash before this point leaks only allocated clusters and never
+       * exposes a partial file. */
+      result = sf2000_storage_write_dir_entry(
+        fs, entry_sector, entry_offset, name83, SF2000_FAT_ATTR_ARCHIVE,
+        first_cluster, (sf2000_u32)size, g_storage_write_dir_sector);
       if (result != 0)
         {
-          sf2000_retained_mark("nuttx-storage-write-dir-fail",
+          sf2000_retained_mark("nuttx-storage-write-entry-fail",
                                SF2000_RETAINED_KIND_BOOT,
                                entry_sector | ((sf2000_u32)result << 24));
           sf2000_storage_cache_reset();
-          return result == -4 ? -4 : result;
+          return result;
         }
+      sf2000_retained_mark("nuttx-storage-write-created",
+                           SF2000_RETAINED_KIND_BOOT, first_cluster);
     }
   sf2000_storage_cache_reset();
   sf2000_retained_mark("nuttx-storage-write-ok", SF2000_RETAINED_KIND_BOOT,
@@ -2698,6 +3320,88 @@ int sf2000_storage_list_directory(const char *path,
             }
           sf2000_retained_mark("nuttx-storage-test-write",
                                SF2000_RETAINED_KIND_BOOT, write_status);
+        }
+
+        {
+          /* Exercise file creation and chain growth against the emulated
+           * card image: a brand-new file in the sf2000/ directory, and a
+           * payload larger than the single-cluster NUTTX.CFG allocation so
+           * the writer must allocate and link fresh clusters.  The manual
+           * FAT writer runs unmodified under QEMU, so a success here
+           * validates the create/grow paths the bootloader uses to persist
+           * boot.cfg even when the file is absent or must grow. */
+          static const char create_payload[] =
+            "bootloader-create-test\n0123456789abcdef\n";
+          static sf2000_u8 create_verify[64];
+          static sf2000_u8 grow_payload[SF2000_STORAGE_SECTOR * 40u];
+          static sf2000_u8 grow_verify[sizeof(grow_payload)];
+          static sf2000_u8 grow_original[128];
+          size_t create_size = 0u;
+          size_t grow_size = 0u;
+          size_t grow_original_size = 0u;
+          unsigned int grow_index;
+          sf2000_u32 create_status = 0u;
+          sf2000_u32 grow_status = 0u;
+
+          if (sf2000_storage_write_file(
+                "/media/mmcblk0/sf2000/NEWFILE.TXT", create_payload,
+                sizeof(create_payload) - 1u) == 0 &&
+              sf2000_storage_read_file(
+                "/media/mmcblk0/sf2000/NEWFILE.TXT", create_verify,
+                sizeof(create_verify), &create_size) == 0 &&
+              create_size == sizeof(create_payload) - 1u &&
+              memcmp(create_verify, create_payload, create_size) == 0)
+            {
+              create_status = 1u;
+            }
+          else
+            {
+              create_status = 2u;
+            }
+          if (sf2000_storage_read_file(
+                "/media/mmcblk0/sf2000/NUTTX.CFG", grow_original,
+                sizeof(grow_original), &grow_original_size) == 0 &&
+              grow_original_size >= 4u &&
+              grow_original_size <= sizeof(grow_original))
+            {
+              for (grow_index = 0u; grow_index < sizeof(grow_payload);
+                   grow_index++)
+                {
+                  grow_payload[grow_index] =
+                    (sf2000_u8)('a' + (grow_index % 26u));
+                }
+              if (sf2000_storage_write_file(
+                    "/media/mmcblk0/sf2000/NUTTX.CFG", grow_payload,
+                    sizeof(grow_payload)) == 0 &&
+                  sf2000_storage_read_file(
+                    "/media/mmcblk0/sf2000/NUTTX.CFG", grow_verify,
+                    sizeof(grow_verify), &grow_size) == 0 &&
+                  grow_size == sizeof(grow_payload) &&
+                  memcmp(grow_verify, grow_payload, grow_size) == 0)
+                {
+                  grow_status = 1u;
+                }
+              else
+                {
+                  grow_status = 2u;
+                }
+              /* Restore the original NUTTX.CFG content so the smoke's
+               * later directory expectations still hold. */
+              if (sf2000_storage_write_file(
+                    "/media/mmcblk0/sf2000/NUTTX.CFG", grow_original,
+                    grow_original_size) != 0)
+                {
+                  grow_status |= 0x100u;
+                }
+            }
+          else
+            {
+              grow_status = 4u;
+            }
+          sf2000_retained_mark("nuttx-storage-test-create",
+                               SF2000_RETAINED_KIND_BOOT, create_status);
+          sf2000_retained_mark("nuttx-storage-test-grow",
+                               SF2000_RETAINED_KIND_BOOT, grow_status);
         }
 
         /* The detailed markers above are useful during a short run, but the

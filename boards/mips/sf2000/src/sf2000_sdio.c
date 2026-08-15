@@ -1811,9 +1811,32 @@ static int sf2000_sdio_native_transfer_write(const void *buffer,
   sf2000_sdio_native_clear_pending();
   if ((SF2000_REG8(SF2000_SDIO_RESP_CTRL) & 1u) != 0u)
     sf2000_sdio_native_recover_controller();
-  /* The DMA engine reads the payload from RAM.  Flush the KSEG0 alias so a
-   * cached build of the buffer cannot feed stale lines to the controller. */
-  up_flush_dcache(start, start + length);
+  /* The DMA engine reads the payload from RAM.  up_flush_dcache is a no-op
+   * on this target, but any dirty cached lines for the write buffer must
+   * reach RAM before the engine starts: run 327 built the directory-entry
+   * sector through the cache and the write DMA pushed stale RAM (leftover
+   * data-sector read-backs) over the bios/ directory, emptying it.  A real
+   * Hit Writeback Invalidate sweep (cache 0x15) mirrors the read path's
+   * cache 0x11 sweep; asm volatile keeps it in the binary. */
+  {
+    uintptr_t p = start & ~(uintptr_t)15u;
+    uintptr_t flush_end = start + length;
+
+    __asm__ volatile(
+      "1:\n\t"
+      "sltu $8, %0, %1\n\t"
+      "beq $8, $zero, 2f\n\t"
+      "nop\n\t"
+      "cache 0x15, 0(%0)\n\t"
+      "addiu %0, %0, 16\n\t"
+      "b 1b\n\t"
+      "nop\n\t"
+      "2:\n\t"
+      "sync"
+      : "+r"(p)
+      : "r"(flush_end)
+      : "$8", "memory");
+  }
   SF2000_REG16(SF2000_SDIO_BLOCK_SIZE) = SF2000_SDIO_NATIVE_SECTOR;
   SF2000_REG8(SF2000_SDIO_BLOCK_COUNT) = (uint8_t)(count - 1u);
   SF2000_REG8(SF2000_SDIO_COUNT_HI) = (uint8_t)((count - 1u) >> 8);
