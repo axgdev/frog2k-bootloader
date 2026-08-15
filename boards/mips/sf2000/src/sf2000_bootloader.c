@@ -54,13 +54,15 @@
 #define SF2000_BOOT_SORT_COUNT 3u
 
 /* Text file reader: A in the explorer reads the selected file through the
- * card backend and shows up to this many bytes, wrapped to the fixed 5x7
- * glyph pitch.  The renderer advances 6 px per glyph from x=10 within the
- * 300 px text area, so exactly 48 glyphs fit per wrapped line; wrapping
- * must use the same width or lines would be clipped on screen.  A larger
- * file first asks for confirmation and then shows only this prefix;
+ * card backend and shows up to this many bytes.  Text is displayed as the
+ * file's own physical lines (blank lines preserved) so the whole document
+ * stays visible at once; a line longer than the display width is clipped
+ * at the right edge — the 320 px screen is the only character limit.  A
+ * larger file first asks for confirmation and then shows only this prefix;
  * nothing is ever staged into the fastboot window. */
 #define SF2000_BOOT_READER_LIMIT 4096u
+/* Longest line the 5x7 glyph renderer fits at 1x: 6 px per glyph from
+ * x=10 within the 300 px text area. */
 #define SF2000_BOOT_READER_CHARS_PER_LINE 48u
 #define SF2000_BOOT_READER_TOP 44u
 #define SF2000_BOOT_READER_LINE_H 9u
@@ -565,59 +567,47 @@ static void sf2000_boot_reader_sanitize(char *data, size_t *size)
   data[write_index] = '\0';
 }
 
-/* Number of wrapped display lines the sanitized text occupies. */
+/* Number of physical lines in the sanitized text.  Every newline ends a
+ * line; a trailing partial line counts, a trailing newline does not. */
 static size_t sf2000_boot_reader_line_count(const char *data, size_t size)
 {
   size_t byte = 0u;
-  size_t lines = 1u;
-  size_t column = 0u;
+  size_t lines = 0u;
 
   while (byte < size)
     {
-      char character = data[byte++];
-
-      if (character == '\n')
+      if (data[byte++] == '\n')
         {
           lines++;
-          column = 0u;
         }
-      else if (++column >= SF2000_BOOT_READER_CHARS_PER_LINE)
-        {
-          lines++;
-          column = 0u;
-        }
+    }
+  if (size != 0u && data[size - 1u] != '\n')
+    {
+      lines++;
     }
   return lines;
 }
 
-/* Byte offset where the wrapped display line `line_index` starts. */
+/* Byte offset where physical line `line_index` starts; equals `size` past
+ * the last line. */
 static size_t sf2000_boot_reader_line_start(const char *data, size_t size,
                                             size_t line_index)
 {
   size_t byte = 0u;
   size_t lines = 0u;
-  size_t column = 0u;
 
   while (byte < size && lines < line_index)
     {
-      char character = data[byte++];
-
-      if (character == '\n')
+      if (data[byte++] == '\n')
         {
           lines++;
-          column = 0u;
-        }
-      else if (++column >= SF2000_BOOT_READER_CHARS_PER_LINE)
-        {
-          lines++;
-          column = 0u;
         }
     }
   return byte;
 }
 
-/* Extract one wrapped display line into `line`.  Returns the number of
- * characters copied (0 for an empty line or past the end of the text). */
+/* Extract one physical line into `line`.  A line longer than the display
+ * width is clipped; an empty line returns 0. */
 static size_t sf2000_boot_reader_line(const char *data, size_t size,
                                       size_t line_index, char *line,
                                       size_t capacity)
@@ -625,8 +615,7 @@ static size_t sf2000_boot_reader_line(const char *data, size_t size,
   size_t byte = sf2000_boot_reader_line_start(data, size, line_index);
   size_t count = 0u;
 
-  while (byte < size && count + 1u < capacity && data[byte] != '\n' &&
-         count < SF2000_BOOT_READER_CHARS_PER_LINE)
+  while (byte < size && count + 1u < capacity && data[byte] != '\n')
     {
       line[count++] = data[byte++];
     }
@@ -659,17 +648,35 @@ static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
   for (row = 0u; row < SF2000_BOOT_READER_TEXT_LINES; row++)
     {
       char line[SF2000_BOOT_READER_CHARS_PER_LINE + 1u];
-      size_t count = sf2000_boot_reader_line(
-        data, data_size, scroll + row, line, sizeof(line));
+      size_t line_index = scroll + row;
+      size_t start;
+      size_t count;
 
-      if (count == 0u && scroll + row != 0u)
+      /* Past the last line (its start byte is at the end of the text); a
+       * blank physical line still has a start before the end and is drawn. */
+      start = sf2000_boot_reader_line_start(data, data_size, line_index);
+      if (start >= data_size)
         {
           break;
         }
+      count = sf2000_boot_reader_line(data, data_size, line_index, line,
+                                      sizeof(line));
       sf2000_nuttx_frontend_draw_text(
         frontend, 10u,
         SF2000_BOOT_READER_TOP + row * SF2000_BOOT_READER_LINE_H, line,
         text, background, 300u);
+      /* A line longer than the display width is clipped; draw a right-edge
+       * '>' (in the accent color, next to the last visible glyph) so the
+       * clipping is visible instead of silently cutting the line. */
+      if (count >= SF2000_BOOT_READER_CHARS_PER_LINE &&
+          start + SF2000_BOOT_READER_CHARS_PER_LINE < data_size &&
+          data[start + SF2000_BOOT_READER_CHARS_PER_LINE] != '\n')
+        {
+          sf2000_nuttx_frontend_draw_text(
+            frontend, 10u + (SF2000_BOOT_READER_CHARS_PER_LINE - 1u) * 6u,
+            SF2000_BOOT_READER_TOP + row * SF2000_BOOT_READER_LINE_H, ">",
+            accent, background, 12u);
+        }
     }
   if (file_size > (uint32_t)data_size)
     {
@@ -781,6 +788,9 @@ static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
   unsigned int repeat_ticks = 0u;
   int redraw = 1;
 
+  /* Start from a blank buffer so a short or failing read can never leave
+   * the previous file's bytes visible through the reader. */
+  memset(g_boot_reader_data, 0, sizeof(g_boot_reader_data));
   if (sf2000_storage_read_prefix(path, g_boot_reader_data,
                                  SF2000_BOOT_READER_LIMIT,
                                  &data_size) != 0)

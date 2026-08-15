@@ -2171,6 +2171,35 @@ static int sf2000_storage_read_file_manual(const char *path,
                                   remaining, 8u);
       return -1;
     }
+  /* The file bytes were copied into `destination` through the uncached
+   * KSEG1 alias, so the write-back D-cache may still hold stale lines for
+   * that range (the previous content of the buffer, which the caller can
+   * legitimately reuse, e.g. the file reader showing a second file after
+   * a first one).  up_invalidate_dcache is a no-op on this target; sweep
+   * the destination's cached lines explicitly so the caller's next cached
+   * read sees the fresh card data, mirroring the SDIO read path.  The
+   * sweep starts at the line containing `destination` (16-byte lines, up
+   * to 15 bytes before an unaligned buffer); over-invalidating that
+   * shared line is harmless and matches the SDIO convention. */
+  {
+    uintptr_t p = (uintptr_t)destination & ~(uintptr_t)15u;
+    uintptr_t end = (uintptr_t)destination + total;
+
+    __asm__ volatile(
+      "1:\n\t"
+      "sltu $8, %0, %1\n\t"
+      "beq $8, $zero, 2f\n\t"
+      "nop\n\t"
+      "cache 0x11, 0(%0)\n\t"
+      "addiu %0, %0, 16\n\t"
+      "b 1b\n\t"
+      "nop\n\t"
+      "2:\n\t"
+      "sync"
+      : "+r"(p)
+      : "r"(end)
+      : "$8", "memory");
+  }
   if (size != NULL)
     {
       *size = total;
