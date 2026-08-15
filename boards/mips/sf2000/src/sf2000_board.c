@@ -432,21 +432,21 @@ static void sf2000_panel_prepare_gb300(void)
   sf2000_panel_command(0x29u);
 }
 
-/* Panel reset widths, matching the Linux screen driver exactly: the GB300
- * (009306/009307) uses panel_reset() at 120/40/120 ms, while the SF2000
- * family keeps the MuFrog 500/500/500 ms pulses.  The probe_id comes from
- * the pre-reset ID read in sf2000_panel_prepare(): on a normal boot the ROM
- * loader (or the previous OS) just initialized the panel, so its ID
- * register answers and the short GB300 sequence is sufficient.  A panel
- * that does not answer the probe may be mid-transaction from an unclean
- * shutdown, in which case the widest proven recovery pulse is used - the
- * probe is never trusted over the reset. */
+/* Panel reset widths.  A panel that answers the pre-reset probe (see
+ * sf2000_panel_prepare) was just initialized by the ROM loader or the
+ * previous OS: it only needs the proven short sequence - the ST7789
+ * datasheet requires >=10 us of RESX low and <=5 ms (or 120 ms at power-up)
+ * after deassert, so the Linux-proven 120/40/120 ms sequence is ~4000x the
+ * specification.  Only a panel that does not answer (0 or 0xffff) may be
+ * mid-transaction from an unclean shutdown, in which case the widest proven
+ * MuFrog recovery pulses (500/500/500 ms) are used - a short pulse
+ * previously left that wedged state active on some physical panels. */
 static void sf2000_panel_reset(uint32_t probe_id)
 {
-  if (probe_id == 0x009306u || probe_id == 0x009307u)
+  if (probe_id != 0u && probe_id != 0xffffu)
     {
       sf2000_retained_mark("nuttx-panel-reset-path",
-                           SF2000_RETAINED_KIND_BOOT, 2u);
+                           SF2000_RETAINED_KIND_BOOT, 1u);
       sf2000_gpio_set(1u, 1);
       up_mdelay(120);
       sf2000_gpio_set(1u, 0);
@@ -456,11 +456,8 @@ static void sf2000_panel_reset(uint32_t probe_id)
       return;
     }
 
-  /* SF2000 family, or a probe that did not answer (mid-transaction panel):
-   * the proven MuFrog widths - a short pulse previously left that state
-   * active on some physical panels. */
-  sf2000_retained_mark("nuttx-panel-reset-path", SF2000_RETAINED_KIND_BOOT,
-                       (probe_id != 0u && probe_id != 0xffffu) ? 1u : 0u);
+  sf2000_retained_mark("nuttx-panel-reset-path",
+                       SF2000_RETAINED_KIND_BOOT, 0u);
   sf2000_gpio_set(1u, 1);
   up_mdelay(500);
   sf2000_gpio_set(1u, 0);
@@ -491,12 +488,18 @@ static void sf2000_panel_prepare(void)
   sf2000_panel_reset(probe_id);
 
   sf2000_panel_id = sf2000_panel_read_id();
-  /* The post-reset read is authoritative.  A glitched probe could claim a
-   * GB300 ID and pick the short reset for a panel that needs the full
-   * recovery pulses; if the short reset did not actually produce a GB300,
-   * repeat the proven long reset before trusting the ID. */
-  if ((probe_id == 0x009306u || probe_id == 0x009307u) &&
-      sf2000_panel_id != 0x009306u && sf2000_panel_id != 0x009307u)
+  /* The post-reset read is authoritative, but only a known panel family is
+   * trusted: the ST7789 family answers 0x85xxxx and the GB300 answers
+   * 0x009306/0x009307.  The pre-reset probe cannot prove the panel is
+   * healthy (run 343: a perfectly good panel read back 0xe4e4e4 while the
+   * ROM loader's RGB scanout owned the shared bus), so a short reset chosen
+   * from any answered probe must actually produce a known ID.  A wedged
+   * panel that the short reset failed to clear reads back garbage-nonzero,
+   * which a bare 0/0xffff check would accept; repeat the wide recovery
+   * reset for anything outside the known families. */
+  if (probe_id != 0u && probe_id != 0xffffu &&
+      !(sf2000_panel_id == 0x009306u || sf2000_panel_id == 0x009307u ||
+        (sf2000_panel_id >> 16) == 0x85u))
     {
       sf2000_retained_mark("nuttx-panel-reset-fallback",
                            SF2000_RETAINED_KIND_BOOT, probe_id);
@@ -1358,6 +1361,14 @@ void sf2000_boardinitialize(void)
       SF2000_FRAMEBUFFER_W,
       SF2000_FRAMEBUFFER_H,
       SF2000_FRAMEBUFFER_STRIDE / sizeof(uint16_t) };
+
+  /* The TIMER5 elapsed baseline is written by up_timer_initialize() only at
+   * nx_start, which runs after this function, so the base slot here still
+   * holds the previous boot's value.  Rebase it now so every board-phase
+   * mark (nuttx-boot-ms-*) is a true per-boot delta and cannot wrap across
+   * the previous OS session's TIMER5 count. */
+  ((volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR)
+    [SF2000_RETAINED_TIMER5_BASE_SLOT] = SF2000_REG32(SF2000_TIMER5);
 
   sf2000_gma_live_scanout = 0;
   sf2000_panel_visible = 0;
