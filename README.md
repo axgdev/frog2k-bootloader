@@ -31,6 +31,19 @@ The ASD uses the stock SF2000 LCFG container format and is CRC-checked before
 it is produced. The image contains the NuttX explorer and the direct handoff
 path.
 
+On the card, `bios/bisrv.asd` must stay in `bios/` (the stock ROM loader
+requires that location). OS images can live anywhere, but the recommended,
+canonical location is `system/firmware/` (e.g. `system/firmware/unifrog.bin`,
+`system/firmware/linux.asd`). The bootloader's own files live in
+`system/bootloader/` (`boot.cfg`, `bootlog.txt`).
+
+Non-Linux payloads (UniFrog and the family RTOS images) are handed the card
+still selected on the live 25 MHz bus — the same boundary the stock firmware
+uses — and UniFrog additionally gets a bounded auto-retry: if it hangs before
+its own code runs (recovery watchdog reset), the bootloader boots the same
+image again automatically, up to two attempts, then shows the menu. Hold any
+button during the retry to cancel it.
+
 `system/bootloader/boot.cfg` is generated with a safe default (`0` only) and
 is self-documenting: comment lines start with `#`, the first value is the
 countdown spelled `delay=NNN` where `-1` waits for input forever, `0` boots

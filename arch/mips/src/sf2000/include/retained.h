@@ -93,6 +93,17 @@
  * Word 58 is free (loader CP0 uses 56/57). */
 #define SF2000_RETAINED_TIMER5_BASE_SLOT 58u
 
+/* Flat-BIN (UniFrog) pre-main hang auto-retry latch.  Before a UniFrog
+ * handoff the bootloader zeroes UniFrog's boot-trace magic and stores the
+ * handoff path (byte buffer at 0x06810300) plus a retry counter here
+ * (words 59/60/61 are free: loader CP0 uses 56/57, TIMER5 baseline 58).
+ * The 20 s recovery watchdog reset preserves this raw block, so on the
+ * next boot the bootloader can tell whether UniFrog's stub ever ran (trace
+ * magic written) and auto-boot the recorded path once more instead of
+ * dropping to the menu after a hang.  0 = idle, 1/2 = consecutive
+ * attempts. */
+#define SF2000_RETAINED_UNIFROG_RETRY_SLOT 59u
+
 #define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
 #define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
 #define SF2000_RETAINED_IMAGE_PHASE_MOUNT          3u

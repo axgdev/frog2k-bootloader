@@ -22,6 +22,19 @@
 #define SF2000_BOOT_ENTRY_CAP 96u
 #define SF2000_BOOT_OPTION_CAP 64u
 #define SF2000_BOOT_CONFIG_MAX 4096u
+/* UniFrog pre-main hang auto-retry: the handoff path of the last flat-BIN
+ * (UniFrog) attempt is mirrored into the retained raw block (words 59..
+ * 60.. of 0x06810000 are free) so the recovery-watchdog reset that follows
+ * a pre-main hang can re-boot the same image automatically.  The UniFrog
+ * fastboot trace header lives in the top 4 KiB of RAM; the bootloader
+ * zeroes its magic before handoff and the next boot treats a still-zero
+ * magic as proof the payload's own stub never ran.  UNIFROG_TRACE_ADDR is
+ * the KSEG1 (uncached) alias; UniFrog writes the same physical address
+ * through its KSEG0 view. */
+#define SF2000_BOOT_RETRY_PATH_ADDR 0xa6810300u
+#define SF2000_BOOT_RETRY_MAX 2u
+#define SF2000_UNIFROG_TRACE_ADDR 0xa7fff780u
+#define SF2000_UNIFROG_TRACE_MAGIC 0x55464254u
 #define SF2000_BOOT_OPTION_TEXT_MAX 255u
 /* boot.cfg delay values: -1 (stored as SF2000_BOOT_DELAY_WAIT_FOREVER)
  * waits for input forever, 0 boots the default entry immediately, and
@@ -2440,6 +2453,46 @@ static int sf2000_boot_image(const char *path, int is_asd)
    * contract of entering with WDT0 disabled. */
   if (!is_asd)
     {
+      /* UniFrog pre-main hang auto-retry: zero UniFrog's boot-trace magic
+       * (uncached) and latch the handoff path and attempt count in the
+       * retained raw block before arming the recovery watchdog.  A hang in
+       * the stub's ROM FatFs re-mount (run 322) or anywhere before UniFrog's
+       * own stub runs leaves the magic zero; the next boot reads it back and
+       * re-boots the same image automatically instead of dropping to the
+       * menu.  Only UniFrog is latched: it is the flat-BIN payload that
+       * unconditionally writes the trace magic on entry, which is what makes
+       * the started/never-started distinction reliable.  The KSEG0 alias of
+       * the trace header is invalidated so a stale dirty line from a previous
+       * UniFrog session cannot resurrect the magic after the uncached zero. */
+      if (sf2000_boot_ends_with_ci(path, "unifrog.bin"))
+        {
+          volatile uint32_t *trace =
+            (volatile uint32_t *)(uintptr_t)SF2000_UNIFROG_TRACE_ADDR;
+          volatile uint32_t *raw =
+            (volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR;
+          char *retry_path =
+            (char *)(uintptr_t)SF2000_BOOT_RETRY_PATH_ADDR;
+          uint32_t attempts = raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT];
+
+          trace[0] = 0u;
+          trace[2] = 0u;
+          /* Drop any stale cached line of the trace header: the KSEG1 zero
+           * above already fixed RAM, and a leftover dirty line from a
+           * previous UniFrog session would otherwise resurrect the magic on
+           * writeback and defeat the started/never-started check. */
+          __asm__ volatile("cache 0x11, 0(%0)" : :
+                            "r"((uintptr_t)SF2000_UNIFROG_TRACE_ADDR &
+                                0x9fffffffu));
+          strncpy(retry_path, path, SF2000_BOOT_PATH_MAX - 1u);
+          retry_path[SF2000_BOOT_PATH_MAX - 1u] = '\0';
+          if (attempts < SF2000_BOOT_RETRY_MAX)
+            {
+              attempts++;
+            }
+          raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] = attempts;
+          sf2000_retained_mark("bootloader-retry-latch",
+                               SF2000_RETAINED_KIND_BOOT, attempts);
+        }
       sf2000_watchdog_recovery_arm();
     }
   {
@@ -2871,6 +2924,66 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
      * that still looks dirty to a host fsck. */
     sf2000_retained_mark("bootloader-boot-sync", SF2000_RETAINED_KIND_BOOT,
                          boot_sync == 0 ? 1u : 0u);
+  }
+  /* Flat-BIN auto-retry: a previous UniFrog handoff armed the 20 s recovery
+   * watchdog and latched its path here.  If the watchdog reset us and the
+   * trace magic we zeroed before that handoff is still zero, UniFrog's stub
+   * never ran (a pre-main hang, typically the ROM FatFs re-mount inside the
+   * handoff stub) - boot the recorded path again automatically, at most
+   * SF2000_BOOT_RETRY_MAX consecutive times, then fall back to the menu.
+   * A button held at this point cancels the retry, and a payload that did
+   * start (magic written) clears the latch so a later genuine hang is
+   * counted from zero. */
+  {
+    volatile uint32_t *raw =
+      (volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR;
+    volatile uint32_t *trace =
+      (volatile uint32_t *)(uintptr_t)SF2000_UNIFROG_TRACE_ADDR;
+    const char *retry_path =
+      (const char *)(uintptr_t)SF2000_BOOT_RETRY_PATH_ADDR;
+    uint32_t attempts = raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT];
+
+    if (attempts != 0u)
+      {
+        if (trace[0] == SF2000_UNIFROG_TRACE_MAGIC)
+          {
+            raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] = 0u;
+            sf2000_retained_mark("bootloader-retry-cleared",
+                                 SF2000_RETAINED_KIND_BOOT, trace[2]);
+          }
+        else if (attempts >= SF2000_BOOT_RETRY_MAX ||
+                 retry_path[0] == '\0')
+          {
+            raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] = 0u;
+            sf2000_retained_mark("bootloader-retry-exhausted",
+                                 SF2000_RETAINED_KIND_BOOT, attempts);
+            strcpy(g_boot_status, "Image hung; no more auto-retries");
+          }
+        else
+          {
+            sf2000_input_poll(input);
+            if (sf2000_input_buttons(input) != 0u)
+              {
+                raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] = 0u;
+                sf2000_retained_mark("bootloader-retry-cancelled",
+                                     SF2000_RETAINED_KIND_BOOT, 1u);
+              }
+            else
+              {
+                sf2000_retained_mark("bootloader-retry",
+                                     SF2000_RETAINED_KIND_BOOT, attempts);
+                strcpy(g_boot_status, "Auto-retrying last image...");
+                if (sf2000_boot_image(retry_path, 0) == 0)
+                  {
+                    for (;;)
+                      {
+                        sf2000_watchdog_pet();
+                      }
+                  }
+                strcpy(g_boot_status, "Auto-retry failed");
+              }
+          }
+      }
   }
   if (have_config)
     {

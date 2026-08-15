@@ -337,16 +337,30 @@ void sf2000_sdio_handoff_reset(int is_linux)
   uint32_t reset = SF2000_REG32(SF2000_SDIO_RESET_GATE);
   int idle_result = -ENODEV;
 
-#if defined(SF2000_UNIFROG_HANDOFF_LEAVE)
-  /* "leave" mode (diagnostic + candidate fix): hand the card and controller
-   * to UniFrog exactly as the bootloader used them - card identified and
-   * selected, bus at 25 MHz / 4-bit, controller live.  The high-RAM handoff
-   * stub re-enters the ROM FatFs (f_mount opt=1) for every image, so this
-   * mode only changes what that ROM re-entry finds: a live controller
-   * session instead of a post-reset one, matching the stock bisrv -> vendor
-   * app boundary.  Linux keeps the neutral CMD0+reset path below. */
+#if !defined(SF2000_UNIFROG_HANDOFF_CLOCKON)
+  /* LEAVE is the default UniFrog boundary (diagnostic "leave" mode promoted
+   * to production): hand the card and controller to UniFrog exactly as the
+   * bootloader used them - card identified and selected, bus at 25 MHz /
+   * 4-bit, controller live.  The high-RAM handoff stub re-enters the ROM
+   * FatFs (f_mount opt=1) for every image, so this mode only changes what
+   * that ROM re-entry finds: a live controller session instead of a
+   * post-reset one, matching the stock bisrv -> vendor app boundary.
+   * Run 322 pinned the intermittent UniFrog hang to the post-reset re-entry:
+   * the vendor disk layer skips its own re-init when the FatFs object says
+   * mounted, and a card CMD0'd to idle (unselected) at the identification
+   * clock leaves its first read waiting forever on a response that never
+   * comes (the vendor poll loop has no timeout).  Run 338 proved the clocked
+   * re-init boundary could still wedge; LEAVE removes the wedge by keeping
+   * the card selected on the live bus, which is the state the stock firmware
+   * hands to its own apps.  Linux keeps the neutral CMD0+reset path below
+   * (its loader re-enters the ROM FatFs and programs its own clock). */
   if (is_linux == 0)
     {
+      /* DMA_CTRL is a mixed control/status register and the native driver
+       * normally writes back only the terminal-ack bits.  At handoff no DMA
+       * is in flight (the staged image was fully read), so a full zero is
+       * the neutral state the vendor driver expects when it re-arms its own
+       * commands. */
       SF2000_REG8(SF2000_SDIO_DMA_CTRL) = 0u;
       g_sf2000_sdio_native.ready = 0u;
       up_udelay(1000u);
@@ -388,18 +402,12 @@ void sf2000_sdio_handoff_reset(int is_linux)
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
     (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) | 0x04u;
 
-  /* Run 322 pinned the intermittent UniFrog "hang" to this handoff, not to
-   * UniFrog at all: the device froze inside the high-RAM stub's ROM FatFs
-   * re-mount (f_mount opt=1 at 0x8101f044) before the jump, so UniFrog's
-   * trace ring stayed empty and the loader's RMNT marker was never written.
-   * The neutral cleanup below (host reset + CMD0'd card) had also zeroed the
-   * clock divider and cleared force-clock, leaving the vendor driver's
-   * re-entry without a bus clock when its disk_initialize skips its own
-   * re-init - the exact run 308-311 signature.  Adopt the clocked boundary
-   * instead: after the IP reset, re-arm the 400 kHz identification divider
-   * and keep force-clock set, so the ROM FatFs re-mount and the incoming
-   * RTOS always have a clocked bus.  Linux keeps the neutral clear below
-   * (its loader re-enters the ROM FatFs and programs its own clock). */
+#if defined(SF2000_UNIFROG_HANDOFF_CLOCKON)
+  /* CLOCKON A/B variant (the run-322 clocked-bus fix): after the IP reset,
+   * re-arm the 400 kHz identification divider and keep force-clock set, so
+   * the ROM FatFs re-mount and the incoming RTOS always have a clocked bus.
+   * Kept only as the build-time alternative to LEAVE (the production
+   * default) so the two boundaries stay comparable on hardware. */
   if (is_linux == 0)
     {
       sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
@@ -410,6 +418,7 @@ void sf2000_sdio_handoff_reset(int is_linux)
                            SF2000_RETAINED_KIND_BOOT, 2u);
       return;
     }
+#endif
 
   /* Deterministic neutral handoff for Linux: also clear the force-clock bit
    * (BUS bit 0), matching the Linux hc15_recover_controller contract.  The

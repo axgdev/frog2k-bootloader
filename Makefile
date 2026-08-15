@@ -20,13 +20,20 @@ READELF := $(TOOLCHAIN)readelf
 OBJDUMP := $(TOOLCHAIN)objdump
 HOSTCC ?= cc
 JOBS ?= $(shell nproc)
-# SDIO handoff policy: the CLOCKON clocked-bus handoff for non-Linux
-# payloads is the adopted in-code default in sf2000_sdio_handoff_reset()
-# (run 322 proved the neutral clock-stopped handoff could hang the ROM
-# FatFs re-mount before UniFrog even started).  SF2000_UNIFROG_HANDOFF_LEAVE
-# remains the only build-time A/B variant.
+# SDIO handoff policy: the LEAVE boundary (card stays selected at
+# 25 MHz / 4-bit, controller live - the stock bisrv -> vendor app state) is
+# the adopted in-code default in sf2000_sdio_handoff_reset().  Run 322
+# proved the neutral clock-stopped handoff could hang the ROM FatFs
+# re-mount before UniFrog even started, and run 338 proved the CLOCKON
+# clocked-bus boundary could still wedge.  SF2000_UNIFROG_HANDOFF_CLOCKON
+# remains the only build-time A/B variant for comparing the two boundaries.
 SF2000_NUTTX_STORAGE_NATIVE ?= 1
 SF2000_NUTTX_STORAGE_COMPARE ?= 0
+# A/B SDIO handoff variant: the production default is LEAVE (card stays
+# selected on the live bus - the stock bisrv -> vendor app boundary).
+# Set SF2000_UNIFROG_HANDOFF_CLOCKON=1 to build the older clocked-bus
+# handoff for hardware comparison.
+SF2000_UNIFROG_HANDOFF_CLOCKON ?= 0
 BUILD_DIR := $(PROJECT_DIR)/build
 SOURCE_COMMIT := $(shell git -C $(PROJECT_DIR) rev-parse --short=12 HEAD 2>/dev/null || printf '%s' unknown)
 SOURCE_DIRTY := $(shell if test -n "$$(git -C $(PROJECT_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
@@ -157,7 +164,7 @@ kernel: config $(BUILD_ID_FILE)
 		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
 		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) \
 		SF2000_NUTTX_STORAGE_PROBE=$(SF2000_NUTTX_STORAGE_PROBE) \
-		SF2000_UNIFROG_HANDOFF_LEAVE=$(SF2000_UNIFROG_HANDOFF_LEAVE) -j$(JOBS)
+		SF2000_UNIFROG_HANDOFF_CLOCKON=$(SF2000_UNIFROG_HANDOFF_CLOCKON) -j$(JOBS)
 
 raw: $(RAW_IMAGE)
 
@@ -281,7 +288,7 @@ check: asd sdcard-log sdcard-boot-config
 		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
 		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) \
 		SF2000_NUTTX_STORAGE_PROBE=$(SF2000_NUTTX_STORAGE_PROBE) \
-		SF2000_UNIFROG_HANDOFF_LEAVE=$(SF2000_UNIFROG_HANDOFF_LEAVE) -j$(JOBS)
+		SF2000_UNIFROG_HANDOFF_CLOCKON=$(SF2000_UNIFROG_HANDOFF_CLOCKON) -j$(JOBS)
 	$(ASDPACK) --check $(ASD_IMAGE)
 	strings -a $(ASD_IMAGE) | grep -q 'loader build=$(BUILD_ID)'
 	strings -a $(ASD_IMAGE) | grep -q 'nuttx-build-$(BUILD_ID)'
@@ -844,7 +851,7 @@ qemu-unifrog-asd-handoff-smoke:
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
+	grep -q 'value=0x00000001 name=nuttx-sdio-handoff-mode' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'rom_mount=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
@@ -865,7 +872,7 @@ qemu-unifrog-asd-handoff-smoke:
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
-	! grep -q 'name=nuttx-handoff-watchdog-armed' \
+	! grep -q 'name=nuttx-watchdog-recovery-armed' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=unifrog.main.start' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
@@ -922,7 +929,7 @@ qemu-unifrog-bin-handoff-smoke:
 	grep -q 'dest=0x80001000' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	grep -q 'value=0x00000000 name=nuttx-sdio-handoff-cmd0' \
+	grep -q 'value=0x00000001 name=nuttx-sdio-handoff-mode' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'rom_mount=ready' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-handoff-irq-enable1-after' \
@@ -943,7 +950,9 @@ qemu-unifrog-bin-handoff-smoke:
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000000 name=nuttx-ge-handoff-gate' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	! grep -q 'name=nuttx-handoff-watchdog-armed' \
+	grep -q 'name=nuttx-watchdog-recovery-armed' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'value=0x00000001 name=bootloader-retry-latch' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=unifrog.main.start' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log

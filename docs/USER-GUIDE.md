@@ -17,11 +17,15 @@ bios/
 system/bootloader/
   boot.cfg               <- your boot list, countdown, and sort preference
   bootlog.txt            <- the boot log (written automatically)
-firmware/                <- any OS images (you may keep them anywhere)
+system/firmware/         <- recommended home for OS images (any folder works)
 ```
 
 - `bisrv.asd` must stay in `bios/` — the stock boot ROM refuses to load it
   from anywhere else.
+- **Put your OS images in `system/firmware/`** (e.g.
+  `system/firmware/unifrog.bin`, `system/firmware/linux.asd`). This is the
+  canonical location the bootloader suggests, but any folder on the card
+  works — the explorer and the boot list accept any path.
 - `system/bootloader/` is created automatically on the first boot if it is
   missing. Older cards that kept `boot.cfg` in `bios/` keep working: the
   bootloader reads the old file once and saves to the new location on the
@@ -37,7 +41,8 @@ firmware/                <- any OS images (you may keep them anywhere)
 
 1. Format a microSD card as FAT32.
 2. Copy `bios/bisrv.asd` to the card's `bios/` folder.
-3. Copy your OS images anywhere on the card (for example `firmware/`).
+3. Copy your OS images into `system/firmware/` (the recommended location;
+   any folder works).
 4. Insert the card and power on. The bootloader starts in a few seconds.
 
 You can delete `system/bootloader/boot.cfg` at any time — the bootloader
@@ -152,6 +157,14 @@ the comment header regenerated). Older files using a bare-number first line
 - **Boots a file you did not mean to boot:** only `.bin`/`.asd` files with
   an OS image signature are booted automatically; other files ask for
   confirmation first.
+- **UniFrog occasionally hangs before its logo (backlight on, blank
+  screen):** this was a handoff race on the SD controller. The bootloader
+  now hands the card over to UniFrog exactly as the stock firmware does
+  (card still selected on the live 25 MHz bus), which eliminates the race,
+  and it keeps a safety net: if UniFrog still fails to start, the recovery
+  watchdog resets the console and the bootloader automatically boots the
+  same image once more (up to two attempts, then the menu appears). Hold
+  any button during the retry to cancel it and open the menu.
 
 ## Notes for developers
 

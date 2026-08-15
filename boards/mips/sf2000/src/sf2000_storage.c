@@ -2763,7 +2763,7 @@ static int sf2000_storage_dir_extend(const struct sf2000_fatfs *fs,
   sector = fs->database + (new_cluster - 2u) * fs->csize;
   {
     sf2000_u32 zero_sector;
-    sf2000_u32 target;
+    sf2000_u32 target = sector;
 
     alias = (sf2000_u8 *)((uintptr_t)scratch + 0x20000000u);
     memset(alias, 0, SF2000_STORAGE_SECTOR);
@@ -3695,7 +3695,7 @@ int sf2000_storage_mkdir(const char *path)
     sf2000_u8 *alias = (sf2000_u8 *)((uintptr_t)g_storage_write_sector +
                                      0x20000000u);
     sf2000_u32 zero_sector;
-    sf2000_u32 target;
+    sf2000_u32 target = first_sector;
 
     memset(alias, 0, SF2000_STORAGE_SECTOR);
     sf2000_watchdog_storage_begin(first_sector);
