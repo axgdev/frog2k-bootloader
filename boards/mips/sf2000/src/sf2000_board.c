@@ -1383,25 +1383,55 @@ void sf2000_boardinitialize(void)
    * The previous OS session leaves its last rendered frame in them, and
    * the ROM loader leaves arbitrary contents, so the panel would show that
    * stale image the moment the backlight comes on below (run 348: the
-   * display shows whatever was last on screen before the reboot).  Clear
-   * both to solid black through the uncached KSEG1 alias before the
-   * backlight is enabled so the first visible frame is clean black. */
+   * display shows whatever was last on screen before the reboot).  Fill
+   * both with a dark boot pattern through the uncached KSEG1 alias before
+   * the backlight is enabled so the first visible frame is a calm,
+   * designed surface: a vertical navy gradient (darkest at the top) with
+   * a faint grid line every 16 rows.  Every value stays in the dark range
+   * on purpose - the console is often powered on in a dark room - and the
+   * cost is the same order as a plain clear (~0.5ms for both buffers):
+   * one 32-bit word covers two RGB565 pixels, so each row is a single
+   * repeated fill. */
   {
-    static const uint32_t clear_addresses[2] = { SF2000_FRAMEBUFFER,
-                                                 SF2000_RENDER_FRAMEBUFFER };
-    size_t clear_count = (size_t)SF2000_FRAMEBUFFER_STRIDE *
-                         SF2000_FRAMEBUFFER_H / sizeof(uint32_t);
-    unsigned int clear_which;
+    static const uint32_t pattern_addresses[2] = { SF2000_FRAMEBUFFER,
+                                                   SF2000_RENDER_FRAMEBUFFER };
+    const size_t pattern_row_words =
+      SF2000_FRAMEBUFFER_STRIDE / sizeof(uint32_t);
+    const size_t pattern_rows = SF2000_FRAMEBUFFER_H;
+    unsigned int pattern_which;
 
-    for (clear_which = 0u; clear_which < 2u; clear_which++)
+    for (pattern_which = 0u; pattern_which < 2u; pattern_which++)
       {
-        volatile uint32_t *clear_word =
-          (volatile uint32_t *)SF2000_KSEG1(clear_addresses[clear_which]);
-        size_t clear_index;
+        volatile uint32_t *pattern_word =
+          (volatile uint32_t *)SF2000_KSEG1(pattern_addresses[pattern_which]);
+        size_t pattern_row;
 
-        for (clear_index = 0u; clear_index < clear_count; clear_index++)
+        for (pattern_row = 0u; pattern_row < pattern_rows; pattern_row++)
           {
-            clear_word[clear_index] = 0u;
+            /* Dark navy (top) fading to a still-dark indigo (bottom),
+             * RGB565.  Constant divisors become mul-shift sequences, so a
+             * row costs a few instructions plus the fill. */
+            uint32_t red = 4u + (pattern_row * 20u) / 239u;
+            uint32_t green = 7u + (pattern_row * 33u) / 239u;
+            uint32_t blue = 14u + (pattern_row * 50u) / 239u;
+            uint16_t pixel = (uint16_t)(((red >> 3) << 11) |
+                                        ((green >> 2) << 5) |
+                                        (blue >> 3));
+            uint32_t fill;
+            size_t pattern_index;
+
+            if ((pattern_row & 15u) == 15u)
+              {
+                /* Faint grid line: half brightness. */
+                pixel = (uint16_t)(pixel >> 1);
+              }
+            fill = (uint32_t)pixel | ((uint32_t)pixel << 16);
+            for (pattern_index = 0u; pattern_index < pattern_row_words;
+                 pattern_index++)
+              {
+                pattern_word[pattern_index] = fill;
+              }
+            pattern_word += pattern_row_words;
           }
       }
     __asm__ volatile("sync" : : : "memory");

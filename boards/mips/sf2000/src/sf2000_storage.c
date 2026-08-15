@@ -20,6 +20,12 @@
  * whose build regressed UniFrog boot on runs 305/307/309; keep the proven
  * chunk and re-test the ceiling only after the next silicon cycle. */
 #define SF2000_STORAGE_FILE_CHUNK_SECTORS 16u
+/* Multi-sector staging limit for chunked writes (write_file data and mkdir
+ * cluster zeroing): one CMD25 transfer plus one read-back covers a whole
+ * 32KB FAT cluster, versus ~3.9ms per single-block write+verify sector
+ * (run 349: fresh-card mkdir zeroing and the 59KB poweroff log each paid
+ * the per-sector cost).  Below the engine's 128-block ceiling on purpose. */
+#define SF2000_STORAGE_WRITE_CHUNK_SECTORS 64u
 #define SF2000_FAT_ATTR_DIRECTORY 0x10u
 #define SF2000_FAT_ATTR_ARCHIVE 0x20u
 #define SF2000_FAT_ATTR_LFN 0x0fu
@@ -2175,6 +2181,14 @@ static sf2000_u8 g_storage_write_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static sf2000_u8 g_storage_write_dir_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
+/* Chunked-write staging buffer (see SF2000_STORAGE_WRITE_CHUNK_SECTORS):
+ * zeroed through the uncached alias, written and read back by
+ * sf2000_storage_write_chunk_verify.  The QEMU build keeps the static but
+ * compiles out the helper and both native callers, matching the existing
+ * single-sector write buffers. */
+static sf2000_u8 g_storage_write_chunk[SF2000_STORAGE_SECTOR *
+                                       SF2000_STORAGE_WRITE_CHUNK_SECTORS]
+  __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 
 /* The write helpers below are used only by sf2000_storage_write_file's
  * manual-FAT implementation, which QEMU builds compile out, and they
@@ -2211,6 +2225,60 @@ static int sf2000_storage_persist_sector(const struct sf2000_fatfs *fs,
     }
   sf2000_storage_cache_reset();
   return result;
+}
+
+/* Stage and verify a multi-sector write through one CMD25 multi-block DMA
+ * transfer plus one read-back, used by the write_file data path and by
+ * mkdir cluster zeroing.  `payload`/`payload_bytes` hold the expected
+ * content (the staging buffer is zero-padded past it); with payload NULL
+ * the whole chunk must read back as zero.  The read-back keeps the storage
+ * layer's write-verify discipline: a controller that raises DONE without
+ * programming the card fails here instead of silently persisting a bad
+ * boot.cfg or a directory cluster full of stale bytes. */
+static int sf2000_storage_write_chunk_verify(const struct sf2000_fatfs *fs,
+                                             sf2000_u32 sector,
+                                             sf2000_u32 count,
+                                             const sf2000_u8 *payload,
+                                             size_t payload_bytes)
+{
+  sf2000_u8 *alias = (sf2000_u8 *)((uintptr_t)g_storage_write_chunk +
+                                   0x20000000u);
+  size_t total = (size_t)count * SF2000_STORAGE_SECTOR;
+  size_t pad;
+  int result;
+
+  if (count == 0u || count > SF2000_STORAGE_WRITE_CHUNK_SECTORS ||
+      payload_bytes > total)
+    return -1;
+  memset(alias, 0, total);
+  if (payload != NULL && payload_bytes != 0u)
+    memcpy(alias, payload, payload_bytes);
+  result = sf2000_sdio_write(fs->pdrv, g_storage_write_chunk, sector, count);
+  if (result != 0)
+    return result;
+  result = sf2000_sdio_read(fs->pdrv, g_storage_write_chunk, sector, count);
+  if (result != 0)
+    return result;
+  /* Compare the read-back against the expected bytes through the cached
+   * alias: the read path invalidated the destination lines, so these reads
+   * hit the freshly DMA'd RAM (the same contract the single-sector verify
+   * buffers rely on). */
+  if (payload != NULL && payload_bytes != 0u)
+    {
+      if (memcmp(g_storage_write_chunk, payload, payload_bytes) != 0)
+        return -4;
+      pad = payload_bytes;
+    }
+  else
+    {
+      pad = 0u;
+    }
+  for (; pad < total; pad++)
+    {
+      if (g_storage_write_chunk[pad] != 0u)
+        return -4;
+    }
+  return 0;
 }
 
 /* Patch one FAT entry (primary or mirror copy) through the uncached alias
@@ -3275,15 +3343,11 @@ static int sf2000_storage_write_file_common(const char *path,
           return -1;
         }
       for (sector_offset = 0u;
-           sector_offset < fs->csize && written < size; sector_offset++)
+           sector_offset < fs->csize && written < size; )
         {
           sf2000_u64 sector = (sf2000_u64)fs->database +
             (sf2000_u64)(cluster - 2u) * fs->csize + sector_offset;
           size_t chunk = size - written;
-          sf2000_u8 *alias =
-            (sf2000_u8 *)((uintptr_t)g_storage_write_sector +
-                          0x20000000u);
-
           if (preallocate)
             {
               /* Preallocation (bootlog.txt): the ROM loader rewrites the
@@ -3299,74 +3363,63 @@ static int sf2000_storage_write_file_common(const char *path,
                 step = SF2000_STORAGE_SECTOR;
               written += step;
               cluster_index++;
+              sector_offset++;
               continue;
             }
-          if (chunk > SF2000_STORAGE_SECTOR)
-            chunk = SF2000_STORAGE_SECTOR;
-          memset(alias, 0, SF2000_STORAGE_SECTOR);
-          memcpy(alias, (const sf2000_u8 *)data + written, chunk);
           if (sector > 0xffffffffu)
             return -1;
-          sf2000_retained_mark("nuttx-storage-write-sector",
-                               SF2000_RETAINED_KIND_BOOT,
-                               ((sf2000_u32)sector & 0x00ffffffu) |
-                               (cluster_index << 24));
-          sf2000_watchdog_storage_begin((sf2000_u32)sector);
-          result = sf2000_sdio_write(fs->pdrv, g_storage_write_sector,
-                                     (sf2000_u32)sector, 1u);
-          sf2000_watchdog_storage_end((sf2000_u32)sector, result);
-          if (result != 0)
-            {
-              sf2000_retained_mark("nuttx-storage-write-fail",
-                                   SF2000_RETAINED_KIND_BOOT,
-                                   (sf2000_u32)sector);
-              sf2000_storage_cache_reset();
-              return result;
-            }
-          /* Read the sector back and compare against the payload: a
-           * controller that raises DONE without programming the card must
-           * not silently persist a bad boot.cfg.  The freshly DMA'd bytes
-           * land in g_storage_write_dir_sector (its cached lines are
-           * invalidated by the read path); the expected bytes are compared
-           * against the caller's payload and the zero padding directly, so
-           * no aliased re-read of the write buffer is needed. */
-          sf2000_watchdog_storage_begin((sf2000_u32)sector);
-          result = sf2000_sdio_read(fs->pdrv, g_storage_write_dir_sector,
-                                    (sf2000_u32)sector, 1u);
-          sf2000_watchdog_storage_end((sf2000_u32)sector, result);
-          if (result == 0 &&
-              memcmp(g_storage_write_dir_sector,
-                     (const sf2000_u8 *)data + written, chunk) == 0)
-            {
-              size_t pad;
+          /* Batch the data sectors: one multi-block CMD25 write plus one
+           * read-back verify covers up to a whole cluster in a single DMA
+           * pair, instead of ~3.9ms per sector in single-block write+verify
+           * pairs (run 349/350: the 59KB poweroff log and fresh-card mkdir
+           * zeroing each paid the per-sector cost).  The chunk is clamped to
+           * the current cluster so the shared cluster-advance block below
+           * keeps working unchanged, and to the staging buffer size.  The
+           * final partial sector is zero-padded like the old path, so stale
+           * bytes beyond the new EOF cannot confuse a prefix probe. */
+          {
+            size_t chunk_bytes = size - written;
+            size_t step_bytes;
+            sf2000_u32 count = fs->csize - sector_offset;
+            size_t step = chunk_bytes / SF2000_STORAGE_SECTOR;
 
-              /* The padding bytes were zeroed through the uncached alias;
-               * compare the read-back tail against zero directly so no
-               * aliased cached re-read of the write buffer is needed. */
-              for (pad = chunk; pad < SF2000_STORAGE_SECTOR; pad++)
-                {
-                  if (g_storage_write_dir_sector[pad] != 0u)
-                    {
-                      result = -4;
-                      break;
-                    }
-                }
-            }
-          else if (result == 0)
-            {
-              result = -4;
-            }
-          if (result != 0)
-            {
-              sf2000_retained_mark("nuttx-storage-write-verify",
-                                   SF2000_RETAINED_KIND_BOOT,
-                                   ((sf2000_u32)sector & 0x00ffffffu) |
-                                   ((sf2000_u32)result << 24));
-              sf2000_storage_cache_reset();
-              return -4;
-            }
-          written += chunk;
-          cluster_index++;
+            if (chunk_bytes % SF2000_STORAGE_SECTOR != 0u)
+              step++;
+            if (step > count)
+              step = count;
+            if (step > SF2000_STORAGE_WRITE_CHUNK_SECTORS)
+              step = SF2000_STORAGE_WRITE_CHUNK_SECTORS;
+            /* The chunk is clamped to the cluster remainder and the staging
+             * limit, so the payload handed to the helper must not exceed
+             * what this chunk actually covers; the rest goes in later
+             * iterations. */
+            step_bytes = (size_t)step * SF2000_STORAGE_SECTOR;
+            if (chunk_bytes > step_bytes)
+              chunk_bytes = step_bytes;
+            sf2000_retained_mark("nuttx-storage-write-sector",
+                                 SF2000_RETAINED_KIND_BOOT,
+                                 ((sf2000_u32)sector & 0x00ffffffu) |
+                                 (cluster_index << 24));
+            sf2000_watchdog_storage_begin((sf2000_u32)sector);
+            result = sf2000_storage_write_chunk_verify(
+              fs, (sf2000_u32)sector, (sf2000_u32)step,
+              (const sf2000_u8 *)data + written, chunk_bytes);
+            sf2000_watchdog_storage_end((sf2000_u32)sector, result);
+            if (result != 0)
+              {
+                sf2000_retained_mark(result == -4 ?
+                                       "nuttx-storage-write-verify" :
+                                       "nuttx-storage-write-fail",
+                                     SF2000_RETAINED_KIND_BOOT,
+                                     ((sf2000_u32)sector & 0x00ffffffu) |
+                                     ((sf2000_u32)result << 24));
+                sf2000_storage_cache_reset();
+                return result;
+              }
+            written += chunk_bytes;
+            cluster_index += step;
+            sector_offset += step;
+          }
         }
       if (written >= size)
         break;
@@ -3655,42 +3708,29 @@ int sf2000_storage_mkdir(const char *path)
                               (sf2000_u64)(child_cluster - 2u) *
                               fs->csize);
   {
-    sf2000_u8 *alias = (sf2000_u8 *)((uintptr_t)g_storage_write_sector +
-                                     0x20000000u);
     sf2000_u32 zero_sector;
     sf2000_u32 target = first_sector;
 
-    memset(alias, 0, SF2000_STORAGE_SECTOR);
     sf2000_watchdog_storage_begin(first_sector);
     result = 0;
-    for (zero_sector = 0u; zero_sector < fs->csize; zero_sector++)
+    for (zero_sector = 0u; zero_sector < fs->csize; )
       {
-        int pad;
+        sf2000_u32 chunk = fs->csize - zero_sector;
 
+        if (chunk > SF2000_STORAGE_WRITE_CHUNK_SECTORS)
+          chunk = SF2000_STORAGE_WRITE_CHUNK_SECTORS;
         target = first_sector + zero_sector;
         sf2000_watchdog_storage_tick();
-        result = sf2000_sdio_write(fs->pdrv, g_storage_write_sector,
-                                   target, 1u);
-        if (result == 0)
-          {
-            /* The write source was built through the uncached alias, so
-             * verify the read-back against zero through a separate buffer
-             * (the write_file path uses the same rule). */
-            sf2000_watchdog_storage_tick();
-            result = sf2000_sdio_read(fs->pdrv, mkdir_scratch, target, 1u);
-            for (pad = 0; result == 0 && pad < SF2000_STORAGE_SECTOR; pad++)
-              {
-                if (mkdir_scratch[pad] != 0u)
-                  {
-                    result = -4;
-                    break;
-                  }
-              }
-          }
+        /* Zero the whole chunk with one multi-block write plus one read-back
+         * verify: per-sector zeroing cost ~3.9ms/sector, so a 64-sector
+         * cluster took ~250ms on a fresh card (run 349). */
+        result = sf2000_storage_write_chunk_verify(fs, target, chunk,
+                                                   NULL, 0u);
         if (result != 0)
           {
             break;
           }
+        zero_sector += chunk;
       }
     /* Report the failing sector (the last one attempted); target persists
      * past the loop, matching dir_extend's end call. */

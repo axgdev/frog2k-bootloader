@@ -1550,6 +1550,7 @@ static int sf2000_boot_ensure_system_dir(void)
   static uint8_t g_boot_log_probe[512u]
     __attribute__((aligned(16u)));
   size_t probe = 0u;
+  uint32_t ensure_mkdir_ms = sf2000_boot_elapsed_ms();
 
   if (sf2000_storage_mkdir(SF2000_BOOT_SYSTEM_DIR) != 0 ||
       sf2000_storage_mkdir(SF2000_BOOT_SYSTEM_BOOTLOADER_DIR) != 0)
@@ -1558,10 +1559,17 @@ static int sf2000_boot_ensure_system_dir(void)
                            SF2000_RETAINED_KIND_BOOT, 1u);
       return -1;
     }
+  /* Per-phase ensure timing so a slow boot can be pinned down without
+   * decoding the whole ring: dirs (mkdir zeroing) vs log preallocation. */
+  sf2000_retained_mark("bootloader-ensure-dir-ms",
+                       SF2000_RETAINED_KIND_BOOT,
+                       sf2000_boot_elapsed_ms() - ensure_mkdir_ms);
   if (sf2000_storage_read_prefix(SF2000_BOOT_LOG_PATH, g_boot_log_probe,
                                  sizeof(g_boot_log_probe), &probe) != 0 ||
       probe != sizeof(g_boot_log_probe))
     {
+      uint32_t ensure_log_ms = sf2000_boot_elapsed_ms();
+
       if (sf2000_storage_preallocate(SF2000_BOOT_LOG_PATH,
                                      SF2000_BOOT_LOG_SIZE) != 0)
         {
@@ -1569,6 +1577,9 @@ static int sf2000_boot_ensure_system_dir(void)
                                SF2000_RETAINED_KIND_BOOT, 1u);
           return -1;
         }
+      sf2000_retained_mark("bootloader-ensure-log-ms",
+                           SF2000_RETAINED_KIND_BOOT,
+                           sf2000_boot_elapsed_ms() - ensure_log_ms);
       sf2000_retained_mark("bootloader-ensure-log-created",
                            SF2000_RETAINED_KIND_BOOT, 1u);
     }
