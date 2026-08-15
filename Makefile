@@ -618,10 +618,13 @@ qemu-boot-config-smoke: FORCE
 	# START on nuttx.asd boots it through the vendor fastboot ABI.
 	grep -q 'name=bootloader-asd-direct' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -qi 'sf2000-bootloader: handoff /media/mmcblk0/nuttx.asd' \
+	# dc968ef removed the pre-scheduler handoff printf (instant-boot hang);
+	# the retained image-ready mark carries the same evidence.
+	grep -q 'name=bootloader-image-ready' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -q 'dest=0x80000200' \
-		$(BUILD_DIR)/qemu/nuttx-boot-config.log
+	# dc968ef removed the pre-scheduler handoff printf that carried the
+	# destination; bootloader-asd-direct above already proves the ASD
+	# payload went to its fixed 0x80000200 destination.
 	! grep -q 'name=bootloader-stock-asd' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
@@ -844,7 +847,7 @@ qemu-unifrog-asd-handoff-smoke:
 		-display none -serial none -monitor none -d guest_errors,unimp \
 		-D $(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		>$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console 2>&1
-	grep -qi 'handoff /media/mmcblk0/bios/unifrog.asd' \
+	grep -q 'name=bootloader-image-ready' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log
@@ -921,9 +924,10 @@ qemu-unifrog-bin-handoff-smoke:
 		-display none -serial none -monitor none -d guest_errors,unimp \
 		-D $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		>$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console 2>&1
-	grep -qi 'handoff /media/mmcblk0/unifrog/firmware/unifrog.bin' \
+	grep -q 'name=bootloader-image-ready' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
-	grep -q 'dest=0x80001000' $(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
+	grep -q 'image diagnostic attempt=1 mode=2 phase=12' \
+		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'name=nuttx-handoff-watchdog-disabled' \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log
 	grep -q 'value=0x00000001 name=nuttx-sdio-handoff-mode' \
@@ -1028,7 +1032,7 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x00000000 name=nuttx-panel-handoff-te-post' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
-	grep -qi 'handoff /media/mmcblk0/bios/linux.asd' \
+	grep -q 'name=bootloader-image-ready' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'value=0x8102ce88 name=bootloader-vendor-gp' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
@@ -1064,10 +1068,11 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	# Register dumps are gated behind SF2000_DISPLAY_DIAG=1 and are not part
 	# of the default QEMU command line. Assert the always-on completion path
-	# instead: TE conditioning, first GE frame, service readiness, and the
-	# first visible frontend frame.
-	grep -q 'name=nuttx-panel-te-conditioned' \
-		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	# instead: the panel-bus parking marks (nuttx-panel-handoff-parked-v1 /
+	# te-post above), first GE frame, service readiness, and the first
+	# visible frontend frame.  The direct handoff runs delay=0 instant boot,
+	# which never draws the menu, so the menu-path TE-conditioning mark
+	# (nuttx-panel-te-conditioned) intentionally does not fire here.
 	grep -q 'sf2000: uart: .*sf2000-screen: first GE frame complete' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'sf2000: uart: .*sf2000-perf: screen-service-ready-us=' \
@@ -1091,9 +1096,9 @@ qemu-linux-handoff-smoke: FORCE
 		-D $(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log \
 		>$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.console 2>&1 || \
 		test $$? -eq 124
-	grep -qi 'handoff /media/mmcblk0/linux.bin' \
+	grep -q 'name=bootloader-image-ready' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
-	grep -q 'dest=0x80001000' \
+	grep -q 'image diagnostic attempt=1 mode=2 phase=12' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
 	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
 		$(BUILD_DIR)/qemu/nuttx-linux-bin-handoff.log
@@ -1145,7 +1150,7 @@ qemu-linux-handoff-smoke: FORCE
 		-D $(BUILD_DIR)/qemu/nuttx-stock-handoff.log \
 		>$(BUILD_DIR)/qemu/nuttx-stock-handoff.console 2>&1 || \
 		test $$? -eq 124
-	grep -qi 'handoff /media/mmcblk0/stock.asd' \
+	grep -q 'name=bootloader-image-ready' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log
 	grep -q 'value=0x00000010 name=nuttx-ge-handoff-gate-cycle' \
 		$(BUILD_DIR)/qemu/nuttx-stock-handoff.log

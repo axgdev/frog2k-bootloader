@@ -349,8 +349,8 @@ void sf2000_sdio_handoff_reset(int is_linux)
    * comes (the vendor poll loop has no timeout).  Run 338 proved the clocked
    * re-init boundary could still wedge; LEAVE removes the wedge by keeping
    * the card selected on the live bus, which is the state the stock firmware
-   * hands to its own apps.  Linux keeps the neutral CMD0+reset path below
-   * (its loader re-enters the ROM FatFs and programs its own clock). */
+   * hands to its own apps.  Linux uses the clocked re-init boundary below
+   * (run 337 proved it boots Linux end to end). */
   if (is_linux == 0)
     {
       /* DMA_CTRL is a mixed control/status register and the native driver
@@ -399,16 +399,26 @@ void sf2000_sdio_handoff_reset(int is_linux)
     (SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & 0xf1u) | 0x04u;
 
 
-  /* Deterministic neutral handoff for Linux: also clear the force-clock bit
-   * (BUS bit 0), matching the Linux hc15_recover_controller contract.  The
-   * production identification never sets it, so the reset boundary is
-   * already the controller's neutral state. */
+  /* Clocked re-init boundary for Linux (run 352): the high-RAM handoff
+   * stub re-enters the ROM FatFs (f_mount opt=1 at 0x8101f044) BEFORE the
+   * Linux loader runs, and the vendor disk layer skips its own re-init when
+   * the restored FatFs object says mounted - so that first card read needs
+   * a live clock.  Zeroing the divider and clearing force-clock (the
+   * previous "neutral" state) left the bus unclocked and the vendor poll
+   * loop waited forever: the stub wrote BTHD/COPY/VABI but never RMNT, the
+   * backlight stayed on and the Linux loader never started.  Run 337 proved
+   * the clocked boundary (identification divider + force-clock after the
+   * same CMD0 + host reset) boots Linux end to end; mirror it here.  The
+   * host stays in the reset-side 1-bit PIO state the Linux loader's own
+   * rom_f_mount expects, while the armed clock keeps the stub's re-entry
+   * alive whether or not the vendor layer re-inits. */
+  sf2000_sdio_native_set_clock(SF2000_SDIO_NATIVE_INIT_CLOCK);
   SF2000_REG8(SF2000_SDIO_BUS_WIDTH) =
-    SF2000_REG8(SF2000_SDIO_BUS_WIDTH) & ~0x01u;
-  SF2000_REG8(SF2000_SDIO_BASE + 0x03u) = 0u;
-  SF2000_REG8(SF2000_SDIO_CLKDIV_HI) = 0u;
+    SF2000_REG8(SF2000_SDIO_BUS_WIDTH) | 0x01u;
   up_udelay(1000u);
 
+  sf2000_retained_mark("nuttx-sdio-handoff-mode",
+                       SF2000_RETAINED_KIND_BOOT, 2u);
   sf2000_retained_mark("nuttx-sdio-handoff-reset",
                        SF2000_RETAINED_KIND_BOOT, reset);
 }
