@@ -29,6 +29,9 @@ firmware/                <- any OS images (you may keep them anywhere)
 - The boot log is also written to `system/bootloader/bootlog.txt`. Each
   power cycle the log is carried over and appended to (the “N+1” log), so a
   crash right before a power loss can still be diagnosed.
+- Files and folders created by the bootloader keep their full long names
+  (VFAT), so `boot.cfg` and `bootlog.txt` look exactly like that on any
+  computer.
 
 ## Installation
 
@@ -45,28 +48,32 @@ recreates it with default settings.
 ### Boot Options menu (shown first)
 
 Lists your configured systems and boots one automatically after the
-countdown (default 2 seconds).
+countdown configured in `boot.cfg` (`delay=0` waits forever).
 
-| Button   | Action                          |
-|----------|---------------------------------|
-| UP/DOWN  | Select an entry                 |
-| A        | Boot the selected entry         |
-| B        | Open the Explorer               |
-| X / Y    | Move the selected entry up/down |
-| SELECT   | Remove the selected entry       |
+| Button   | Action                                    |
+|----------|-------------------------------------------|
+| UP/DOWN  | Select an entry (hold to repeat)          |
+| A        | Boot the selected entry                   |
+| B        | Open the Explorer                         |
+| X / Y    | Move the selected entry up/down (saved immediately) |
+| SELECT   | Remove the selected entry (saved immediately) |
+| L / R    | Page the list up/down                     |
 
-The `explore` entry at the bottom opens the Explorer.
+The `explore` entry at the bottom opens the file browser, and the final
+entry — `Power off (safe to remove card)` — flushes the SD card, shows a
+“safe to remove” screen, and leaves the card clean; power-cycle the device
+to restart.
 
 ### Explorer (file browser)
 
 Browse every folder on the card, boot OS images, and read text files.
-Directories are listed first (toggleable).
+Folders are listed first (the sort mode is configurable).
 
 | Button   | Action                                     |
 |----------|--------------------------------------------|
 | UP/DOWN  | Move the cursor (hold to repeat)           |
 | A        | Open a folder, or read a text file         |
-| B        | Go up one folder (at the root: back to the Boot Options menu) |
+| B        | Go up one folder; at the card root: back to the Boot Options menu |
 | L / R    | Page the listing up/down                   |
 | Y        | Cycle the sort mode (dirs-first / name / off) |
 | SELECT   | Add the file to the boot list, or remove it if already added |
@@ -79,28 +86,42 @@ the Explorer — it is not bootable content.
 
 `A` on a file shows its contents:
 
-- The whole file's own lines are shown (blank lines and indentation kept).
-- **UP/DOWN** scroll vertically, **L/R** pan horizontally when a line is
-  longer than the screen (a `>` marker on the right edge, or `<` on the
-  left, shows there is more text in that direction).
+- The file's own lines are shown (blank lines and indentation kept).
+- **UP/DOWN** scroll vertically; **LEFT/RIGHT** pan horizontally when a
+  line is longer than the screen (a `>` marker on the right edge, or `<`
+  on the left, shows there is more text in that direction).
 - **A** or **B** exits back to the Explorer.
 - Files larger than the reader limit (4 KiB) ask for confirmation first and
   then show the beginning with a note saying how much of the file is shown.
 
 ## boot.cfg format
 
-The file is plain text; you can edit it on a computer:
+The file is plain text and self-documenting; you can edit it on a computer:
 
 ```
-2                 <- countdown in seconds (0 = wait forever)
-sort=dirs         <- optional: dirs, name, none
+# sf2000_bootloader configuration
+# --------------------------------
+# delay=: seconds to wait on the menu before the first boot-list
+#         entry starts automatically (0 = wait for input forever).
+# sort=:  file browser order: dirs (folders first), name
+#         (alphabetical) or none (directory order).
+# Remaining lines: the boot list, one file path per line, relative
+# to the SD card root.  The first entry is the default and boots
+# when the timeout expires.  Lines starting with '#' are comments.
+# To add a system, just insert its path on its own line, e.g.:
+#   games/MyGame.bin
+delay=60
+sort=dirs
 firmware/unifrog.bin
 linux.asd
-explore           <- must be the last line
 ```
 
-Each system line is a path relative to the card root. The last line is the
-`explore` entry. Changes made from the menus are saved here immediately.
+Each system line is a path relative to the card root; the first entry is the
+default that boots when the timeout expires. The `explore` and power-off
+menu entries are added automatically and must **not** be listed in the
+file. Changes made from the menus are saved here immediately (with the
+comment header regenerated). Older files using a bare-number first line
+(`60`) are still read fine.
 
 ## Logs and troubleshooting
 
@@ -110,8 +131,12 @@ Each system line is a path relative to the card root. The last line is the
 - **Blank screen, backlight on:** usually a card that was not unmounted
   cleanly. Run `fsck.vfat -a` on the card on a computer, or just re-copy
   the files.
-- **No boot menu:** make sure `bios/bisrv.asd` is in `bios/` and the card is
-  FAT32.
+- **fsck says “Dirty bit is set”:** the flag was left by a previous
+  read-write mount (for example Linux on the device) that was not unmounted
+  cleanly. The bootloader clears it again on a clean boot or after `Power
+  off (safe to remove card)`, so prefer shutting down through the menu.
+- **No boot menu:** make sure `bios/bisrv.asd` is in `bios/` and the card
+  is FAT32.
 - **Boots a file you did not mean to boot:** only `.bin`/`.asd` files with
   an OS image signature are booted automatically; other files ask for
   confirmation first.

@@ -599,7 +599,7 @@ qemu-boot-config-smoke: FORCE
 	grep -q 'sf2000: loaded' $(BUILD_DIR)/qemu/nuttx-boot-config.console
 	grep -q 'value=0x0000003c name=bootloader-config-delay' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
-	grep -q 'value=0x00000002 name=bootloader-config-options' \
+	grep -q 'value=0x00000001 name=bootloader-config-options' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
 	grep -q 'name=nuttx-ge-ready' \
 		$(BUILD_DIR)/qemu/nuttx-boot-config.log
@@ -666,6 +666,13 @@ qemu-mkdir-write-smoke: FORCE
 	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' \
 		testdata/qemu-nuttx.cfg ::sf2000/NUTTX.CFG
 	# No system/ dir: the bootloader must create it.
+	# Simulate a card left "dirty" by a previous OS: fsck.fat reads bit 0
+	# of boot-sector byte 0x41 as the FAT dirty flag.  The bootloader's
+	# clean flush must clear it again, and the final fsck below must stay
+	# completely silent.
+	python3 -c "f=open('$(BUILD_DIR)/qemu/mkdir-write.sd.img','r+b'); \
+		f.seek(1048576+65); b=f.read(1); f.seek(1048576+65); \
+		f.write(bytes([b[0]|0x01])); f.close()"
 	timeout 25s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
 		-drive if=none,id=sd0,file=$(BUILD_DIR)/qemu/mkdir-write.sd.img,format=raw \
 		-display none -serial none -monitor none -d guest_errors,unimp \
@@ -717,11 +724,25 @@ qemu-mkdir-write-smoke: FORCE
 	# retained ring.
 	grep -q 'value=0x00000001 name=bootloader-poweroff' \
 		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
+	# boot.cfg must be persisted in the self-documenting format without the
+	# menu-only explore sentinel, and the delay must use the delay= form.
+	mcopy -i '$(BUILD_DIR)/qemu/mkdir-write.sd.img@@1048576' -o \
+		::system/bootloader/boot.cfg \
+		$(BUILD_DIR)/qemu/boot-cfg-saved.txt
+	grep -q '^delay=60$$' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
+	grep -q 'Double Dragon (USA).bin' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
+	grep -q 'LOG.TXT' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
+	! grep -qi 'explore' $(BUILD_DIR)/qemu/boot-cfg-saved.txt
 	# The real ground truth: a host fsck must find the final on-card image
 	# completely clean (no dot-entry repairs, no duplicate directories, no
-	# stale-data bad entries, no FSINFO drift).
+	# stale-data bad entries, no FSINFO drift, no dirty bit).
 	dd if=$(BUILD_DIR)/qemu/mkdir-write.sd.img \
 		of=$(BUILD_DIR)/qemu/mkdir-write.part.img bs=512 skip=2048 count=8388608 status=none
+	# The dirty flag set before boot 1 must have been cleared by the
+	# bootloader's clean flush (checked explicitly for a clear failure
+	# message; the fsck below would also catch it).
+	python3 -c "d=open('$(BUILD_DIR)/qemu/mkdir-write.part.img','rb').read(); \
+		assert d[65] & 0x81 == 0, 'dirty flag still set: %02x' % d[65]"
 	! fsck.fat -n $(BUILD_DIR)/qemu/mkdir-write.part.img 2>&1 \
 		| grep -Ev '^fsck\.fat| files, '
 	! grep -Eq 'unexpected|assert|SF2000: exception' \

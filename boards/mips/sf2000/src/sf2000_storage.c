@@ -3093,10 +3093,12 @@ static int sf2000_storage_write_named_entry(
 
 /* Flush the card so it can be removed safely.  Every write in this driver
  * already goes through a write + read-back verify (persist_sector), so there
- * is no dirty buffer queue; sync() resets the metadata cache and forces one
- * final write + verify of the FAT32 FSINFO sector, which commits any state
- * the card still holds internally and proves the media is still readable.
- * Returns 0 when the card is in a known-good, flushed state. */
+ * is no dirty buffer queue; sync() resets the metadata cache, forces one
+ * final write + verify of the FAT32 FSINFO sector (committing any state the
+ * card still holds internally and proving the media is still readable), and
+ * clears the FAT32 dirty flag in the boot sector so a host fsck finds the
+ * card clean after the session.  Returns 0 when the card is in a
+ * known-good, flushed state. */
 int sf2000_storage_sync(void)
 {
 #ifndef SF2000_NUTTX_QEMU
@@ -3126,12 +3128,45 @@ int sf2000_storage_sync(void)
       {
         return -1;
       }
-    if (sf2000_storage_le32(sync_scratch) != 0x41615252u)
+    if (sf2000_storage_le32(sync_scratch) == 0x41615252u)
+      {
+        result = sf2000_storage_persist_sector(fs, fs->volbase + 1u,
+                                               sync_scratch,
+                                               g_storage_fat_retry_sector);
+        if (result != 0)
+          {
+            return result;
+          }
+      }
+    /* Clear the FAT dirty flag.  dosfstools' fsck.fat reads bit 0 of
+     * boot-sector byte 0x41 (the FAT32 reserved byte) as the "dirty bit",
+     * and Linux/vfat and other hosts set it on an unclean RW mount.  The
+     * flag is not cleared again until a clean unmount, so a card that was
+     * ever yanked out of a PC or an OS reports "Dirty bit is set" to
+     * every later fsck, even after this bootloader flushed cleanly.  Clear
+     * bits 0 and 7 and write the boot sector back (verified) so a session
+     * that ends here leaves the card fsck-clean.  The write is
+     * byte-identical when the flag is already clear.  Only the FAT32
+     * layout is touched: on FAT12/16 byte 0x41 lives in the boot code and
+     * must not be modified. */
+    sf2000_watchdog_storage_begin(fs->volbase);
+    result = sf2000_sdio_read(fs->pdrv, sync_scratch, fs->volbase, 1u);
+    sf2000_watchdog_storage_end(fs->volbase, result);
+    if (result != 0)
+      {
+        return -1;
+      }
+    if (sf2000_storage_le16(sync_scratch + 510u) != 0xaa55u)
       {
         return 0;
       }
-    return sf2000_storage_persist_sector(fs, fs->volbase + 1u, sync_scratch,
-                                         g_storage_fat_retry_sector);
+    if ((sync_scratch[65u] & 0x81u) != 0u)
+      {
+        sync_scratch[65u] &= (sf2000_u8)~0x81u;
+        return sf2000_storage_persist_sector(fs, fs->volbase, sync_scratch,
+                                             g_storage_fat_retry_sector);
+      }
+    return 0;
   }
 #else
   return 0;

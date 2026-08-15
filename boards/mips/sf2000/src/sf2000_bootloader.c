@@ -1399,33 +1399,8 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
       trimmed = sf2000_boot_trim(line);
       if (trimmed[0] == '\0' || trimmed[0] == '#')
         continue;
-      if (!have_delay)
-        {
-          char *end_number;
-          unsigned long parsed;
-
-          if (trimmed[0] < '0' || trimmed[0] > '9')
-            {
-              sf2000_retained_mark("bootloader-config-invalid",
-                                   SF2000_RETAINED_KIND_BOOT, 3u);
-              return -1;
-            }
-          parsed = strtoul(trimmed, &end_number, 10);
-
-          end_number = sf2000_boot_trim(end_number);
-          if (end_number == trimmed || *end_number != '\0' ||
-              parsed > 3600ul)
-            {
-              sf2000_retained_mark("bootloader-config-invalid",
-                                   SF2000_RETAINED_KIND_BOOT, 1u);
-              return -1;
-            }
-          if (delay_seconds != NULL)
-            *delay_seconds = (unsigned int)parsed;
-          g_boot_config_delay = (unsigned int)parsed;
-          have_delay = 1;
-          continue;
-        }
+      /* sort= is recognized in any position so a hand-edited file is not
+       * rejected just because the lines were reordered. */
       if (strncmp(trimmed, "sort=", 5u) == 0)
         {
           const char *value = trimmed + 5u;
@@ -1439,6 +1414,38 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
           sf2000_retained_mark("bootloader-config-sort",
                                SF2000_RETAINED_KIND_BOOT,
                                g_boot_sort_mode);
+          continue;
+        }
+      if (!have_delay)
+        {
+          char *number = trimmed;
+          char *end_number;
+          unsigned long parsed;
+
+          /* Both the bare-number legacy form and the self-documenting
+           * delay=NNN form are accepted. */
+          if (strncmp(trimmed, "delay=", 6u) == 0)
+            number = trimmed + 6u;
+          if (number[0] < '0' || number[0] > '9')
+            {
+              sf2000_retained_mark("bootloader-config-invalid",
+                                   SF2000_RETAINED_KIND_BOOT, 3u);
+              return -1;
+            }
+          parsed = strtoul(number, &end_number, 10);
+
+          end_number = sf2000_boot_trim(end_number);
+          if (end_number == number || *end_number != '\0' ||
+              parsed > 3600ul)
+            {
+              sf2000_retained_mark("bootloader-config-invalid",
+                                   SF2000_RETAINED_KIND_BOOT, 1u);
+              return -1;
+            }
+          if (delay_seconds != NULL)
+            *delay_seconds = (unsigned int)parsed;
+          g_boot_config_delay = (unsigned int)parsed;
+          have_delay = 1;
           continue;
         }
       if (sf2000_boot_config_add(trimmed) != 0)
@@ -1465,16 +1472,16 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
   sf2000_retained_mark("bootloader-config-delay", SF2000_RETAINED_KIND_BOOT,
                        delay_seconds != NULL ? *delay_seconds : 0u);
   {
-    /* Count the entries that are part of the persisted config: the real
-     * boot-list entries plus the explore sentinel (both are written to
-     * boot.cfg).  The power-off sentinel is menu-only and never persisted,
-     * so it is excluded. */
+    /* Count the entries that are part of the persisted config: only the
+     * real boot-list entries.  The explore and power-off sentinels are
+     * menu-only and never written to boot.cfg. */
     size_t real_options = 0u;
     size_t entry;
 
     for (entry = 0u; entry < g_boot_option_count; entry++)
       {
-        if (!g_boot_options[entry].shutdown)
+        if (!g_boot_options[entry].explore &&
+            !g_boot_options[entry].shutdown)
           {
             real_options++;
           }
@@ -1486,26 +1493,43 @@ static int sf2000_boot_config_load(unsigned int *delay_seconds)
   return g_boot_option_count != 0u ? 0 : -1;
 }
 
-/* Serialize the in-memory boot list back to system/bootloader/boot.cfg.
- * The delay is the first line, the sort mode (when non-default) is second,
- * then one line per option, and a trailing explore entry.  The storage
- * writer rewrites an existing file in place (growing its cluster chain when
- * needed) and creates the file when the card has none, so persistence works
- * on any card.  The working directory is ensured first so a save without a
- * preceding successful load still lands in the right place.  Returns 0 on
- * success, -1 on write failure, -2 when the serialized config would exceed
- * the read buffer. */
+/* Serialize the in-memory boot list back to system/bootloader/boot.cfg in
+ * the self-documenting format: a comment header, delay=NNN, the sort mode,
+ * then one file path per line.  The explore and power-off sentinels are
+ * menu-only and never persisted.  The storage writer rewrites an existing
+ * file in place (growing its cluster chain when needed) and creates the
+ * file when the card has none, so persistence works on any card.  The
+ * working directory is ensured first so a save without a preceding
+ * successful load still lands in the right place.  Returns 0 on success,
+ * -1 on write failure, -2 when the serialized config would exceed the read
+ * buffer. */
 static int sf2000_boot_config_save(void)
 {
   static const char *const sort_names[SF2000_BOOT_SORT_COUNT] =
     { "dirs", "name", "none" };
+  static const char header[] =
+    "# sf2000_bootloader configuration\n"
+    "# --------------------------------\n"
+    "# delay=: seconds to wait on the menu before the first boot-list\n"
+    "#         entry starts automatically (0 = wait for input forever).\n"
+    "# sort=:  file browser order: dirs (folders first), name\n"
+    "#         (alphabetical) or none (directory order).\n"
+    "# Remaining lines: the boot list, one file path per line, relative\n"
+    "# to the SD card root.  The first entry is the default and boots\n"
+    "# when the timeout expires.  Lines starting with '#' are comments.\n"
+    "# To add a system, just insert its path on its own line, e.g.:\n"
+    "#   games/MyGame.bin\n";
   size_t offset = 0u;
   size_t i;
   int result;
 
+  if (sizeof(header) >= sizeof(g_boot_config_data))
+    return -2;
+  memcpy(g_boot_config_data, header, sizeof(header) - 1u);
+  offset = sizeof(header) - 1u;
   offset += (size_t)snprintf(g_boot_config_data + offset,
                              sizeof(g_boot_config_data) - offset,
-                             "%u\n", g_boot_config_delay);
+                             "delay=%u\n", g_boot_config_delay);
   if (offset >= sizeof(g_boot_config_data))
     return -2;
   if (g_boot_sort_mode < SF2000_BOOT_SORT_COUNT)
@@ -1519,9 +1543,9 @@ static int sf2000_boot_config_save(void)
     {
       size_t line_length;
 
-      /* The power-off sentinel is a menu-only entry and never reaches the
-       * persisted file. */
-      if (g_boot_options[i].shutdown)
+      /* The explore and power-off sentinels are menu-only entries and
+       * never reach the persisted file. */
+      if (g_boot_options[i].explore || g_boot_options[i].shutdown)
         {
           continue;
         }
@@ -1533,10 +1557,8 @@ static int sf2000_boot_config_save(void)
       offset += line_length;
       g_boot_config_data[offset++] = '\n';
     }
-  if (offset + 9u >= sizeof(g_boot_config_data))
+  if (offset >= sizeof(g_boot_config_data))
     return -2;
-  memcpy(g_boot_config_data + offset, "explore\n", 8u);
-  offset += 8u;
   g_boot_config_data[offset] = '\0';
   sf2000_retained_mark("bootloader-config-save-bytes",
                        SF2000_RETAINED_KIND_BOOT, (uint32_t)offset);
@@ -2689,6 +2711,12 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
     }
   sf2000_retained_mark("nuttx-boot-ms-config", SF2000_RETAINED_KIND_BOOT,
                        config_ms);
+  /* All boot-time writes (system/bootloader, bootlog.txt, the config) are
+   * complete and the card is about to be parked at the menu.  Flush once
+   * so the FAT dirty flag a previous OS left is cleared: a card pulled
+   * while the menu is showing, or after the power-off entry, must come up
+   * clean under a host fsck. */
+  (void)sf2000_storage_sync();
   if (have_config)
     {
       int default_looks_like_os = 0;

@@ -31,19 +31,20 @@ The ASD uses the stock SF2000 LCFG container format and is CRC-checked before
 it is produced. The image contains the NuttX explorer and the direct handoff
 path.
 
-`bios/boot.cfg` is generated with a safe default (`0` only). It is part of the
-SD-card interface and may be edited in a text
-editor. The first non-empty, non-comment line is the countdown in seconds
-(0--3600). Every following non-empty line is an option, interpreted relative
-to the SD-card root. The final menu option is always `explore`; it is added in
-memory automatically and must not be listed in the file. A fully-qualified
-`/media/mmcblk0/...`, `/media/mmcblk0p1/...`, `/media/mmcblk0p2/...`, or
-`/mnt/sd/...` path is also accepted when a different mounted partition is
-desired. For example:
+`system/bootloader/boot.cfg` is generated with a safe default (`0` only) and
+is self-documenting: comment lines start with `#`, the first value is the
+countdown in seconds (0--3600) spelled `delay=NNN` (a bare number is still
+accepted for compatibility), `sort=` selects the file-browser order
+(`dirs`, `name` or `none`), and every following non-empty line is a
+boot-list entry interpreted relative to the SD-card root. The `explore` and
+power-off menu entries are added in memory automatically and must not be
+listed in the file. A fully-qualified `/media/mmcblk0/...`,
+`/media/mmcblk0p1/...`, `/media/mmcblk0p2/...`, or `/mnt/sd/...` path is also
+accepted when a different mounted partition is desired. For example:
 
 ```text
 # Wait ten seconds unless a button is pressed.
-10
+delay=10
 sf2000_linux.asd
 sf2000_nuttx.asd
 ```
