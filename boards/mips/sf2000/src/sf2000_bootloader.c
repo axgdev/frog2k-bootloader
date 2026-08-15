@@ -53,6 +53,19 @@
 #define SF2000_BOOT_SORT_NONE 2u
 #define SF2000_BOOT_SORT_COUNT 3u
 
+/* Text file reader: A in the explorer reads the selected file through the
+ * card backend and shows up to this many bytes, wrapped to the fixed 5x7
+ * glyph pitch.  The renderer advances 6 px per glyph from x=10 within the
+ * 300 px text area, so exactly 48 glyphs fit per wrapped line; wrapping
+ * must use the same width or lines would be clipped on screen.  A larger
+ * file first asks for confirmation and then shows only this prefix;
+ * nothing is ever staged into the fastboot window. */
+#define SF2000_BOOT_READER_LIMIT 4096u
+#define SF2000_BOOT_READER_CHARS_PER_LINE 48u
+#define SF2000_BOOT_READER_TOP 44u
+#define SF2000_BOOT_READER_LINE_H 9u
+#define SF2000_BOOT_READER_TEXT_LINES 17u
+
 /* These are the exact virtual addresses used by MuFrog/Unifrog fastboot.
  * The physical range is 0x07000000..0x07fe0000; the KSEG0 aliases are
  * intentional because the vendor loader reads the staged file there and
@@ -118,6 +131,7 @@ static struct sf2000_storage_entry g_boot_entries[SF2000_BOOT_ENTRY_CAP];
 static char g_boot_path[SF2000_BOOT_PATH_MAX];
 static char g_boot_status[SF2000_STORAGE_NAME_MAX + 1u];
 static char g_boot_config_data[SF2000_BOOT_CONFIG_MAX];
+static char g_boot_reader_data[SF2000_BOOT_READER_LIMIT + 1u];
 
 struct sf2000_boot_option
 {
@@ -348,7 +362,7 @@ static void sf2000_boot_draw(struct sf2000_nuttx_frontend *frontend,
     }
   sf2000_boot_draw_scrollbar(frontend, count, visible, first, panel, accent);
   sf2000_boot_draw_footer(frontend,
-                          "A:open/boot B:back L/R:page Y:add SELECT:sort",
+                          "A:read B:back L/R:pg Y:sort SEL:list START:boot",
                           g_boot_status, panel, muted);
   (void)sf2000_nuttx_frontend_present(frontend);
 }
@@ -506,6 +520,356 @@ static int sf2000_boot_confirm(struct sf2000_nuttx_frontend *frontend,
           return 0;
         }
       ticks--;
+      up_mdelay(SF2000_BOOT_INPUT_INTERVAL_MS);
+    }
+}
+
+/* ------------------------------------------------------------------
+ * Text file reader.
+ *
+ * A in the explorer opens the selected file through the card backend and
+ * shows its text (up to SF2000_BOOT_READER_LIMIT bytes) wrapped to the
+ * fixed 5x7 glyph pitch.  Larger files ask for confirmation first and show
+ * only the prefix.  The reader is purely visual: it never stages a file
+ * into the fastboot window and never touches the boot list.
+ */
+
+static void sf2000_boot_reader_sanitize(char *data, size_t *size)
+{
+  size_t read_index = 0u;
+  size_t write_index = 0u;
+
+  while (read_index < *size)
+    {
+      unsigned char character = (unsigned char)data[read_index++];
+
+      if (character == '\r')
+        {
+          continue;
+        }
+      if (character == '\t')
+        {
+          character = ' ';
+        }
+      else if (character < 0x20u && character != '\n')
+        {
+          character = '.';
+        }
+      else if (character >= 0x80u)
+        {
+          character = '?';
+        }
+      data[write_index++] = (char)character;
+    }
+  *size = write_index;
+  data[write_index] = '\0';
+}
+
+/* Number of wrapped display lines the sanitized text occupies. */
+static size_t sf2000_boot_reader_line_count(const char *data, size_t size)
+{
+  size_t byte = 0u;
+  size_t lines = 1u;
+  size_t column = 0u;
+
+  while (byte < size)
+    {
+      char character = data[byte++];
+
+      if (character == '\n')
+        {
+          lines++;
+          column = 0u;
+        }
+      else if (++column >= SF2000_BOOT_READER_CHARS_PER_LINE)
+        {
+          lines++;
+          column = 0u;
+        }
+    }
+  return lines;
+}
+
+/* Byte offset where the wrapped display line `line_index` starts. */
+static size_t sf2000_boot_reader_line_start(const char *data, size_t size,
+                                            size_t line_index)
+{
+  size_t byte = 0u;
+  size_t lines = 0u;
+  size_t column = 0u;
+
+  while (byte < size && lines < line_index)
+    {
+      char character = data[byte++];
+
+      if (character == '\n')
+        {
+          lines++;
+          column = 0u;
+        }
+      else if (++column >= SF2000_BOOT_READER_CHARS_PER_LINE)
+        {
+          lines++;
+          column = 0u;
+        }
+    }
+  return byte;
+}
+
+/* Extract one wrapped display line into `line`.  Returns the number of
+ * characters copied (0 for an empty line or past the end of the text). */
+static size_t sf2000_boot_reader_line(const char *data, size_t size,
+                                      size_t line_index, char *line,
+                                      size_t capacity)
+{
+  size_t byte = sf2000_boot_reader_line_start(data, size, line_index);
+  size_t count = 0u;
+
+  while (byte < size && count + 1u < capacity && data[byte] != '\n' &&
+         count < SF2000_BOOT_READER_CHARS_PER_LINE)
+    {
+      line[count++] = data[byte++];
+    }
+  line[count] = '\0';
+  return count;
+}
+
+static void sf2000_boot_draw_reader(struct sf2000_nuttx_frontend *frontend,
+                                    const char *name, const char *data,
+                                    size_t data_size, uint32_t file_size,
+                                    size_t scroll, size_t total_lines)
+{
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
+  uint16_t accent = sf2000_frontend_rgb565(49u, 186u, 255u);
+  size_t row;
+
+  sf2000_nuttx_frontend_clear(frontend, background);
+  sf2000_boot_draw_header(frontend, "READING", name, panel, header_color,
+                          muted);
+  if (data_size == 0u)
+    {
+      sf2000_nuttx_frontend_draw_text(frontend, 14u, 90u, "File is empty",
+                                      muted, background, 292u);
+    }
+  for (row = 0u; row < SF2000_BOOT_READER_TEXT_LINES; row++)
+    {
+      char line[SF2000_BOOT_READER_CHARS_PER_LINE + 1u];
+      size_t count = sf2000_boot_reader_line(
+        data, data_size, scroll + row, line, sizeof(line));
+
+      if (count == 0u && scroll + row != 0u)
+        {
+          break;
+        }
+      sf2000_nuttx_frontend_draw_text(
+        frontend, 10u,
+        SF2000_BOOT_READER_TOP + row * SF2000_BOOT_READER_LINE_H, line,
+        text, background, 300u);
+    }
+  if (file_size > (uint32_t)data_size)
+    {
+      char note[64];
+
+      snprintf(note, sizeof(note), "Showing %u of %lu bytes",
+               (unsigned int)data_size, (unsigned long)file_size);
+      sf2000_nuttx_frontend_draw_text(
+        frontend, 10u, SF2000_BOOT_READER_TOP +
+        SF2000_BOOT_READER_TEXT_LINES * SF2000_BOOT_READER_LINE_H, note,
+        muted, background, 300u);
+    }
+  sf2000_boot_draw_scrollbar(frontend, total_lines,
+                             SF2000_BOOT_READER_TEXT_LINES, scroll, panel,
+                             accent);
+  sf2000_boot_draw_footer(frontend, "A/B:exit UP/DOWN:scroll L/R:page",
+                          "", panel, muted);
+  (void)sf2000_nuttx_frontend_present(frontend);
+}
+
+static void sf2000_boot_draw_reader_confirm(
+  struct sf2000_nuttx_frontend *frontend, const char *name, uint32_t size)
+{
+  /* Palette mirrors the sf2000_linux_frontend ui_config defaults. */
+  uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
+  uint16_t panel = sf2000_frontend_rgb565(16u, 12u, 32u);
+  uint16_t header_color = sf2000_frontend_rgb565(255u, 255u, 255u);
+  uint16_t text = sf2000_frontend_rgb565(238u, 238u, 238u);
+  uint16_t muted = sf2000_frontend_rgb565(148u, 150u, 148u);
+  char line[SF2000_BOOT_OPTION_TEXT_MAX + 2u];
+
+  sf2000_nuttx_frontend_clear(frontend, background);
+  sf2000_boot_draw_header(frontend, "CONFIRM READ", NULL, panel,
+                          header_color, muted);
+  snprintf(line, sizeof(line), "%.60s", name);
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 58u, line, text,
+                                         background, 294u, 1u, 1u);
+  snprintf(line, sizeof(line), "%lu bytes", (unsigned long)size);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 76u, line, muted,
+                                  background, 294u);
+  snprintf(line, sizeof(line),
+           "File is larger than the reader limit");
+  sf2000_nuttx_frontend_draw_text_scaled(frontend, 13u, 100u, line, text,
+                                         background, 294u, 1u, 1u);
+  snprintf(line, sizeof(line), "Only the first %u bytes will be shown",
+           (unsigned int)SF2000_BOOT_READER_LIMIT);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 112u, line, muted,
+                                  background, 294u);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
+                                  "A: Read   B: Cancel", muted,
+                                  background, 294u);
+  (void)sf2000_nuttx_frontend_present(frontend);
+}
+
+/* Ask before reading a file larger than the reader limit.  Returns 1 to
+ * proceed, 0 to cancel.  A timeout cancels by default so an unheld device
+ * never spends time staging a huge file. */
+static int sf2000_boot_reader_confirm(struct sf2000_nuttx_frontend *frontend,
+                                      struct sf2000_input *input,
+                                      const char *name, uint32_t size)
+{
+  unsigned int ticks = SF2000_BOOT_CONFIRM_TIMEOUT_MS /
+                       SF2000_BOOT_INPUT_INTERVAL_MS;
+  uint32_t previous;
+
+  sf2000_retained_mark("bootloader-reader-confirm",
+                       SF2000_RETAINED_KIND_BOOT, size);
+  sf2000_boot_draw_reader_confirm(frontend, name, size);
+  sf2000_input_poll(input);
+  previous = sf2000_input_buttons(input);
+  for (;;)
+    {
+      uint32_t current;
+      uint32_t pressed;
+
+      sf2000_watchdog_pet();
+      sf2000_input_poll(input);
+      current = sf2000_input_buttons(input);
+      pressed = current & ~previous;
+      previous = current;
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_A)) != 0u)
+        {
+          return 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)
+        {
+          return 0;
+        }
+      if (ticks == 0u)
+        {
+          return 0;
+        }
+      ticks--;
+      up_mdelay(SF2000_BOOT_INPUT_INTERVAL_MS);
+    }
+}
+
+/* Read and show the selected file.  The A press that opened the reader is
+ * seeded into the edge history so it cannot exit immediately. */
+static void sf2000_boot_reader(struct sf2000_nuttx_frontend *frontend,
+                               struct sf2000_input *input, const char *path,
+                               const char *name, uint32_t file_size)
+{
+  size_t data_size = 0u;
+  size_t total_lines;
+  size_t scroll = 0u;
+  uint32_t previous = 0u;
+  uint32_t previous_directional = 0u;
+  unsigned int repeat_ticks = 0u;
+  int redraw = 1;
+
+  if (sf2000_storage_read_prefix(path, g_boot_reader_data,
+                                 SF2000_BOOT_READER_LIMIT,
+                                 &data_size) != 0)
+    {
+      strcpy(g_boot_status, "Read failed");
+      return;
+    }
+  sf2000_boot_reader_sanitize(g_boot_reader_data, &data_size);
+  total_lines = sf2000_boot_reader_line_count(g_boot_reader_data, data_size);
+  sf2000_retained_mark("bootloader-reader-open", SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)data_size);
+  sf2000_input_poll(input);
+  previous = sf2000_input_buttons(input);
+  for (;;)
+    {
+      uint32_t current;
+      uint32_t pressed;
+      uint32_t directional;
+
+      sf2000_watchdog_pet();
+      sf2000_input_poll(input);
+      current = sf2000_input_buttons(input);
+      pressed = current & ~previous;
+      directional = current & SF2000_BOOT_DIRECTION_MASK;
+      if (directional == 0u)
+        {
+          repeat_ticks = 0u;
+        }
+      else if (directional != previous_directional)
+        {
+          repeat_ticks = SF2000_BOOT_REPEAT_DELAY_TICKS;
+        }
+      else if (repeat_ticks != 0u)
+        {
+          repeat_ticks--;
+        }
+      else
+        {
+          pressed |= directional;
+          repeat_ticks = SF2000_BOOT_REPEAT_INTERVAL_TICKS - 1u;
+        }
+      previous = current;
+      previous_directional = directional;
+
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_UP)) != 0u)
+        {
+          if (scroll != 0u)
+            {
+              scroll--;
+              redraw = 1;
+            }
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_DOWN)) != 0u &&
+          scroll + SF2000_BOOT_READER_TEXT_LINES < total_lines)
+        {
+          scroll++;
+          redraw = 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_L)) != 0u)
+        {
+          scroll = scroll > SF2000_BOOT_READER_TEXT_LINES ?
+                   scroll - SF2000_BOOT_READER_TEXT_LINES : 0u;
+          redraw = 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_R)) != 0u)
+        {
+          size_t page = scroll + SF2000_BOOT_READER_TEXT_LINES;
+
+          scroll = page + SF2000_BOOT_READER_TEXT_LINES < total_lines ?
+                   page : (total_lines > SF2000_BOOT_READER_TEXT_LINES ?
+                           total_lines - SF2000_BOOT_READER_TEXT_LINES : 0u);
+          redraw = 1;
+        }
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_A)) != 0u ||
+          (pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)
+        {
+          sf2000_retained_mark("bootloader-reader-exit",
+                               SF2000_RETAINED_KIND_BOOT,
+                               (uint32_t)scroll);
+          g_boot_status[0] = '\0';
+          return;
+        }
+      if (redraw)
+        {
+          sf2000_boot_draw_reader(frontend, name, g_boot_reader_data,
+                                  data_size, file_size, scroll,
+                                  total_lines);
+          redraw = 0;
+        }
       up_mdelay(SF2000_BOOT_INPUT_INTERVAL_MS);
     }
 }
@@ -910,39 +1274,52 @@ static void sf2000_boot_config_save_status(int result, const char *success)
     }
 }
 
-/* Append the selected explorer file to the boot list.  The persisted line is
- * the path relative to the card root so a hand-edited boot.cfg keeps its
- * shape; sf2000_boot_option_path() maps it back to a full path on load. */
-static int sf2000_boot_add_to_options(const char *name)
+/* The boot-list spelling of an explorer file: the path relative to the
+ * card root, which is the persistent boot.cfg line shape. */
+static int sf2000_boot_relative_name(const char *name, char *destination,
+                                     size_t capacity)
 {
   static const char root[] = "/media/mmcblk0/";
   size_t root_length = strlen(root);
-  char relative[SF2000_BOOT_PATH_MAX];
-  struct sf2000_boot_option *option;
   size_t relative_length;
 
-  size_t i;
-
-  if (g_boot_option_count >=
-      sizeof(g_boot_options) / sizeof(g_boot_options[0]))
+  if (sf2000_boot_child_path(destination, capacity, name) != 0)
     return -1;
-  if (sf2000_boot_child_path(relative, sizeof(relative), name) != 0)
-    return -1;
-  if (strncmp(relative, root, root_length) == 0)
-    memmove(relative, relative + root_length,
-            strlen(relative) - root_length + 1u);
-  else if (relative[0] == '/')
-    memmove(relative, relative + 1u, strlen(relative));
-  relative_length = strlen(relative);
+  if (strncmp(destination, root, root_length) == 0)
+    memmove(destination, destination + root_length,
+            strlen(destination) - root_length + 1u);
+  else if (destination[0] == '/')
+    memmove(destination, destination + 1u, strlen(destination));
+  relative_length = strlen(destination);
   if (relative_length == 0u ||
       relative_length > SF2000_BOOT_OPTION_TEXT_MAX)
     return -1;
-  /* Skip a duplicate: the same system should not appear twice in the list. */
+  return 0;
+}
+
+/* Append the selected explorer file to the boot list.  The persisted line is
+ * the path relative to the card root so a hand-edited boot.cfg keeps its
+ * shape; sf2000_boot_option_path() maps it back to a full path on load.
+ * Returns 0 when added, 1 when already present, -1 when the list is full. */
+static int sf2000_boot_add_to_options(const char *name)
+{
+  char relative[SF2000_BOOT_PATH_MAX];
+  struct sf2000_boot_option *option;
+  size_t i;
+
+  if (sf2000_boot_relative_name(name, relative, sizeof(relative)) != 0)
+    return -1;
+  /* Skip a duplicate before the capacity check: a file already in a full
+   * boot list must still report "already present" so that SELECT can
+   * remove it. */
   for (i = 0u; i < g_boot_option_count; i++)
     {
       if (sf2000_boot_text_equal_ci(g_boot_options[i].text, relative))
         return 1;
     }
+  if (g_boot_option_count >=
+      sizeof(g_boot_options) / sizeof(g_boot_options[0]))
+    return -1;
   option = &g_boot_options[g_boot_option_count++];
   memset(option, 0, sizeof(*option));
   strcpy(option->text, relative);
@@ -1007,6 +1384,46 @@ static int sf2000_boot_option_remove(size_t selected)
     g_boot_options[i - 1u] = g_boot_options[i];
   g_boot_option_count--;
   return 0;
+}
+
+/* Explorer SELECT: toggle the selected file's membership in the boot list.
+ * Returns 1 when added, 0 when removed, -1 when the list is full, -2 on
+ * any other error. */
+static int sf2000_boot_toggle_option(const char *name)
+{
+  char relative[SF2000_BOOT_PATH_MAX];
+  size_t i;
+  int added = sf2000_boot_add_to_options(name);
+
+  if (added == 0)
+    {
+      return 1;
+    }
+  if (added != 1)
+    {
+      return -1;
+    }
+  /* Already present: remove it. */
+  if (sf2000_boot_relative_name(name, relative, sizeof(relative)) != 0)
+    {
+      return -2;
+    }
+  for (i = 0u; i < g_boot_option_count; i++)
+    {
+      if (!g_boot_options[i].explore &&
+          sf2000_boot_text_equal_ci(g_boot_options[i].text, relative))
+        {
+          if (sf2000_boot_option_remove(i) != 0)
+            {
+              return -2;
+            }
+          sf2000_retained_mark("bootloader-option-removed",
+                               SF2000_RETAINED_KIND_BOOT,
+                               sf2000_storage_path_hash(relative));
+          return 0;
+        }
+    }
+  return -2;
 }
 
 static int sf2000_boot_is_file(const struct sf2000_storage_entry *entry)
@@ -1648,6 +2065,47 @@ static int sf2000_boot_image(const char *path, int is_asd)
   return -1;
 }
 
+/* START in the explorer: boot the selected file through the vendor fastboot
+ * ABI.  A data file that does not look like an OS image is confirmed first,
+ * mirroring the options menu. */
+static void sf2000_boot_boot_selected(struct sf2000_nuttx_frontend *frontend,
+                                      struct sf2000_input *input,
+                                      size_t count, size_t selected,
+                                      size_t first)
+{
+  char image_path[SF2000_BOOT_PATH_MAX];
+  int is_asd = sf2000_boot_ends_with_ci(
+    g_boot_entries[selected].name, ".asd");
+  int looks_like_os;
+
+  if (sf2000_boot_child_path(image_path, sizeof(image_path),
+                             g_boot_entries[selected].name) != 0)
+    {
+      strcpy(g_boot_status, "Path too long");
+      return;
+    }
+  sf2000_retained_mark("bootloader-image-probe", SF2000_RETAINED_KIND_BOOT,
+                       sf2000_storage_path_hash(image_path));
+  looks_like_os = sf2000_boot_image_looks_like_os(image_path, is_asd);
+  sf2000_retained_mark("bootloader-image-class", SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)looks_like_os | (is_asd ? 0x100u : 0u));
+  if (looks_like_os ||
+      sf2000_boot_confirm(frontend, input, g_boot_entries[selected].name,
+                          g_boot_entries[selected].size, is_asd))
+    {
+      strcpy(g_boot_status, "Booting image...");
+      sf2000_boot_draw(frontend, count, selected, first);
+      if (sf2000_boot_image(image_path, is_asd) != 0)
+        {
+          strcpy(g_boot_status, "Image boot failed");
+        }
+    }
+  else
+    {
+      strcpy(g_boot_status, "Boot cancelled");
+    }
+}
+
 static int sf2000_boot_countdown(struct sf2000_nuttx_frontend *frontend,
                                  struct sf2000_input *input,
                                  unsigned int delay_seconds,
@@ -2057,17 +2515,57 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
                     count - 1u;
           redraw = 1;
         }
-      /* SELECT cycles the explorer sort mode (dirs-first, name, directory
-       * order) and persists it to boot.cfg; Y adds the selected file to the
-       * boot list.  Both writes are in-place and keep the current options. */
-      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_SELECT)) != 0u)
+      /* SELECT toggles the selected file's membership in the boot list:
+       * the first press adds it, the second removes it.  Every change is
+       * persisted to boot.cfg immediately. */
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_SELECT)) != 0u &&
+          count != 0u && selected < count)
+        {
+          if (!sf2000_boot_is_file(&g_boot_entries[selected]))
+            {
+              strcpy(g_boot_status, "Only files can be in the boot list");
+            }
+          else
+            {
+              int toggle_result = sf2000_boot_toggle_option(
+                g_boot_entries[selected].name);
+
+              if (toggle_result == 1)
+                {
+                  sf2000_boot_config_save_status(
+                    sf2000_boot_config_save(), "Added to boot list");
+                }
+              else if (toggle_result == 0)
+                {
+                  sf2000_boot_config_save_status(
+                    sf2000_boot_config_save(), "Removed from boot list");
+                }
+              else if (toggle_result == -1)
+                {
+                  strcpy(g_boot_status, "Boot list is full");
+                }
+              else
+                {
+                  strcpy(g_boot_status, "Cannot toggle this file");
+                }
+              sf2000_retained_mark("bootloader-list-toggle",
+                                   SF2000_RETAINED_KIND_BOOT,
+                                   toggle_result == 1 ? 1u : 0u);
+            }
+          redraw = 1;
+        }
+      /* Y cycles the explorer sort mode (dirs-first, name, directory order)
+       * and persists it to boot.cfg, keeping the same file under the cursor
+       * when the order changes. */
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_Y)) != 0u &&
+          count != 0u)
         {
           static const char *const sort_status[SF2000_BOOT_SORT_COUNT] =
             { "Sort: Dirs first", "Sort: Name", "Sort: Directory order" };
           size_t sort_selected = selected;
           int save_result;
 
-          if (count != 0u && sort_selected < count)
+          if (sort_selected < count)
             {
               sort_selected = (size_t)-1;
               /* Keep the same file under the cursor when the order changes:
@@ -2092,11 +2590,6 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
               if (sort_selected != (size_t)-1)
                 selected = sort_selected;
             }
-          else
-            {
-              g_boot_sort_mode =
-                (g_boot_sort_mode + 1u) % SF2000_BOOT_SORT_COUNT;
-            }
           save_result = sf2000_boot_config_save();
           sf2000_boot_config_save_status(save_result,
                                           sort_status[g_boot_sort_mode]);
@@ -2104,39 +2597,70 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
                                SF2000_RETAINED_KIND_BOOT, g_boot_sort_mode);
           redraw = 1;
         }
-      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_Y)) != 0u &&
-          count != 0u && selected < count &&
-          sf2000_boot_is_file(&g_boot_entries[selected]))
+      /* START boots the selected file through the vendor fastboot ABI. */
+      if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_START)) != 0u &&
+          count != 0u && selected < count)
         {
-          int add_result;
-          int save_result;
-
-          add_result = sf2000_boot_add_to_options(
-            g_boot_entries[selected].name);
-          if (add_result == 1)
+          if (g_boot_entries[selected].directory)
             {
-              strcpy(g_boot_status, "Already in boot list");
+              strcpy(g_boot_status, "Use A to open folders");
             }
-          else if (add_result != 0)
+          else if (sf2000_boot_is_file(&g_boot_entries[selected]))
             {
-              strcpy(g_boot_status, "Boot list is full");
+              sf2000_boot_boot_selected(frontend, input, count, selected,
+                                        first);
             }
           else
             {
-              save_result = sf2000_boot_config_save();
-              sf2000_boot_config_save_status(save_result,
-                                             "Added to boot list");
+              strcpy(g_boot_status, "Select a regular file");
             }
+          /* A nested boot/confirm loop may have consumed input; re-arm the
+           * edge history so a B still held from a cancelled confirm cannot
+           * fire the explorer's own B handler. */
+          sf2000_input_poll(input);
+          previous = sf2000_input_buttons(input);
+          previous_directional = 0u;
+          repeat_ticks = 0u;
           redraw = 1;
         }
+      /* B backs out one directory; at the card root it returns to the boot
+       * options menu (when one exists) so explorer and boot list form a
+       * closed loop. */
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_B)) != 0u)
         {
-          sf2000_boot_parent();
-          selected = 0u;
-          first = 0u;
-          (void)sf2000_boot_reload(&count);
-          redraw = 1;
+          if (sf2000_boot_is_root())
+            {
+              if (g_boot_option_count == 0u)
+                {
+                  strcpy(g_boot_status, "No boot list yet (boot.cfg)");
+                }
+              else
+                {
+                  sf2000_retained_mark("bootloader-explorer-config",
+                                       SF2000_RETAINED_KIND_BOOT, 1u);
+                  (void)sf2000_boot_option_menu(frontend, input);
+                  /* Back from the options menu: re-arm edge detection so
+                   * the B press that left it cannot bounce the explorer up
+                   * a directory, and refresh the listing. */
+                  sf2000_input_poll(input);
+                  previous = sf2000_input_buttons(input);
+                  previous_directional = 0u;
+                  repeat_ticks = 0u;
+                  (void)sf2000_boot_reload(&count);
+                }
+              redraw = 1;
+            }
+          else
+            {
+              sf2000_boot_parent();
+              selected = 0u;
+              first = 0u;
+              (void)sf2000_boot_reload(&count);
+              redraw = 1;
+            }
         }
+      /* A opens a directory or reads a regular file.  Booting moved to
+       * START; reading is bounded by SF2000_BOOT_READER_LIMIT. */
       if ((pressed & SF2000_BOOT_KEY(RETRO_DEVICE_ID_JOYPAD_A)) != 0u &&
           count != 0u && selected < count)
         {
@@ -2156,39 +2680,39 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
             }
           else if (sf2000_boot_is_file(&g_boot_entries[selected]))
             {
-              char image_path[SF2000_BOOT_PATH_MAX];
-              int is_asd = sf2000_boot_ends_with_ci(
-                g_boot_entries[selected].name, ".asd");
-              int looks_like_os;
+              char reader_path[SF2000_BOOT_PATH_MAX];
+              uint32_t file_size = g_boot_entries[selected].size;
 
               if (sf2000_boot_child_path(
-                    image_path, sizeof(image_path),
+                    reader_path, sizeof(reader_path),
                     g_boot_entries[selected].name) == 0)
                 {
-                  sf2000_retained_mark("bootloader-image-probe",
-                                       SF2000_RETAINED_KIND_BOOT,
-                                       sf2000_storage_path_hash(image_path));
-                  looks_like_os =
-                    sf2000_boot_image_looks_like_os(image_path, is_asd);
-                  sf2000_retained_mark(
-                    "bootloader-image-class", SF2000_RETAINED_KIND_BOOT,
-                    (uint32_t)looks_like_os | (is_asd ? 0x100u : 0u));
-                  if (looks_like_os ||
-                      sf2000_boot_confirm(frontend, input,
-                                          g_boot_entries[selected].name,
-                                          g_boot_entries[selected].size,
-                                          is_asd))
+                  if (file_size > SF2000_BOOT_READER_LIMIT &&
+                      !sf2000_boot_reader_confirm(
+                        frontend, input, g_boot_entries[selected].name,
+                        file_size))
                     {
-                      strcpy(g_boot_status, "Booting image...");
-                      sf2000_boot_draw(frontend, count, selected, first);
-                      if (sf2000_boot_image(image_path, is_asd) != 0)
-                        redraw = 1;
+                      strcpy(g_boot_status, "Read cancelled");
                     }
                   else
                     {
-                      strcpy(g_boot_status, "Boot cancelled");
-                      redraw = 1;
+                      sf2000_boot_reader(frontend, input, reader_path,
+                                         g_boot_entries[selected].name,
+                                         file_size);
                     }
+                  /* The reader/confirm consumed input; re-arm the edge
+                   * history so a B or A still held from that screen cannot
+                   * fire the explorer's own handlers. */
+                  sf2000_input_poll(input);
+                  previous = sf2000_input_buttons(input);
+                  previous_directional = 0u;
+                  repeat_ticks = 0u;
+                  redraw = 1;
+                }
+              else
+                {
+                  strcpy(g_boot_status, "Path too long");
+                  redraw = 1;
                 }
             }
           else
