@@ -20,20 +20,12 @@ READELF := $(TOOLCHAIN)readelf
 OBJDUMP := $(TOOLCHAIN)objdump
 HOSTCC ?= cc
 JOBS ?= $(shell nproc)
-# SDIO handoff policy: the LEAVE boundary (card stays selected at
-# 25 MHz / 4-bit, controller live - the stock bisrv -> vendor app state) is
-# the adopted in-code default in sf2000_sdio_handoff_reset().  Run 322
-# proved the neutral clock-stopped handoff could hang the ROM FatFs
-# re-mount before UniFrog even started, and run 338 proved the CLOCKON
-# clocked-bus boundary could still wedge.  SF2000_UNIFROG_HANDOFF_CLOCKON
-# remains the only build-time A/B variant for comparing the two boundaries.
-SF2000_NUTTX_STORAGE_NATIVE ?= 1
+# SDIO handoff policy: LEAVE (card stays selected on the live 25 MHz / 4-bit
+# bus - the stock bisrv -> vendor app boundary) is the unconditional policy in
+# sf2000_sdio_handoff_reset().  Runs 322/338 proved both the clock-stopped and
+# clocked-bus A/B variants could wedge UniFrog's ROM FatFs re-mount, so the
+# variant flags were removed.
 SF2000_NUTTX_STORAGE_COMPARE ?= 0
-# A/B SDIO handoff variant: the production default is LEAVE (card stays
-# selected on the live bus - the stock bisrv -> vendor app boundary).
-# Set SF2000_UNIFROG_HANDOFF_CLOCKON=1 to build the older clocked-bus
-# handoff for hardware comparison.
-SF2000_UNIFROG_HANDOFF_CLOCKON ?= 0
 BUILD_DIR := $(PROJECT_DIR)/build
 SOURCE_COMMIT := $(shell git -C $(PROJECT_DIR) rev-parse --short=12 HEAD 2>/dev/null || printf '%s' unknown)
 SOURCE_DIRTY := $(shell if test -n "$$(git -C $(PROJECT_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
@@ -43,7 +35,7 @@ FRONTEND_COMMIT := $(shell git -C $(FRONTEND_DIR) rev-parse --short=12 HEAD 2>/d
 FRONTEND_DIRTY := $(shell if test -n "$$(git -C $(FRONTEND_DIR) status --porcelain --untracked-files=no 2>/dev/null)"; then printf '%s' -dirty; fi)
 CORE_STAMP := none
 APP_STAMP := bootloader
-STORAGE_STAMP := $(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_NATIVE)),native,legacy)$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_COMPARE)),-compare,)$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_TEST)),-test,)$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_PROBE)),-probe,)
+STORAGE_STAMP := native$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_COMPARE)),-compare,)$(if $(filter 1 y yes,$(SF2000_NUTTX_STORAGE_TEST)),-test,)
 BUILD_ID ?= $(SOURCE_COMMIT)-$(APP_STAMP)-$(FRONTEND_COMMIT)-$(CORE_STAMP)-$(STORAGE_STAMP)$(SOURCE_DIRTY)$(FRONTEND_DIRTY)
 BUILD_ID_FILE := $(BUILD_DIR)/nuttx-build-id
 BUILD_ID_HEADER := $(BUILD_DIR)/sf2000_build_id.h
@@ -161,10 +153,7 @@ kernel: config $(BUILD_ID_FILE)
 		$(NUTTX_CCACHE_ARG) \
 		LIBRETRO_CORE_ARCHIVE= \
 		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) \
-		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
-		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) \
-		SF2000_NUTTX_STORAGE_PROBE=$(SF2000_NUTTX_STORAGE_PROBE) \
-		SF2000_UNIFROG_HANDOFF_CLOCKON=$(SF2000_UNIFROG_HANDOFF_CLOCKON) -j$(JOBS)
+		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) -j$(JOBS)
 
 raw: $(RAW_IMAGE)
 
@@ -255,7 +244,6 @@ $(QEMU_RAW_IMAGE): config $(BUILD_ID_FILE)
 		$(NUTTX_BUILD_ARGS) \
 		$(NUTTX_CCACHE_ARG) \
 		LIBRETRO_CORE_ARCHIVE= SF2000_NUTTX_QEMU=1 \
-		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
 		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) -j$(JOBS)
 	@mkdir -p $(dir $@)
 	$(OBJCOPY) -O binary $(NUTTX_DIR)/nuttx $@
@@ -285,10 +273,7 @@ check: asd sdcard-log sdcard-boot-config
 		$(NUTTX_BUILD_ARGS) \
 		LIBRETRO_CORE_ARCHIVE= \
 		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) \
-		SF2000_NUTTX_STORAGE_NATIVE=$(SF2000_NUTTX_STORAGE_NATIVE) \
-		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) \
-		SF2000_NUTTX_STORAGE_PROBE=$(SF2000_NUTTX_STORAGE_PROBE) \
-		SF2000_UNIFROG_HANDOFF_CLOCKON=$(SF2000_UNIFROG_HANDOFF_CLOCKON) -j$(JOBS)
+		SF2000_NUTTX_STORAGE_COMPARE=$(SF2000_NUTTX_STORAGE_COMPARE) -j$(JOBS)
 	$(ASDPACK) --check $(ASD_IMAGE)
 	strings -a $(ASD_IMAGE) | grep -q 'loader build=$(BUILD_ID)'
 	strings -a $(ASD_IMAGE) | grep -q 'nuttx-build-$(BUILD_ID)'
@@ -683,11 +668,15 @@ qemu-boot-delay-smoke: FORCE
 		test $$? -eq 124
 	grep -q 'sf2000: loaded' \
 		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.console
-	grep -q 'value=0x00000000 name=bootloader-countdown-start' \
+	# delay=0 now hands off from board init (before any display bring-up),
+	# so the instant-boot marker replaces the menu countdown marker.
+	grep -q 'name=bootloader-instant-boot' \
 		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
 	grep -q 'name=bootloader-asd-direct' \
 		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
 	! grep -q 'name=bootloader-config-interrupted' \
+		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
+	! grep -q 'name=bootloader-countdown-start' \
 		$(BUILD_DIR)/qemu/nuttx-boot-delay-zero.log
 	! grep -Eq 'unexpected|assert|SF2000: exception' \
 		$(BUILD_DIR)/qemu/nuttx-boot-delay-wait.log \

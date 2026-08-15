@@ -1323,11 +1323,9 @@ void sf2000_boardinitialize(void)
                        SF2000_RETAINED_KIND_BOOT, 1u);
   sf2000_watchdog_initialize();
   sf2000_retained_mark("nuttx-board-init", SF2000_RETAINED_KIND_BOOT, 1u);
-  if (sf2000_ge_initialize() != 0)
-    {
-      sf2000_retained_mark("nuttx-ge-init-fail", SF2000_RETAINED_KIND_BOOT,
-                           0u);
-    }
+  /* Input must be up before the instant-boot check (it tests a held button)
+   * and before the display bring-up that follows (keypad detection is GPIO
+   * only and has no GE dependency). */
   sf2000_input_initialize(&g_input);
   sf2000_retained_mark("nuttx-device-board", SF2000_RETAINED_KIND_BOOT,
                        g_input.gb300 ? 2u : 1u);
@@ -1336,6 +1334,17 @@ void sf2000_boardinitialize(void)
                        g_input.gb300_score);
   sf2000_retained_mark("nuttx-input-route", SF2000_RETAINED_KIND_BOOT,
                        g_input.gb300 ? 2u : 1u);
+  /* delay=0 instant boot: when boot.cfg asks for it and the default is a
+   * recognized image with no button held, hand off immediately, before any
+   * display/GE/audio bring-up.  On success this never returns; on any other
+   * outcome (no config, nonzero delay, held button, refused or failed
+   * handoff) it returns and the normal display init + menu flow proceeds. */
+  (void)sf2000_boot_try_instant(&g_input);
+  if (sf2000_ge_initialize() != 0)
+    {
+      sf2000_retained_mark("nuttx-ge-init-fail", SF2000_RETAINED_KIND_BOOT,
+                           0u);
+    }
   sf2000_audio_initialize(&g_audio, g_input.gb300);
   sf2000_retained_mark("nuttx-audio-route", SF2000_RETAINED_KIND_BOOT,
                        g_input.gb300 ? 2u : 1u);

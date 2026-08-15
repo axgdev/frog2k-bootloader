@@ -179,6 +179,11 @@ static struct sf2000_boot_option g_boot_options[SF2000_BOOT_OPTION_CAP];
 static size_t g_boot_option_count;
 static unsigned int g_boot_config_delay = 2u;
 static unsigned int g_boot_sort_mode = SF2000_BOOT_SORT_DIRS;
+/* delay=0 instant boot ran in board init before the display was brought up.
+ * When it returned (cancelled or failed handoff) the menu flow must not
+ * re-run the countdown auto-boot, which would immediately attempt the same
+ * image a second time. */
+static int g_boot_instant_attempted;
 
 static int sf2000_boot_is_root(void)
 {
@@ -2864,6 +2869,80 @@ static int sf2000_boot_option_menu(struct sf2000_nuttx_frontend *frontend,
     }
 }
 
+int sf2000_boot_try_instant(struct sf2000_input *input)
+{
+  unsigned int config_delay = 0u;
+  int have_config;
+  int is_asd;
+
+  sf2000_retained_mark("bootloader-instant-check",
+                       SF2000_RETAINED_KIND_BOOT, 1u);
+
+  /* A pending UniFrog recovery retry is owned by the menu flow (it keeps
+   * the attempt counter and the trace-magic check in one place); defer to
+   * bootloader_run so the retry bookkeeping is not duplicated here. */
+  if (((volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR)
+      [SF2000_RETAINED_UNIFROG_RETRY_SLOT] != 0u)
+    {
+      return 1;
+    }
+
+  have_config = sf2000_boot_config_load(&config_delay) == 0;
+  if (!have_config || config_delay != 0u)
+    {
+      sf2000_retained_mark("bootloader-instant-skip",
+                           SF2000_RETAINED_KIND_BOOT,
+                           have_config ? config_delay : 0xffffffffu);
+      return 1;
+    }
+
+  g_boot_instant_attempted = 1;
+
+  /* The default must be a real bootable file, not a menu-only entry. */
+  if (g_boot_options[0].explore || g_boot_options[0].delay_edit ||
+      g_boot_options[0].shutdown)
+    {
+      sf2000_retained_mark("bootloader-instant-no-default",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      return 1;
+    }
+
+  is_asd = sf2000_boot_ends_with_ci(g_boot_options[0].path, ".asd");
+  if (!sf2000_boot_image_looks_like_os(g_boot_options[0].path, is_asd))
+    {
+      sf2000_retained_mark("bootloader-instant-refused",
+                           SF2000_RETAINED_KIND_BOOT, 1u);
+      strcpy(g_boot_status, "Default image is not a recognized OS");
+      return 1;
+    }
+
+  /* A button already held at power-on cancels the automatic boot, the same
+   * escape hatch the countdown uses, so a hands-free boot loop always has a
+   * way out. */
+  sf2000_input_poll(input);
+  if (sf2000_input_buttons(input) != 0u)
+    {
+      sf2000_retained_mark("bootloader-instant-interrupted",
+                           SF2000_RETAINED_KIND_BOOT,
+                           sf2000_input_buttons(input));
+      return 1;
+    }
+
+  sf2000_retained_mark("bootloader-instant-boot", SF2000_RETAINED_KIND_BOOT,
+                       (uint32_t)is_asd);
+  strcpy(g_boot_status, "Booting default image...");
+  if (sf2000_boot_image(g_boot_options[0].path, is_asd) == 0)
+    {
+      for (;;)
+        {
+          sf2000_watchdog_pet();
+        }
+    }
+  sf2000_retained_mark("bootloader-instant-failed",
+                       SF2000_RETAINED_KIND_BOOT, 1u);
+  return 1;
+}
+
 void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
                            struct sf2000_input *input)
 {
@@ -2985,7 +3064,12 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
           }
       }
   }
-  if (have_config)
+  /* When delay=0 the instant-boot check already ran in board init and either
+   * handed off (never returns), was cancelled by a held button, refused the
+   * default, or failed the handoff.  Do not re-run the countdown auto-boot
+   * here in those cases - it would immediately attempt the same image a
+   * second time. */
+  if (have_config && !g_boot_instant_attempted)
     {
       int default_looks_like_os = 0;
 

@@ -11,4 +11,12 @@ struct sf2000_nuttx_frontend;
 void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
                            struct sf2000_input *input);
 
+/* delay=0 instant boot: called from board init BEFORE any display/GE/audio
+ * bring-up.  Reads boot.cfg; when the configured delay is 0, the first entry
+ * is a recognized OS and no button is held, the default image is booted
+ * immediately and this never returns.  Returns nonzero when the caller
+ * should continue the normal display init + menu flow (no config, nonzero
+ * delay, held button, or a failed handoff). */
+int sf2000_boot_try_instant(struct sf2000_input *input);
+
 #endif

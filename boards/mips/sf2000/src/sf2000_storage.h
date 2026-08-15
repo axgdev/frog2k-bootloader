@@ -15,10 +15,8 @@ struct sf2000_storage_entry
   uint8_t directory;
 };
 
-/* Read a regular file through the selected read-only card backend.  The
- * default backend owns the HC15xx card state and parses MBR/FAT16/FAT32
- * directly; SF2000_NUTTX_STORAGE_NATIVE=0 selects the legacy path which
- * reuses the stock loader's FatFs metadata and card state. */
+/* Read a regular file through the native read-only card backend, which
+ * owns the HC15xx card state and parses MBR/FAT16/FAT32 directly. */
 int sf2000_storage_read_file(const char *path, void *destination,
                              size_t capacity, size_t *size);
 

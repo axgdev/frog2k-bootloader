@@ -123,12 +123,10 @@ static sf2000_u8 g_storage_fat_retry_sector[SF2000_STORAGE_SECTOR]
  * the snapshot. */
 static struct sf2000_fatfs g_storage_fs_snapshot;
 static sf2000_u8 g_storage_fs_snapshot_valid;
-#ifdef SF2000_NUTTX_STORAGE_NATIVE
 static sf2000_u8 g_storage_native_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static sf2000_u32 g_storage_native_mount_failure;
 static uint32_t g_storage_mount_elapsed_ms;
-#endif
 #ifdef SF2000_NUTTX_STORAGE_COMPARE
 static sf2000_u8 g_storage_compare_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
@@ -164,8 +162,6 @@ static int sf2000_storage_make_short_name(const char *component,
 static void sf2000_storage_compare_sector(sf2000_u32 sector,
                                            const sf2000_u8 *native);
 #endif
-
-#ifdef SF2000_NUTTX_STORAGE_NATIVE
 
 static int sf2000_storage_native_read_sector(sf2000_u32 sector)
 {
@@ -470,8 +466,6 @@ uint32_t sf2000_storage_mount_ms(void)
   return g_storage_mount_elapsed_ms;
 }
 
-#endif
-
 #ifdef SF2000_NUTTX_STORAGE_COMPARE
 
 static void sf2000_storage_compare_sector(sf2000_u32 sector,
@@ -519,12 +513,11 @@ static void sf2000_storage_compare_sector(sf2000_u32 sector,
                        SF2000_RETAINED_KIND_BOOT, g_storage_compare_count);
 }
 
-#endif
+#endif /* SF2000_NUTTX_STORAGE_COMPARE */
 
 static int sf2000_storage_snapshot_fs(
   const struct sf2000_fatfs **snapshot)
 {
-#ifdef SF2000_NUTTX_STORAGE_NATIVE
   int result = sf2000_storage_native_mount(snapshot);
 
   /* Run 229 exposed a controller state in which CMD17 and DMA both reported
@@ -546,70 +539,6 @@ static int sf2000_storage_snapshot_fs(
                            result == 0 ? 0u : g_storage_native_mount_failure);
     }
   return result;
-#else
-  const struct sf2000_fatfs *vendor =
-    (const struct sf2000_fatfs *)(uintptr_t)SF2000_VENDOR_FATFS_ADDR;
-  int identity_changed;
-  sf2000_u32 invalid = 0u;
-
-  if (snapshot == NULL)
-    {
-      invalid = 1u;
-    }
-  else if (vendor->fs_type < 2u || vendor->fs_type > 3u)
-    {
-      invalid = 2u;
-    }
-  else if (vendor->csize == 0u)
-    {
-      invalid = 3u;
-    }
-  else if (vendor->n_fatent < 3u)
-    {
-      invalid = 4u;
-    }
-  else if (vendor->database == 0u || vendor->fatbase == 0u)
-    {
-      invalid = 5u;
-    }
-  if (invalid != 0u)
-    {
-      g_storage_fs_snapshot_valid = 0u;
-      sf2000_storage_cache_reset();
-      sf2000_retained_mark("nuttx-storage-legacy-invalid",
-                           SF2000_RETAINED_KIND_BOOT, invalid);
-      return -1;
-    }
-
-  identity_changed = !g_storage_fs_snapshot_valid ||
-    g_storage_fs_snapshot.fs_type != vendor->fs_type ||
-    g_storage_fs_snapshot.pdrv != vendor->pdrv ||
-    g_storage_fs_snapshot.id != vendor->id ||
-    g_storage_fs_snapshot.csize != vendor->csize ||
-    g_storage_fs_snapshot.n_fatent != vendor->n_fatent ||
-    g_storage_fs_snapshot.volbase != vendor->volbase ||
-    g_storage_fs_snapshot.fatbase != vendor->fatbase ||
-    g_storage_fs_snapshot.dirbase != vendor->dirbase ||
-    g_storage_fs_snapshot.database != vendor->database;
-  if (identity_changed)
-    {
-      sf2000_storage_cache_reset();
-    }
-
-  memcpy(&g_storage_fs_snapshot, vendor, sizeof(g_storage_fs_snapshot));
-  g_storage_fs_snapshot.lfnbuf = NULL;
-  g_storage_fs_snapshot.dirbuf = NULL;
-  g_storage_fs_snapshot.winsect = 0xffffffffu;
-  memset(g_storage_fs_snapshot.win, 0, sizeof(g_storage_fs_snapshot.win));
-  g_storage_fs_snapshot_valid = 1u;
-  *snapshot = &g_storage_fs_snapshot;
-  sf2000_retained_mark("nuttx-storage-fatfs-snapshot",
-                       SF2000_RETAINED_KIND_BOOT,
-                       (sf2000_u32)(uintptr_t)&g_storage_fs_snapshot);
-  sf2000_retained_mark("nuttx-storage-backend",
-                       SF2000_RETAINED_KIND_BOOT, 0u);
-  return 0;
-#endif
 }
 
 static char sf2000_hex_digit(unsigned int value)
@@ -2242,18 +2171,16 @@ int sf2000_storage_read_prefix(const char *path, void *destination,
                                          1);
 }
 
-#ifdef SF2000_NUTTX_STORAGE_NATIVE
 static sf2000_u8 g_storage_write_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
 static sf2000_u8 g_storage_write_dir_sector[SF2000_STORAGE_SECTOR]
   __attribute__((aligned(SF2000_STORAGE_SECTOR)));
-#endif
 
 /* The write helpers below are used only by sf2000_storage_write_file's
  * manual-FAT implementation, which QEMU builds compile out, and they
  * reference the native-only sector buffers; keep them under the same guard
- * as the native body so a legacy or QEMU build never sees them. */
-#if defined(SF2000_NUTTX_STORAGE_NATIVE) && !defined(SF2000_NUTTX_QEMU)
+ * as the native body so a QEMU build never sees them. */
+#if !defined(SF2000_NUTTX_QEMU)
 
 /* Persist one sector through the native DMA write path and read it back for
  * a full 512-byte comparison.  The source buffer must already be coherent in
@@ -3089,7 +3016,7 @@ static int sf2000_storage_write_named_entry(
                                        g_storage_write_sector);
 }
 
-#endif /* SF2000_NUTTX_STORAGE_NATIVE && !SF2000_NUTTX_QEMU */
+#endif /* !SF2000_NUTTX_QEMU */
 
 /* Flush the card so it can be removed safely.  Every write in this driver
  * already goes through a write + read-back verify (persist_sector), so there
@@ -3104,7 +3031,7 @@ int sf2000_storage_sync(void)
 #ifndef SF2000_NUTTX_QEMU
   sf2000_storage_cache_reset();
 #endif
-#if defined(SF2000_NUTTX_STORAGE_NATIVE) && !defined(SF2000_NUTTX_QEMU)
+#if !defined(SF2000_NUTTX_QEMU)
   {
     const struct sf2000_fatfs *fs;
     static sf2000_u8 sync_scratch[SF2000_STORAGE_SECTOR]
@@ -3195,9 +3122,8 @@ int sf2000_storage_sync(void)
  * mismatch, and -5 when the volume has no free clusters. */
 int sf2000_storage_write_file(const char *path, const void *data, size_t size)
 {
-#if defined(SF2000_NUTTX_QEMU) || !defined(SF2000_NUTTX_STORAGE_NATIVE)
-  /* QEMU storage builds compile out the manual FAT parser, and the legacy
-   * backend has no proven byte-control write sequence; both fail closed. */
+#if defined(SF2000_NUTTX_QEMU)
+  /* QEMU storage builds compile out the manual FAT parser; fail closed. */
   (void)path;
   (void)data;
   (void)size;
@@ -3560,7 +3486,7 @@ int sf2000_storage_write_file(const char *path, const void *data, size_t size)
  * file occupies the name, and -3 when the parent directory is missing. */
 int sf2000_storage_mkdir(const char *path)
 {
-#if defined(SF2000_NUTTX_QEMU) || !defined(SF2000_NUTTX_STORAGE_NATIVE)
+#if defined(SF2000_NUTTX_QEMU)
   (void)path;
   return -1;
 #else
@@ -4326,22 +4252,12 @@ int sf2000_storage_list_directory(const char *path,
                              SF2000_RETAINED_KIND_BOOT,
                              g_storage_compare_match != 0u ? 1u : 0u);
 #endif
-#ifdef SF2000_NUTTX_STORAGE_NATIVE
         sf2000_retained_mark("nuttx-storage-backend",
                              SF2000_RETAINED_KIND_BOOT, 1u);
-#else
-        sf2000_retained_mark("nuttx-storage-backend",
-                             SF2000_RETAINED_KIND_BOOT, 0u);
-#endif
       }
 #endif
-#ifdef SF2000_NUTTX_STORAGE_NATIVE
     sf2000_retained_mark("nuttx-storage-backend",
                          SF2000_RETAINED_KIND_BOOT, 1u);
-#else
-    sf2000_retained_mark("nuttx-storage-backend",
-                         SF2000_RETAINED_KIND_BOOT, 0u);
-#endif
     sf2000_retained_mark("nuttx-explorer-directory",
                          SF2000_RETAINED_KIND_BOOT,
                          result == 0 ? (uint32_t)*count : 0u);
