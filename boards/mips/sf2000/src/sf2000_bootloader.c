@@ -3,12 +3,14 @@
 #include "sf2000_bootloader.h"
 
 #include <nuttx/arch.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <arch/chip/retained.h>
+#include "sf2000_build_id.h"
 
 #include "libretro_min.h"
 #include "sf2000_board.h"
@@ -53,6 +55,13 @@
 #define SF2000_BOOT_CONFIG_LEGACY_PATH "/media/mmcblk0/bios/boot.cfg"
 #define SF2000_BOOT_LOG_PATH "/media/mmcblk0/system/bootloader/bootlog.txt"
 #define SF2000_BOOT_LOG_SIZE 262144u
+/* Standard session log written by the bootloader itself at safe shutdown
+ * (the ROM loader only writes the recovery bootlog.txt on the NEXT boot,
+ * so a power-off without a reboot used to lose the whole session).  The
+ * file uses the loglinux/logunifrog key=value convention so it can be
+ * grepped by hand or by script for issues and timings. */
+#define SF2000_BOOT_LOG_STD_PATH "/media/mmcblk0/system/bootloader/logboot.txt"
+#define SF2000_BOOT_LOG_STD_MAX 131072u
 /* Layout mirrors the sf2000_linux_frontend browser menu: a panel header
  * strip with title/subtitle, rounded accent-highlighted list rows, a
  * right-edge scrollbar and a panel footer with button hints.  The 5x7
@@ -617,8 +626,153 @@ static int sf2000_boot_confirm(struct sf2000_nuttx_frontend *frontend,
  * always safe.
  */
 
+/* ------------------------------------------------------------------
+ * Standard session log.
+ *
+ * The ROM-phase loader writes the retained journal into bootlog.txt only
+ * on the NEXT boot, so a safe shutdown (which never reboots) used to lose
+ * the whole session.  The bootloader therefore writes its own standard
+ * key=value log (system/bootloader/logboot.txt) at power-off, covering the
+ * same ground as the loader's recovery dump but in the parseable
+ * loglinux/logunifrog style: one LOGBOOT-prefixed line per record with
+ * space-separated key=value fields, so a host script can grep for issues
+ * and timings.  The log is written BEFORE the final storage sync so the
+ * sync's FSINFO write + verify also covers the log's FAT updates.
+ */
+
+static size_t sf2000_boot_log_append(char *buffer, size_t capacity,
+                                     size_t offset, const char *format, ...)
+{
+  va_list arguments;
+  int written;
+
+  if (offset >= capacity)
+    return offset;
+  va_start(arguments, format);
+  written = vsnprintf(buffer + offset, capacity - offset, format, arguments);
+  va_end(arguments);
+  if (written <= 0)
+    return offset;
+  return offset + (size_t)written < capacity ?
+    offset + (size_t)written : capacity;
+}
+
+static int sf2000_boot_log_save(void)
+{
+  static char g_boot_log_data[SF2000_BOOT_LOG_STD_MAX]
+    __attribute__((aligned(16u)));
+  volatile struct sf2000_retained_log *log =
+    (volatile struct sf2000_retained_log *)SF2000_RETAINED_ADDR;
+  volatile uint32_t *raw =
+    (volatile uint32_t *)SF2000_RETAINED_RAW_ADDR;
+  uint32_t boot[12];
+  size_t offset = 0u;
+  size_t count;
+  size_t start;
+  size_t i;
+  int result;
+
+  offset = sf2000_boot_log_append(
+    g_boot_log_data, sizeof(g_boot_log_data), offset,
+    "LOGBOOT ts_ms=%u build=%s reason=poweroff\n",
+    sf2000_boot_elapsed_ms(), SF2000_BUILD_ID);
+
+  /* Durable boot-phase timing record (survives ring wraps). */
+  memcpy((void *)boot, (const void *)(raw + SF2000_RETAINED_BOOT_DIAG_SLOT),
+         sizeof(boot));
+  if (boot[0] == SF2000_RETAINED_BOOT_DIAG_MAGIC)
+    {
+      offset = sf2000_boot_log_append(
+        g_boot_log_data, sizeof(g_boot_log_data), offset,
+        "LOGBOOT diag seq=0x%x loader_entry_cp0=0x%x loader_handoff_cp0=0x%x "
+        "config_ms=%u menu_ms=%u mount_ms=%u tick0=%u list_ms=%u "
+        "draw_ms=%u flags=0x%x\n",
+        boot[1], boot[2], boot[3], boot[4], boot[5], boot[7], boot[8],
+        boot[9], boot[10], boot[6]);
+    }
+
+  /* Durable OS-image records (last failure + last attempt). */
+  for (i = 0u; i < 2u; i++)
+    {
+      uint32_t base = i == 0u ? SF2000_RETAINED_IMAGE_DIAG_LAST_FAILURE
+                              : SF2000_RETAINED_IMAGE_DIAG_LAST_ATTEMPT;
+      const char *label = i == 0u ? "last_failure" : "last_attempt";
+      uint32_t record[SF2000_RETAINED_IMAGE_DIAG_SLOT_WORDS];
+
+      memcpy((void *)record,
+             (const void *)(raw + base),
+             sizeof(record));
+      if (record[0] != SF2000_RETAINED_IMAGE_DIAG_MAGIC)
+        continue;
+      offset = sf2000_boot_log_append(
+        g_boot_log_data, sizeof(g_boot_log_data), offset,
+        "LOGBOOT image %s attempt=0x%x path_hash=0x%x mode=0x%x "
+        "phase=0x%x value=0x%x detail=0x%x file_size=0x%x prefix=0x%x "
+        "payload=0x%x destination=0x%x vendor_gp=0x%x\n",
+        label, record[1], record[2], record[3], record[4], record[5],
+        record[6], record[7], record[8], record[9], record[10], record[11]);
+    }
+
+  /* Durable OS-image classification record. */
+  {
+    uint32_t probe[12];
+
+    memcpy((void *)probe,
+           (const void *)(raw + SF2000_RETAINED_PROBE_DIAG_SLOT),
+           sizeof(probe));
+    if (probe[0] == SF2000_RETAINED_PROBE_DIAG_MAGIC)
+      {
+        offset = sf2000_boot_log_append(
+          g_boot_log_data, sizeof(g_boot_log_data), offset,
+          "LOGBOOT probe seq=0x%x path_hash=0x%x result=0x%x flags=0x%x\n",
+          probe[1], probe[2], probe[3], probe[4]);
+      }
+  }
+
+  /* The retained ring itself, oldest first, mirroring the loader dump. */
+  if (log->magic == SF2000_RETAINED_MAGIC &&
+      log->version == SF2000_RETAINED_VERSION &&
+      log->write_index <= SF2000_RETAINED_ENTRIES &&
+      log->wrapped <= 1u)
+    {
+      count = log->wrapped ? SF2000_RETAINED_ENTRIES : log->write_index;
+      start = log->wrapped ? log->write_index : 0u;
+      offset = sf2000_boot_log_append(
+        g_boot_log_data, sizeof(g_boot_log_data), offset,
+        "LOGBOOT ring seq=0x%x write=0x%x wrapped=%u count=%u\n",
+        log->seq, log->write_index, log->wrapped, (unsigned int)count);
+      for (i = 0u; i < count; i++)
+        {
+          volatile struct sf2000_retained_entry *entry =
+            &log->entries[(start + i) % SF2000_RETAINED_ENTRIES];
+          char name[SF2000_RETAINED_NAME_LEN];
+          size_t name_length = 0u;
+
+          if (entry->seq == 0u)
+            continue;
+          while (name_length + 1u < sizeof(name) &&
+                 entry->name[name_length] != '\0')
+            {
+              name[name_length] = entry->name[name_length];
+              name_length++;
+            }
+          name[name_length] = '\0';
+          offset = sf2000_boot_log_append(
+            g_boot_log_data, sizeof(g_boot_log_data), offset,
+            "LOGBOOT event seq=0x%x kind=0x%x value=0x%x name=%s\n",
+            entry->seq, entry->kind, entry->value, name);
+        }
+    }
+
+  result = sf2000_storage_write_file(SF2000_BOOT_LOG_STD_PATH,
+                                     g_boot_log_data, offset);
+  sf2000_retained_mark("bootloader-log-save", SF2000_RETAINED_KIND_BOOT,
+                       result == 0 ? 1u : 0u);
+  return result;
+}
+
 static void sf2000_boot_draw_poweroff(struct sf2000_nuttx_frontend *frontend,
-                                      int synced)
+                                      int synced, int log_saved)
 {
   /* Palette mirrors the sf2000_linux_frontend ui_config defaults. */
   uint16_t background = sf2000_frontend_rgb565(8u, 24u, 16u);
@@ -639,6 +793,16 @@ static void sf2000_boot_draw_poweroff(struct sf2000_nuttx_frontend *frontend,
     frontend, 13u, 86u,
     synced ? "remove the SD card now" : "remove the card yet",
     synced ? text : accent, background, 294u, 1u, 1u);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 122u,
+                                  log_saved ? "Session log written to"
+                                            : "Session log NOT written",
+                                  log_saved ? muted : accent, background,
+                                  294u);
+  sf2000_nuttx_frontend_draw_text(frontend, 13u, 134u,
+                                  log_saved ? "system/bootloader/logboot.txt"
+                                            : "- card write failed",
+                                  log_saved ? muted : accent, background,
+                                  294u);
   sf2000_nuttx_frontend_draw_text(frontend, 13u, 150u,
                                   "Power cycle the device to restart",
                                   muted, background, 294u);
@@ -648,11 +812,22 @@ static void sf2000_boot_draw_poweroff(struct sf2000_nuttx_frontend *frontend,
 static void sf2000_boot_poweroff(struct sf2000_nuttx_frontend *frontend,
                                  struct sf2000_input *input)
 {
-  int synced = sf2000_storage_sync();
+  int log_saved;
+  int synced;
+
+  /* A 128 KB session-log write plus the final FSINFO flush can take a
+   * second or two on a slow card, so pet the watchdog around each phase;
+   * the storage driver does not pet it and the park loop below only starts
+   * petting after this point. */
+  sf2000_watchdog_pet();
+  log_saved = sf2000_boot_log_save() == 0;
+  sf2000_watchdog_pet();
+  synced = sf2000_storage_sync();
+  sf2000_watchdog_pet();
 
   sf2000_retained_mark("bootloader-poweroff", SF2000_RETAINED_KIND_BOOT,
                        synced == 0 ? 1u : 0u);
-  sf2000_boot_draw_poweroff(frontend, synced == 0);
+  sf2000_boot_draw_poweroff(frontend, synced == 0, log_saved);
   for (;;)
     {
       sf2000_watchdog_pet();
