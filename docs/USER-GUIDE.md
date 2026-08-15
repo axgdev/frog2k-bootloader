@@ -73,10 +73,12 @@ with the d-pad LEFT/RIGHT. The final entry — `Power off (safe to remove
 card)` — flushes the SD card, shows a “safe to remove” screen, and leaves
 the card clean; power-cycle the device to restart.
 
-With `delay=0` the default boots the moment the menu would appear; hold
-any button while powering on to cancel the automatic boot and open the
-menu instead. A boot that fails or is not a recognized OS falls back to
-the menu rather than looping.
+With `delay=0` the default boots immediately, before the display/GE/audio
+are even brought up — power on and it goes straight to the configured
+system. Hold any button while powering on to cancel the automatic boot and
+open the menu instead. A boot that fails or is not a recognized OS falls
+back to the menu rather than looping, and a pending UniFrog auto-retry is
+always handled by the menu flow.
 
 ### Explorer (file browser)
 
@@ -133,8 +135,9 @@ linux.asd
 
 Each system line is a path relative to the card root; the first entry is the
 default that boots when the timeout expires. `delay=0` boots the default
-instantly (hold a button while powering on to cancel and open the menu),
-and `delay=-1` waits for input forever. The `explore`, `Menu delay:` and
+instantly — skipping the display/GE/audio bring-up entirely, so the system
+starts as fast as the card allows (hold a button while powering on to cancel
+and open the menu) — and `delay=-1` waits for input forever. The `explore`, `Menu delay:` and
 power-off menu entries are added automatically and must **not** be listed
 in the file. Changes made from the menus are saved here immediately (with
 the comment header regenerated). Older files using a bare-number first line
