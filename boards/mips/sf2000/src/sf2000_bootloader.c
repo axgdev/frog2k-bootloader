@@ -2125,7 +2125,7 @@ static int sf2000_boot_image_looks_like_os(const char *path, int is_asd)
  * ~10-19 s after Linux vs 43 ms on cold boots).  up_timer_initialize()
  * stores the tick count observed at NuttX start in the raw diag block;
  * subtract it so config_ms/menu_ms are true per-boot deltas. */
-static uint32_t sf2000_boot_elapsed_ms(void)
+uint32_t sf2000_boot_elapsed_ms(void)
 {
   uint32_t base = ((volatile uint32_t *)(uintptr_t)
                    SF2000_RETAINED_RAW_ADDR)
@@ -2985,7 +2985,13 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
   sf2000_retained_mark("bootloader-loader-handoff-cp0",
                        SF2000_RETAINED_KIND_BOOT, loader_handoff_cp0);
 
-  (void)sf2000_boot_ensure_system_dir();
+  {
+    uint32_t ensure_start = sf2000_boot_elapsed_ms();
+
+    (void)sf2000_boot_ensure_system_dir();
+    sf2000_retained_mark("nuttx-boot-ms-ensure", SF2000_RETAINED_KIND_BOOT,
+                         sf2000_boot_elapsed_ms() - ensure_start);
+  }
   have_config = sf2000_boot_config_load(&config_delay) == 0;
   config_ms = sf2000_boot_elapsed_ms();
   if (have_config)
@@ -3000,8 +3006,11 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
    * while the menu is showing, or after the power-off entry, must come up
    * clean under a host fsck. */
   {
+    uint32_t sync_start = sf2000_boot_elapsed_ms();
     int boot_sync = sf2000_storage_sync();
 
+    sf2000_retained_mark("nuttx-boot-ms-sync", SF2000_RETAINED_KIND_BOOT,
+                         sf2000_boot_elapsed_ms() - sync_start);
     /* On-device diagnostic: 1 means the flush (and any FAT dirty-flag
      * clear) succeeded; 0 means it failed, which would explain a card
      * that still looks dirty to a host fsck. */

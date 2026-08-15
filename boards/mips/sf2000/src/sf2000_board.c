@@ -432,8 +432,47 @@ static void sf2000_panel_prepare_gb300(void)
   sf2000_panel_command(0x29u);
 }
 
+/* Panel reset widths, matching the Linux screen driver exactly: the GB300
+ * (009306/009307) uses panel_reset() at 120/40/120 ms, while the SF2000
+ * family keeps the MuFrog 500/500/500 ms pulses.  The probe_id comes from
+ * the pre-reset ID read in sf2000_panel_prepare(): on a normal boot the ROM
+ * loader (or the previous OS) just initialized the panel, so its ID
+ * register answers and the short GB300 sequence is sufficient.  A panel
+ * that does not answer the probe may be mid-transaction from an unclean
+ * shutdown, in which case the widest proven recovery pulse is used - the
+ * probe is never trusted over the reset. */
+static void sf2000_panel_reset(uint32_t probe_id)
+{
+  if (probe_id == 0x009306u || probe_id == 0x009307u)
+    {
+      sf2000_retained_mark("nuttx-panel-reset-path",
+                           SF2000_RETAINED_KIND_BOOT, 2u);
+      sf2000_gpio_set(1u, 1);
+      up_mdelay(120);
+      sf2000_gpio_set(1u, 0);
+      up_mdelay(40);
+      sf2000_gpio_set(1u, 1);
+      up_mdelay(120);
+      return;
+    }
+
+  /* SF2000 family, or a probe that did not answer (mid-transaction panel):
+   * the proven MuFrog widths - a short pulse previously left that state
+   * active on some physical panels. */
+  sf2000_retained_mark("nuttx-panel-reset-path", SF2000_RETAINED_KIND_BOOT,
+                       (probe_id != 0u && probe_id != 0xffffu) ? 1u : 0u);
+  sf2000_gpio_set(1u, 1);
+  up_mdelay(500);
+  sf2000_gpio_set(1u, 0);
+  up_mdelay(500);
+  sf2000_gpio_set(1u, 1);
+  up_mdelay(500);
+}
+
 static void sf2000_panel_prepare(void)
 {
+  uint32_t probe_id;
+
   sf2000_panel_control_pinmux();
 
   /* L08 is the panel TE input.  Return it to GPIO input before the final
@@ -442,18 +481,28 @@ static void sf2000_panel_prepare(void)
   sf2000_gpio_input(8u);
   sf2000_panel_bus_idle();
 
-  /* Use the reset widths from the proven SF2000 Linux panel path.  The
-   * controller can retain an incomplete RGB/MCU transaction across a quick
-   * power cycle, and the short reset pulse previously left that state active
-   * on some physical panels. */
-  sf2000_gpio_set(1u, 1);
-  up_mdelay(500);
-  sf2000_gpio_set(1u, 0);
-  up_mdelay(500);
-  sf2000_gpio_set(1u, 1);
-  up_mdelay(500);
+  /* Probe the panel before resetting it (see sf2000_panel_reset).  The read
+   * is non-destructive and the panel is normally freshly initialized, so
+   * the probe itself is a handful of bus transactions; a wedged panel
+   * answers with garbage or 0xffff and still receives the full reset. */
+  probe_id = sf2000_panel_read_id();
+  sf2000_retained_mark("nuttx-panel-probe", SF2000_RETAINED_KIND_BOOT,
+                       probe_id);
+  sf2000_panel_reset(probe_id);
 
   sf2000_panel_id = sf2000_panel_read_id();
+  /* The post-reset read is authoritative.  A glitched probe could claim a
+   * GB300 ID and pick the short reset for a panel that needs the full
+   * recovery pulses; if the short reset did not actually produce a GB300,
+   * repeat the proven long reset before trusting the ID. */
+  if ((probe_id == 0x009306u || probe_id == 0x009307u) &&
+      sf2000_panel_id != 0x009306u && sf2000_panel_id != 0x009307u)
+    {
+      sf2000_retained_mark("nuttx-panel-reset-fallback",
+                           SF2000_RETAINED_KIND_BOOT, probe_id);
+      sf2000_panel_reset(0u);
+      sf2000_panel_id = sf2000_panel_read_id();
+    }
   sf2000_panel_gb300 = sf2000_panel_id == 0x009306u ||
                        sf2000_panel_id == 0x009307u;
   sf2000_panel_madctl = sf2000_panel_gb300 ? 0x28u : 0x70u;
@@ -1365,13 +1414,22 @@ void sf2000_boardinitialize(void)
   sf2000_backlight_disable();
   sf2000_retained_mark("nuttx-backlight-held",
                        SF2000_RETAINED_KIND_BOOT, 0u);
-  sf2000_panel_prepare();
+  {
+    uint32_t panel_start_ms = sf2000_boot_elapsed_ms();
+
+    sf2000_panel_prepare();
+    sf2000_retained_mark("nuttx-boot-ms-panel", SF2000_RETAINED_KIND_BOOT,
+                         sf2000_boot_elapsed_ms() - panel_start_ms);
+  }
   sf2000_retained_mark("nuttx-device-variant", SF2000_RETAINED_KIND_BOOT,
                        (g_input.gb300 ? 2u : 1u) << 16 |
                        (sf2000_panel_gb300 ? 2u : 1u));
 
-  if (sf2000_nuttx_frontend_init(&g_frontend, framebuffer,
-                                 sf2000_present, NULL) == 0)
+  {
+    uint32_t display_start_ms = sf2000_boot_elapsed_ms();
+
+    if (sf2000_nuttx_frontend_init(&g_frontend, framebuffer,
+                                   sf2000_present, NULL) == 0)
     {
       /* Do not spend startup time painting a temporary CPU-rendered frame.
        * The bootloader-owned scanout is used only for the hidden MCU GRAM
@@ -1454,7 +1512,10 @@ void sf2000_boardinitialize(void)
                            SF2000_REG32(SF2000_PINMUX_L_BASE + 0x08u));
     }
 
+  sf2000_retained_mark("nuttx-boot-ms-display", SF2000_RETAINED_KIND_BOOT,
+                       sf2000_boot_elapsed_ms() - display_start_ms);
   sf2000_retained_mark("nuttx-board-done", SF2000_RETAINED_KIND_BOOT, 1u);
+  }
 }
 
 int sf2000_nuttx_demo(int argc, char **argv)
