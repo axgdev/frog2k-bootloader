@@ -1,4 +1,6 @@
 /.deps/
+# Machine-local overrides (toolchain prefix, QEMU paths for smoke targets).
+/local.mk
 /build/*
 !/build/sdcard/
 /build/sdcard/*

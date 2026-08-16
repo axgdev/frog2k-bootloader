@@ -2,18 +2,38 @@
 
 PROJECT_DIR := $(CURDIR)
 NUTTX_DIR := $(PROJECT_DIR)/.deps/nuttx
+APPS_DIR := $(PROJECT_DIR)/.deps/apps
 DEFCONFIG := $(PROJECT_DIR)/boards/mips/sf2000/configs/demo/defconfig
 NUTTX_CONFIG := $(NUTTX_DIR)/.config
 BOARD_MAKEDEFS := $(PROJECT_DIR)/boards/mips/sf2000/configs/demo/../../scripts/Make.defs
 NUTTX_MAKEDEFS := $(NUTTX_DIR)/Make.defs
-TOOLCHAIN := /root/toolchain/mipsel-mti-elf/bin/mipsel-mti-elf-
+# Optional machine-local overrides (toolchain prefix, QEMU paths used by the
+# smoke targets).  Create a local.mk in this directory; it is git-ignored and
+# never committed, so the repository stays portable.
+-include $(PROJECT_DIR)/local.mk
+# MIPS toolchain resolution.  The prefix must end in '-' and is chosen in
+# this order:
+#   1. TOOLCHAIN_PREFIX=... on the command line or in local.mk
+#   2. `make toolchain` unpacks the frog-toolchain into .deps/toolchain
+#   3. mipsel-mti-elf-gcc found on PATH
+TOOLCHAIN_LOCAL := $(PROJECT_DIR)/.deps/toolchain/mipsel-mti-elf/bin/mipsel-mti-elf-
+TOOLCHAIN_PREFIX ?= $(strip $(if $(wildcard $(TOOLCHAIN_LOCAL)gcc),\
+	$(TOOLCHAIN_LOCAL),$(shell command -v mipsel-mti-elf-gcc 2>/dev/null \
+	| sed 's/gcc$$//')))
+TOOLCHAIN := $(TOOLCHAIN_PREFIX)
+# The toolchain is only needed by the compile/link rules, not by `make deps`
+# or `make toolchain`.  CHECK_TOOLCHAIN is prepended to those recipes so a
+# missing compiler fails with a helpful message instead of silently falling
+# back to the host `gcc`.
+CHECK_TOOLCHAIN = @if test -z "$(TOOLCHAIN_PREFIX)"; then \
+	echo 'error: no MIPS toolchain found' >&2; \
+	echo '  set TOOLCHAIN_PREFIX=... (e.g. /opt/toolchains/mipsel-mti-elf/bin/mipsel-mti-elf-)' >&2; \
+	echo '  or run `make toolchain` to fetch the frog-toolchain,' >&2; \
+	echo '  or put mipsel-mti-elf-gcc on PATH' >&2; exit 2; \
+	fi
 CCACHE ?= $(shell command -v ccache 2>/dev/null)
 MIPSCC_RAW := $(TOOLCHAIN)gcc
 MIPSCC := $(if $(CCACHE),$(CCACHE) ,)$(MIPSCC_RAW)
-MIPSLIBGCC := $(shell $(MIPSCC) -march=mips32 -mabi=32 -msoft-float \
-	-print-libgcc-file-name)
-MIPSLIBM := $(shell $(MIPSCC) -march=mips32 -mabi=32 -msoft-float \
-	-print-file-name=libm.a)
 MIPSLD := $(TOOLCHAIN)ld
 OBJCOPY := $(TOOLCHAIN)objcopy
 READELF := $(TOOLCHAIN)readelf
@@ -66,9 +86,10 @@ LOADER_BIN := $(BUILD_DIR)/nuttx-loader.bin
 # The variables below are needed only by the qemu-* smoke targets (not by
 # make asd / make check / make elf-audit).  QEMU, the stock firmware blob,
 # the SD-image helper, and the OS payloads all live outside this repository;
-# override them to point at your own checkouts when running the smokes.
-QEMU_BIN ?= /tmp/sf2000-qemu/qemu-10.2.2/build/qemu-system-mipsel
-QEMU_FIRMWARE ?= /root/sf2000_qemu/firmware/SF2000_XMC_XM25QH40B_4mbit_bugfix.bin
+# override them on the command line or in a git-ignored local.mk when
+# running the smokes.  Leave unset to skip the qemu targets.
+QEMU_BIN ?=
+QEMU_FIRMWARE ?=
 QEMU_LOG := $(BUILD_DIR)/qemu/nuttx-smoke.log
 QEMU_CONSOLE := $(BUILD_DIR)/qemu/nuttx-smoke.console
 QEMU_LOADER_ENTRY := $(BUILD_DIR)/qemu/nuttx-loader-entry.o
@@ -97,20 +118,20 @@ QEMU_STOCK_SDIO_TERMINAL_STATUS ?= e8
 QEMU_STOCK_SDIO_TERMINAL_IRQ ?= 6c
 QEMU_STOCK_SDIO_CMD8_LEGACY ?= 0
 QEMU_STOCK_SDIO_CMD8_MALFORMED ?= 0
-QEMU_MKSD ?= /root/sf2000_qemu/build/mksf2000sd
-LINUX_ASD ?= /root/sf2000_linux/build/sdcard/firmware/linux.asd
-LINUX_BIN ?= /root/sf2000_linux/build/sdcard/firmware/unifrog.bin
-STOCK_ASD ?= /root/host-frogdev/universal/orig_firmware/bisrv_08_03.asd
-UNIFROG_ASD ?= /root/UniFrog/bisrv.asd
-UNIFROG_BIN ?= /root/UniFrog/output/unifrog.bin
+QEMU_MKSD ?=
+LINUX_ASD ?=
+LINUX_BIN ?=
+STOCK_ASD ?=
+UNIFROG_ASD ?=
+UNIFROG_BIN ?=
 QEMU_UNIFROG_ASD_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-unifrog-asd.sd.img
 QEMU_UNIFROG_BIN_SD_IMAGE := $(BUILD_DIR)/qemu/nuttx-unifrog-bin.sd.img
 QEMU_UNIFROG_ASD_PARTITION := $(QEMU_UNIFROG_ASD_SD_IMAGE)@@1048576
 QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 
 .PHONY: all config kernel raw loader asd sdcard-log \
-	sdcard-boot-config check elf-audit \
-	qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
+	sdcard-boot-config check elf-audit deps toolchain \
+	qemu-env-check qemu-smoke qemu-family-smoke qemu-family-input-smoke qemu-loader-smoke \
 	qemu-stock-chain-smoke qemu-stock-chain-smoke-fat16 \
 	qemu-stock-chain-stale-dma-smoke \
 	qemu-stock-chain-fresh-fat-smoke \
@@ -126,7 +147,79 @@ QEMU_UNIFROG_BIN_PARTITION := $(QEMU_UNIFROG_BIN_SD_IMAGE)@@1048576
 
 all: asd sdcard-log sdcard-boot-config
 
-config: $(NUTTX_CONFIG) $(NUTTX_MAKEDEFS)
+# ---- dependency checkout (NuttX + apps) ----
+#
+# NuttX is pinned to the latest release tag and fetched as a shallow,
+# partial (blobless) clone with a sparse checkout that keeps only the MIPS
+# architecture sources plus the build machinery every architecture needs
+# (each arch keeps its Kconfig, the heavy src/ and include/ trees of the
+# other architectures are dropped).  apps is the same release tag, sparse
+# down to the platform support the build actually links.
+NUTTX_REPO ?= https://github.com/apache/nuttx.git
+NUTTX_REF ?= nuttx-13.0.0
+APPS_REPO ?= https://github.com/apache/nuttx-apps.git
+APPS_REF ?= nuttx-13.0.0
+NUTTX_ARCH_EXCLUDE := arm arm64 avr ceva hc misoc or1k renesas risc-v sim sparc \
+	tricore x86 x86_64 xtensa z16 z80
+NUTTX_SPARSE_ARCH := $(foreach a,$(NUTTX_ARCH_EXCLUDE),\
+	'!/arch/$(a)/src' '!/arch/$(a)/include')
+NUTTX_SPARSE := '/*' $(NUTTX_SPARSE_ARCH) '!/Documentation' '!/cmake' \
+	'!/staging' '!/boards' '/boards/Kconfig' '/boards/dummy/dummy_kconfig' \
+	'/boards/Makefile' '/boards/dummy.c' '/boards/Board.mk'
+APPS_SPARSE_EXCLUDE := examples graphics testing system games netutils \
+	interpreters industry crypto wireless lte audioutils benchmarks boot \
+	builtin canutils cmake database fsutils inertial logging math \
+	mlearning nshlib sdr tee videoutils
+APPS_SPARSE := '/*' $(foreach a,$(APPS_SPARSE_EXCLUDE),'!/$(a)')
+
+# The sparse layout is enforced even for an existing checkout that is
+# already at the pinned tag (e.g. a full clone someone made by hand):
+# sparse-checkout set is idempotent and prunes the other architectures.
+deps:
+	@mkdir -p $(dir $(NUTTX_DIR))
+	@if test -d $(NUTTX_DIR)/.git && \
+	   test "$$(git -C $(NUTTX_DIR) describe --tags --exact-match 2>/dev/null)" = '$(NUTTX_REF)'; then \
+		echo "nuttx already checked out at $(NUTTX_REF)"; \
+		git -C $(NUTTX_DIR) sparse-checkout set --no-cone $(NUTTX_SPARSE); \
+	else \
+		rm -rf $(NUTTX_DIR); \
+		git clone --depth 1 --branch $(NUTTX_REF) --filter=blob:none --sparse \
+			$(NUTTX_REPO) $(NUTTX_DIR) && \
+		git -C $(NUTTX_DIR) sparse-checkout set --no-cone $(NUTTX_SPARSE); \
+	fi
+	@mkdir -p $(dir $(APPS_DIR))
+	@if test -d $(APPS_DIR)/.git && \
+	   test "$$(git -C $(APPS_DIR) describe --tags --exact-match 2>/dev/null)" = '$(APPS_REF)'; then \
+		echo "apps already checked out at $(APPS_REF)"; \
+		git -C $(APPS_DIR) sparse-checkout set --no-cone $(APPS_SPARSE); \
+	else \
+		rm -rf $(APPS_DIR); \
+		git clone --depth 1 --branch $(APPS_REF) --filter=blob:none --sparse \
+			$(APPS_REPO) $(APPS_DIR) && \
+		git -C $(APPS_DIR) sparse-checkout set --no-cone $(APPS_SPARSE); \
+	fi
+
+# ---- toolchain fetch ----
+#
+# Downloads the frog-toolchain release for the current host architecture
+# (arm64 or x86_64, statically linked so no host libc is needed) and unpacks
+# it under .deps/toolchain.  The build auto-detects this location; you can
+# also override TOOLCHAIN_PREFIX to reuse an existing compiler.
+TOOLCHAIN_RELEASE := toolchain-nuttx-static-$(if $(filter aarch64 arm64,$(shell uname -m)),arm64,x86_64)-gcc15.2.0-binutils2.45-nolibc
+TOOLCHAIN_URL := https://github.com/axgdev/frog-toolchain/releases/download/v1.2.0/$(TOOLCHAIN_RELEASE).tar.xz
+
+$(TOOLCHAIN_LOCAL)gcc:
+	@mkdir -p $(PROJECT_DIR)/.deps/toolchain
+	@echo "Fetching $(TOOLCHAIN_URL)"
+	curl -fSL -o $(PROJECT_DIR)/.deps/frog-toolchain.tar.xz $(TOOLCHAIN_URL)
+	tar -xJf $(PROJECT_DIR)/.deps/frog-toolchain.tar.xz \
+		-C $(PROJECT_DIR)/.deps/toolchain
+	rm -f $(PROJECT_DIR)/.deps/frog-toolchain.tar.xz
+	@test -x $@
+
+toolchain: $(TOOLCHAIN_LOCAL)gcc
+
+config: deps $(NUTTX_CONFIG) $(NUTTX_MAKEDEFS)
 
 $(NUTTX_CONFIG): $(DEFCONFIG)
 	@mkdir -p $(NUTTX_DIR)
@@ -145,13 +238,22 @@ $(BUILD_ID_FILE): FORCE
 	fi
 
 kernel: config $(BUILD_ID_FILE)
+	$(CHECK_TOOLCHAIN)
 	@mkdir -p $(BUILD_DIR)
+	# Only clean when switching between the physical and qemu build
+	# profiles.  A fresh checkout has no objects (and no arch/.../chip
+	# symlink yet), so it must not run NuttX's clean target.
+	@if test -r $(NUTTX_PROFILE_FILE) && \
+		test "$$(cat $(NUTTX_PROFILE_FILE))" != '$(NUTTX_PHYSICAL_PROFILE)' && \
+		test -e $(NUTTX_DIR)/arch/mips/src/chip; then \
+		$(MAKE) -C $(NUTTX_DIR) clean; \
+	fi
 	@if ! test -r $(NUTTX_PROFILE_FILE) || \
 		test "$$(cat $(NUTTX_PROFILE_FILE))" != '$(NUTTX_PHYSICAL_PROFILE)'; then \
-		$(MAKE) -C $(NUTTX_DIR) clean; \
 		printf '%s\n' '$(NUTTX_PHYSICAL_PROFILE)' >$(NUTTX_PROFILE_FILE); \
 	fi
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
+		CROSSDEV=$(TOOLCHAIN) \
 		$(NUTTX_BUILD_ARGS) \
 		$(NUTTX_CCACHE_ARG) \
 		LIBRETRO_CORE_ARCHIVE= \
@@ -169,10 +271,12 @@ $(ASDPACK): tools/asdpack.c
 	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(LOADER_ENTRY): boot/nuttx-loader-entry.S
+	$(CHECK_TOOLCHAIN)
 	@mkdir -p $(BUILD_DIR)
 	$(MIPSCC) $(LOADER_CFLAGS) -c $< -o $@
 
 $(LOADER_OBJECT): boot/nuttx-loader.c $(BUILD_ID_FILE)
+	$(CHECK_TOOLCHAIN)
 	@mkdir -p $(BUILD_DIR)
 	$(MIPSCC) $(LOADER_CFLAGS) -std=c11 -c $< -o $@
 
@@ -186,6 +290,7 @@ $(LOADER_BLOBS): $(RAW_IMAGE)
 	} > $@
 
 $(LOADER_BLOBS_OBJECT): $(LOADER_BLOBS)
+	$(CHECK_TOOLCHAIN)
 	$(MIPSCC) $(LOADER_CFLAGS) -c $< -o $@
 
 $(LOADER_ELF): $(LOADER_ENTRY) $(LOADER_OBJECT) $(LOADER_BLOBS_OBJECT) boot/nuttx-loader.ld
@@ -198,10 +303,12 @@ $(LOADER_BIN): $(LOADER_ELF)
 loader: $(LOADER_BIN)
 
 $(QEMU_LOADER_ENTRY): boot/nuttx-loader-entry.S
+	$(CHECK_TOOLCHAIN)
 	@mkdir -p $(dir $@)
 	$(MIPSCC) $(LOADER_CFLAGS) -c $< -o $@
 
 $(QEMU_LOADER_OBJECT): boot/nuttx-loader.c $(BUILD_ID_FILE)
+	$(CHECK_TOOLCHAIN)
 	@mkdir -p $(dir $@)
 	$(MIPSCC) $(LOADER_CFLAGS) -std=c11 \
 		-DNUTTX_LOADER_SKIP_STORAGE -Wno-unused-function -c $< -o $@
@@ -216,6 +323,7 @@ $(QEMU_LOADER_BLOBS): $(QEMU_RAW_IMAGE)
 	} > $@
 
 $(QEMU_LOADER_BLOBS_OBJECT): $(QEMU_LOADER_BLOBS)
+	$(CHECK_TOOLCHAIN)
 	$(MIPSCC) $(LOADER_CFLAGS) -c $< -o $@
 
 $(QEMU_LOADER_ELF): $(QEMU_LOADER_ENTRY) $(QEMU_LOADER_OBJECT) \
@@ -238,12 +346,20 @@ asd: loader $(ASDPACK)
 
 $(QEMU_RAW_IMAGE): config $(BUILD_ID_FILE)
 	@mkdir -p $(BUILD_DIR)
+	# Only clean when switching between the physical and qemu build
+	# profiles; a fresh checkout must not run NuttX's clean target before
+	# the arch/.../chip symlink exists (chip/Make.defs would be missing).
+	@if test -r $(NUTTX_PROFILE_FILE) && \
+		test "$$(cat $(NUTTX_PROFILE_FILE))" != '$(NUTTX_QEMU_PROFILE)' && \
+		test -e $(NUTTX_DIR)/arch/mips/src/chip; then \
+		$(MAKE) -C $(NUTTX_DIR) clean; \
+	fi
 	@if ! test -r $(NUTTX_PROFILE_FILE) || \
 		test "$$(cat $(NUTTX_PROFILE_FILE))" != '$(NUTTX_QEMU_PROFILE)'; then \
-		$(MAKE) -C $(NUTTX_DIR) clean; \
 		printf '%s\n' '$(NUTTX_QEMU_PROFILE)' >$(NUTTX_PROFILE_FILE); \
 	fi
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
+		CROSSDEV=$(TOOLCHAIN) \
 		$(NUTTX_BUILD_ARGS) \
 		$(NUTTX_CCACHE_ARG) \
 		LIBRETRO_CORE_ARCHIVE= SF2000_NUTTX_QEMU=1 \
@@ -273,6 +389,7 @@ check: asd sdcard-log sdcard-boot-config
 	@test "$$(wc -l <$(SDCARD_BOOT_CONFIG))" -ge 1
 	$(MAKE) -C $(FRONTEND_DIR) -j$(JOBS) check
 	$(MAKE) -C $(NUTTX_DIR) FRONTEND_DIR=$(FRONTEND_DIR) \
+		CROSSDEV=$(TOOLCHAIN) \
 		$(NUTTX_BUILD_ARGS) \
 		LIBRETRO_CORE_ARCHIVE= \
 		SF2000_NUTTX_STORAGE_TEST=$(SF2000_NUTTX_STORAGE_TEST) \
@@ -291,7 +408,19 @@ elf-audit: kernel $(LOADER_ELF)
 	@test "$(shell $(READELF) -h $(LOADER_ELF) | sed -n 's/^  Flags:.*mips32$$/mips32/p')" = "mips32"
 	@test "$(shell $(OBJDUMP) -d -j .text $(LOADER_ELF) | grep -Ec '\\b(ext|ins|rotr|seb|seh|wsbh|synci|rdhwr|ehb)\\b')" = "0"
 
-qemu-smoke: $(QEMU_DIRECT_ASD) sdcard-log
+qemu-env-check:
+	@test -n "$(QEMU_BIN)" || { \
+		echo "error: qemu-* targets need QEMU_BIN (set it in local.mk," >&2; \
+		echo "       see the variable block at the top of the Makefile)" >&2; \
+		exit 2; \
+	}
+	@test -n "$(QEMU_FIRMWARE)" || { \
+		echo "error: qemu-* targets need QEMU_FIRMWARE (set it in local.mk," >&2; \
+		echo "       see the variable block at the top of the Makefile)" >&2; \
+		exit 2; \
+	}
+
+qemu-smoke: $(QEMU_DIRECT_ASD) sdcard-log qemu-env-check
 	@mkdir -p $(BUILD_DIR)/qemu
 	SF2000_TRACE_GMA=1 timeout 10s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
 		-kernel $(QEMU_DIRECT_ASD) -display none -serial none -monitor none \
@@ -335,7 +464,7 @@ qemu-smoke: $(QEMU_DIRECT_ASD) sdcard-log
 	! grep -Eq 'panel TE pad is not GPIO input|RGB pad mux incomplete|VOU raster disconnected|GMA scanout while panel|panel TE/RAMWR rearm continued after conditioning|RGB handoff missing post-prime panel reset|VOU RGB latch before ordered final timing sequence' $(QEMU_LOG)
 	! grep -Eq 'audio DMA format selftest failed|audio guest DMA active.*configured=0|unexpected|assert|SF2000: exception' $(QEMU_LOG) $(QEMU_CONSOLE)
 
-qemu-family-smoke: $(QEMU_DIRECT_ASD)
+qemu-family-smoke: $(QEMU_DIRECT_ASD) qemu-env-check
 	@mkdir -p $(BUILD_DIR)/qemu
 	@set -e; \
 	for contract in \
@@ -367,7 +496,7 @@ qemu-family-smoke: $(QEMU_DIRECT_ASD)
 		! grep -Eq 'audio guest DMA active.*configured=0|panel entered RGB mode before|invalid|unexpected|assert|SF2000: exception' $$log $$console; \
 	done
 
-qemu-family-input-smoke: $(QEMU_DIRECT_ASD)
+qemu-family-input-smoke: $(QEMU_DIRECT_ASD) qemu-env-check
 	@mkdir -p $(BUILD_DIR)/qemu
 	@set -e; \
 	for profile in sf2000 gb300; do \
@@ -383,7 +512,7 @@ qemu-family-input-smoke: $(QEMU_DIRECT_ASD)
 		! grep -Eq 'unexpected|assert|SF2000: exception' $$log $$console; \
 	done
 
-qemu-loader-smoke: $(QEMU_LOADER_ASD)
+qemu-loader-smoke: $(QEMU_LOADER_ASD) qemu-env-check
 	@mkdir -p $(BUILD_DIR)/qemu
 	SF2000_TRACE_GMA=1 timeout 10s $(QEMU_BIN) -M sf2000 -bios $(QEMU_FIRMWARE) \
 		-kernel $(QEMU_LOADER_ASD) -display none -serial none -monitor none \
@@ -397,7 +526,7 @@ qemu-loader-smoke: $(QEMU_LOADER_ASD)
 	awk '/name=nuttx-gma-live/ { live=1 } live && /gma-doorbell/ { bad=1 } END { exit bad }' $(QEMU_LOADER_LOG)
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' $(QEMU_LOADER_LOG)
 
-qemu-stock-chain-smoke: FORCE
+qemu-stock-chain-smoke: qemu-env-check FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
 	$(MAKE) SF2000_NUTTX_STORAGE_TEST=1 asd
@@ -509,7 +638,7 @@ qemu-stock-chain-smoke: FORCE
 	! grep -Eq 'VOU RGB latch before ordered final timing sequence|unexpected|assert|SF2000: exception' \
 		$(QEMU_STOCK_CHAIN_LOG) $(QEMU_STOCK_CHAIN_CONSOLE)
 
-qemu-stock-chain-legacy-smoke: FORCE
+qemu-stock-chain-legacy-smoke: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_CMD8_LEGACY=1
 	# The retained journal is intentionally wrapped by the directory stress
 	# pass.  QEMU's controller trace is not wrapped and is the durable
@@ -518,7 +647,7 @@ qemu-stock-chain-legacy-smoke: FORCE
 	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
-qemu-stock-chain-malformed-cmd8-smoke: FORCE
+qemu-stock-chain-malformed-cmd8-smoke: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_CMD8_MALFORMED=1 \
 		QEMU_STOCK_SDIO_TERMINAL_STATUS=e6 \
 		QEMU_STOCK_SDIO_TERMINAL_IRQ=44
@@ -530,7 +659,7 @@ qemu-stock-chain-malformed-cmd8-smoke: FORCE
 	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
-qemu-stock-chain-no-r3-done-smoke: FORCE
+qemu-stock-chain-no-r3-done-smoke: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_SDIO_NO_R3_DONE=1 \
 		QEMU_STOCK_SDIO_CMD8_MALFORMED=1
 	# Physical HC15xx never asserts the DONE bit for R3 (ACMD41) responses;
@@ -543,20 +672,20 @@ qemu-stock-chain-no-r3-done-smoke: FORCE
 	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
-qemu-stock-chain-smoke-fat16: FORCE
+qemu-stock-chain-smoke-fat16: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke \
 		QEMU_STOCK_FS=fat16 \
 		QEMU_STOCK_STALL_LBA=2209 \
 		QEMU_STOCK_STALL_LBA_HEX=0x8a1
 
-qemu-stock-chain-stale-dma-smoke: FORCE
+qemu-stock-chain-stale-dma-smoke: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke QEMU_STOCK_STALE_LBA=0
 	grep -q 'sdio injected successful stale DMA lba=0' \
 		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'value=0x00000007 name=nuttx-explorer-directory' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
-qemu-stock-chain-fresh-fat-smoke: FORCE
+qemu-stock-chain-fresh-fat-smoke: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke \
 		QEMU_STOCK_CORRUPT_FAT_PRIMARY=0x821 \
 		QEMU_STOCK_CORRUPT_FAT_ALTERNATE=0x1121
@@ -566,12 +695,12 @@ qemu-stock-chain-fresh-fat-smoke: FORCE
 		$(QEMU_STOCK_CHAIN_LOG)
 	grep -q 'name=nuttx-storage-manual-ok' $(QEMU_STOCK_CHAIN_LOG)
 
-qemu-stock-chain-compare-smoke: FORCE
+qemu-stock-chain-compare-smoke: qemu-env-check FORCE
 	$(MAKE) qemu-stock-chain-smoke SF2000_NUTTX_STORAGE_COMPARE=1
 	grep -q 'value=0x00000001 name=nuttx-storage-compare' \
 		$(QEMU_STOCK_CHAIN_LOG)
 
-qemu-boot-config-smoke: FORCE
+qemu-boot-config-smoke: qemu-env-check FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
 	$(MAKE) SF2000_NUTTX_STORAGE_TEST=1 asd
@@ -638,7 +767,7 @@ qemu-boot-config-smoke: FORCE
 # boots the default image immediately without any countdown, and 1..3600
 # counts down.  The first boot proves -1 never auto-boots and a button
 # press opens the menu; the second proves 0 boots instantly.
-qemu-boot-delay-smoke: FORCE
+qemu-boot-delay-smoke: qemu-env-check FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
 	$(MAKE) asd
@@ -701,7 +830,7 @@ qemu-boot-delay-smoke: FORCE
 # "bootloader" entry it had just created) and save boot.cfg from the
 # explorer.  The final image is validated with a real host fsck, which is
 # what caught the on-card corruption that the bootloader's own view missed.
-qemu-mkdir-write-smoke: FORCE
+qemu-mkdir-write-smoke: qemu-env-check FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
 	@for tool in mformat mcopy mmd; do \
@@ -816,7 +945,7 @@ qemu-mkdir-write-smoke: FORCE
 		$(BUILD_DIR)/qemu/mkdir-write-boot1.log \
 		$(BUILD_DIR)/qemu/mkdir-write-boot2.log
 
-qemu-unifrog-handoff-smoke: FORCE
+qemu-unifrog-handoff-smoke: qemu-env-check FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
 	@test -r "$(UNIFROG_ASD)" || \
@@ -831,7 +960,7 @@ qemu-unifrog-handoff-smoke: FORCE
 	+$(MAKE) -j2 qemu-unifrog-asd-handoff-smoke \
 		qemu-unifrog-bin-handoff-smoke
 
-qemu-unifrog-asd-handoff-smoke:
+qemu-unifrog-asd-handoff-smoke: qemu-env-check
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_UNIFROG_ASD_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_UNIFROG_ASD_PARTITION)' \
 		testdata/qemu-unifrog-asd-boot.cfg ::bios/boot.cfg
@@ -910,7 +1039,7 @@ qemu-unifrog-asd-handoff-smoke:
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-asd.console
 
-qemu-unifrog-bin-handoff-smoke:
+qemu-unifrog-bin-handoff-smoke: qemu-env-check
 	$(QEMU_MKSD) $(ASD_IMAGE) $(QEMU_UNIFROG_BIN_SD_IMAGE) fat32
 	mcopy -i '$(QEMU_UNIFROG_BIN_PARTITION)' \
 		testdata/qemu-unifrog-bin-boot.cfg ::bios/boot.cfg
@@ -991,7 +1120,7 @@ qemu-unifrog-bin-handoff-smoke:
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.log \
 		$(BUILD_DIR)/qemu/nuttx-unifrog-bin.console
 
-qemu-linux-handoff-smoke: FORCE
+qemu-linux-handoff-smoke: qemu-env-check FORCE
 	@test -x "$(QEMU_MKSD)" || \
 		{ echo "missing QEMU SD image helper: $(QEMU_MKSD)" >&2; exit 2; }
 	@test -r "$(LINUX_ASD)" || \

@@ -3,7 +3,10 @@
 include $(TOPDIR)/.config
 include $(TOPDIR)/tools/Config.mk
 
-CROSSDEV ?= /root/toolchain/mipsel-mti-elf/bin/mipsel-mti-elf-
+# The top-level Makefile passes CROSSDEV=$(TOOLCHAIN) (configurable via
+# TOOLCHAIN_PREFIX, `make toolchain`, or PATH); this ?= is only a fallback
+# for building NuttX directly.  No absolute paths: the build is portable.
+CROSSDEV ?= $(TOOLCHAIN)
 include $(TOPDIR)/arch/mips/src/mips32/Toolchain.defs
 
 # The stock toolchain's m4k preset selects MIPS32r2.  The SF2000 silicon is

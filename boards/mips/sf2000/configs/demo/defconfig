@@ -3,13 +3,15 @@
 CONFIG_ARCH="mips"
 CONFIG_ARCH_BOARD="sf2000"
 CONFIG_ARCH_BOARD_CUSTOM=y
-CONFIG_ARCH_BOARD_CUSTOM_DIR="/root/sf2000_bootloader/boards/mips/sf2000"
-CONFIG_ARCH_BOARD_CUSTOM_DIR_RELPATH=n
+# RELPATH=y makes the custom dirs resolve relative to the NuttX checkout
+# (.deps/nuttx), so the same defconfig builds from any clone location.
+CONFIG_ARCH_BOARD_CUSTOM_DIR="../../boards/mips/sf2000"
+CONFIG_ARCH_BOARD_CUSTOM_DIR_RELPATH=y
 CONFIG_ARCH_CHIP="sf2000"
 CONFIG_ARCH_CHIP_CUSTOM=y
 CONFIG_ARCH_CHIP_MIPS_CUSTOM=y
-CONFIG_ARCH_CHIP_CUSTOM_DIR="/root/sf2000_bootloader/arch/mips/src/sf2000"
-CONFIG_ARCH_CHIP_CUSTOM_DIR_RELPATH=n
+CONFIG_ARCH_CHIP_CUSTOM_DIR="../../arch/mips/src/sf2000"
+CONFIG_ARCH_CHIP_CUSTOM_DIR_RELPATH=y
 CONFIG_ARCH_MIPS=y
 CONFIG_ARCH_MIPS32=y
 CONFIG_ARCH_MIPS_M4K=y
@@ -111,6 +113,11 @@ CONFIG_16550_REGINCR=1
 CONFIG_16550_REGWIDTH=8
 CONFIG_16550_ADDRWIDTH=32
 CONFIG_16550_SUPRESS_CONFIG=y
+
+# No math library: the bootloader links no math functions and the nolibc
+# frog-toolchain ships no libm headers, so NuttX's own libm would otherwise
+# fail to compile lib_strtold.c (missing <math.h>).
+CONFIG_LIBM_NONE=y
 
 CONFIG_APPS_DIR="../apps"
 CONFIG_HOST_LINUX=y

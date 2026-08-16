@@ -6,19 +6,35 @@ starts a long-filename VFAT explorer and can hand off a selected `.asd` or
 bootloader. The supported image families include the stock firmware,
 `sf2000_linux`, and `sf2000_nuttx`.
 
-The project has its own ignored `.deps/nuttx` and `.deps/apps` checkouts. It
-does not share generated NuttX board links with the Linux or explorer
-projects. Drawing code is shared from `sf2000_nuttx_frontend`.
+The project is self-contained: it fetches its own pinned NuttX + apps
+checkouts into `.deps/` (shallow, sparse clones at the `nuttx-13.0.0`
+tag — only the MIPS architecture is checked out) and only needs a MIPS
+cross toolchain and the usual Unix utilities to build.  Drawing code is
+shared from the vendored `frontend/` tree inside this repository.
 
 ## Build
 
-Build with the supplied MIPS32r1 toolchain:
+A MIPS32 cross compiler is required.  Three ways to provide one (first
+match wins):
+
+1. Run `make toolchain` — downloads the statically-linked frog-toolchain
+   (GCC 15.2.0, no libc) for arm64 or x86_64 hosts and unpacks it into
+   `.deps/toolchain`; the build auto-detects it.
+2. Set `TOOLCHAIN_PREFIX` on the command line or in a git-ignored
+   `local.mk` (e.g. `TOOLCHAIN_PREFIX := /opt/mipsel/bin/mipsel-mti-elf-`)
+   to reuse an existing compiler.
+3. Put `mipsel-mti-elf-gcc` on `PATH`.
+
+Then build:
 
 ```sh
-make -j8
+make deps       # fetch NuttX + apps (sparse, pinned to nuttx-13.0.0)
+make toolchain  # optional if a TOOLCHAIN_PREFIX is already set
+make -j8 asd
 ```
 
-The physical artifact is written to:
+`make asd` auto-runs `make deps` if the checkouts are missing.  The
+physical artifact is written to:
 
 ```text
 build/sdcard/bios/bisrv.asd
