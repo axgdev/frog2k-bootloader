@@ -13,13 +13,10 @@
 #define SF2000_REG16(addr)       (*(volatile uint16_t *)SF2000_KSEG1(addr))
 #define SF2000_REG32(addr)       (*(volatile uint32_t *)SF2000_KSEG1(addr))
 
-#define SF2000_MMIO_BASE        0x18800000u
 #define SF2000_UART1_PHYS       0x18818600u
-#define SF2000_UART1_IRQ        17
 
 #define SF2000_GPIO_R_OUT       0x188000f4u
 #define SF2000_GPIO_R_DIR       0x188000f8u
-#define SF2000_PINMUX_R05       0x188004e5u
 #define SF2000_PINMUX_R05_WORD  0x188004e4u
 #define SF2000_BACKLIGHT_BIT    (1u << 5)
 
@@ -101,9 +98,6 @@
 #define SF2000_FRAMEBUFFER_W    320
 #define SF2000_FRAMEBUFFER_H    240
 #define SF2000_FRAMEBUFFER_STRIDE 640
-
-#define SF2000_FRAMEBUFFER_BYTES \
-  (SF2000_FRAMEBUFFER_STRIDE * SF2000_FRAMEBUFFER_H)
 
 /* The vendor GE driver obtains a coherent 0x3c000-byte command arena.  The
  * NuttX image ends at 0x00f00000 and the GMA arena occupies the following

@@ -8,12 +8,9 @@
 
 #include <arch/chip/chip.h>
 
-#define SF2000_AUDIO_RATE              32000u
 #define SF2000_AUDIO_GUARD_BYTES       64u
 #define SF2000_AUDIO_DMA_MONO_S16      0x09100000u
 #define SF2000_AUDIO_DMA_STEREO_S16    0x0b110000u
-#define SF2000_AUDIO_DMA_CONFIG_MASK   0x0f330000u
-#define SF2000_AUDIO_DAC_DEFAULT       0x4200039eu
 #define SF2000_AUDIO_I2S_CONFIG_BASE   0x0000ff01u
 #define SF2000_AUDIO_I2S_UNDERRUN_FADE (1u << 6)
 #define SF2000_AUDIO_VOLUME            0xcbu
