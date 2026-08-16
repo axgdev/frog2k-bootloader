@@ -1062,6 +1062,13 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'linux-loader: jump entry=' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	# The Linux handoff arms the 20 s recovery watchdog (run 359 froze with
+	# a blank screen until power-cycle because the ASD path did not arm it).
+	# The linux-loader then takes over with its own 8 s boot watchdog, so a
+	# healthy boot disarms this within milliseconds; only a pre-main hang
+	# trips it and resets back to this loader for the delay=0 retry.
+	grep -q 'name=nuttx-watchdog-recovery-armed' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'sf2000: early watchdog armed' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'sf2000_buildroot: userspace alive' \

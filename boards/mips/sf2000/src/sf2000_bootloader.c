@@ -2642,7 +2642,18 @@ static int sf2000_boot_image(const char *path, int is_asd)
    * handoff stub, or the payload's own CRT/clock init) resets back to this
    * loader instead of freezing the display.  ASD payloads keep the vendor
    * contract of entering with WDT0 disabled. */
-  if (!is_asd)
+  /* Flat-BIN (UniFrog) and our Linux ASD both manage WDT0 themselves, so a
+   * long recovery count is harmless to a healthy boot while a pre-main hang
+   * (the handoff stub's ROM FatFs re-mount, or the payload's own CRT/clock
+   * init) resets back to this loader instead of freezing the display.
+   * UniFrog re-arms a short count in software_init_hook and disables it
+   * after clock init; the linux-loader arms an 8 s boot watchdog and the
+   * kernel re-arms its own before initcalls.  Run 359: a Linux handoff hang
+   * froze the display with the backlight off until a manual power-cycle
+   * because ASD payloads were assumed to keep WDT0 disabled on entry.  Our
+   * linux.asd is not a vendor ASD, so arm the recovery watchdog for it too;
+   * with delay=0 instant boot the reset boots linux.asd again on its own. */
+  if (!is_asd || is_linux)
     {
       /* UniFrog pre-main hang auto-retry: zero UniFrog's boot-trace magic
        * (uncached) and latch the handoff path and attempt count in the
