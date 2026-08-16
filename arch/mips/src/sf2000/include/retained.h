@@ -104,6 +104,14 @@
  * attempts. */
 #define SF2000_RETAINED_UNIFROG_RETRY_SLOT 59u
 
+/* Linux "started" magic slot (word at 0x068100f0): the screen service
+ * writes SF2000_LINUX_STARTED_MAGIC after its first successful present.
+ * The recovery-retry flow reads it on the next boot to tell a linux that
+ * reached userland (warm reboot / post-start reset take the normal flow)
+ * from a pre-takeover hang (bounded auto-retry, then the menu). */
+#define SF2000_RETAINED_LINUX_STARTED_SLOT 60u
+#define SF2000_LINUX_STARTED_MAGIC 0x4c535441u
+
 #define SF2000_RETAINED_IMAGE_PHASE_BEGIN          1u
 #define SF2000_RETAINED_IMAGE_PHASE_STORAGE_START  2u
 #define SF2000_RETAINED_IMAGE_PHASE_MOUNT          3u

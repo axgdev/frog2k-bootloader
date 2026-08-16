@@ -1064,10 +1064,17 @@ qemu-linux-handoff-smoke: FORCE
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	# The Linux handoff arms the 20 s recovery watchdog (run 359 froze with
 	# a blank screen until power-cycle because the ASD path did not arm it).
-	# The linux-loader then takes over with its own 8 s boot watchdog, so a
-	# healthy boot disarms this within milliseconds; only a pre-main hang
-	# trips it and resets back to this loader for the delay=0 retry.
+	# The linux-loader then re-arms it with its own 20 s boot watchdog right
+	# before the kernel jump (run 360: the loader used to disable WDT0, so a
+	# kernel-side hang froze until power-cycle); the screen service takes
+	# over by re-arming and petting WDT0 at its first present, well inside
+	# the window.  Only a genuine pre-takeover hang trips it, resetting back
+	# to this loader for the bounded delay=0 auto-retry.
 	grep -q 'name=nuttx-watchdog-recovery-armed' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'linux-loader: watchdog armed' \
+		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
+	grep -q 'linux-started magic published' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log
 	grep -q 'sf2000: early watchdog armed' \
 		$(BUILD_DIR)/qemu/nuttx-linux-handoff.log

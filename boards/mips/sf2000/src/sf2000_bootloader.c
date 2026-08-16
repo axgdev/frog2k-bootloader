@@ -2655,36 +2655,48 @@ static int sf2000_boot_image(const char *path, int is_asd)
    * with delay=0 instant boot the reset boots linux.asd again on its own. */
   if (!is_asd || is_linux)
     {
-      /* UniFrog pre-main hang auto-retry: zero UniFrog's boot-trace magic
-       * (uncached) and latch the handoff path and attempt count in the
-       * retained raw block before arming the recovery watchdog.  A hang in
-       * the stub's ROM FatFs re-mount (run 322) or anywhere before UniFrog's
-       * own stub runs leaves the magic zero; the next boot reads it back and
-       * re-boots the same image automatically instead of dropping to the
-       * menu.  Only UniFrog is latched: it is the flat-BIN payload that
-       * unconditionally writes the trace magic on entry, which is what makes
-       * the started/never-started distinction reliable.  The KSEG0 alias of
-       * the trace header is invalidated so a stale dirty line from a previous
-       * UniFrog session cannot resurrect the magic after the uncached zero. */
-      if (sf2000_boot_ends_with_ci(path, "unifrog.bin"))
+      /* Pre-main hang auto-retry: zero the payload's started/never-started
+       * magic (uncached) and latch the handoff path and attempt count in
+       * the retained raw block before arming the recovery watchdog.  A hang
+       * before the payload's own started marker leaves the magic zero; the
+       * next boot reads it back and re-boots the same image automatically
+       * instead of dropping to the menu, at most SF2000_BOOT_RETRY_MAX
+       * consecutive times.  UniFrog writes its trace magic unconditionally
+       * on entry; our linux.asd's screen service writes the linux-started
+       * magic after its first successful present (run 360: the loader
+       * disarmed WDT0, so a linux hang froze until power-cycle - the loader
+       * now re-arms it and this latch bounds the retry).  The KSEG0 alias of
+       * the UniFrog trace header is invalidated so a stale dirty line from a
+       * previous UniFrog session cannot resurrect the magic after the
+       * uncached zero. */
+      if (sf2000_boot_ends_with_ci(path, "unifrog.bin") || is_linux)
         {
-          volatile uint32_t *trace =
-            (volatile uint32_t *)(uintptr_t)SF2000_UNIFROG_TRACE_ADDR;
           volatile uint32_t *raw =
             (volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR;
           char *retry_path =
             (char *)(uintptr_t)SF2000_BOOT_RETRY_PATH_ADDR;
           uint32_t attempts = raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT];
 
-          trace[0] = 0u;
-          trace[2] = 0u;
-          /* Drop any stale cached line of the trace header: the KSEG1 zero
-           * above already fixed RAM, and a leftover dirty line from a
-           * previous UniFrog session would otherwise resurrect the magic on
-           * writeback and defeat the started/never-started check. */
-          __asm__ volatile("cache 0x11, 0(%0)" : :
-                            "r"((uintptr_t)SF2000_UNIFROG_TRACE_ADDR &
-                                0x9fffffffu));
+          if (is_linux)
+            {
+              raw[SF2000_RETAINED_LINUX_STARTED_SLOT] = 0u;
+            }
+          else
+            {
+              volatile uint32_t *trace =
+                (volatile uint32_t *)(uintptr_t)SF2000_UNIFROG_TRACE_ADDR;
+
+              trace[0] = 0u;
+              trace[2] = 0u;
+              /* Drop any stale cached line of the trace header: the KSEG1
+               * zero above already fixed RAM, and a leftover dirty line from
+               * a previous UniFrog session would otherwise resurrect the
+               * magic on writeback and defeat the started/never-started
+               * check. */
+              __asm__ volatile("cache 0x11, 0(%0)" : :
+                                "r"((uintptr_t)SF2000_UNIFROG_TRACE_ADDR &
+                                    0x9fffffffu));
+            }
           strncpy(retry_path, path, SF2000_BOOT_PATH_MAX - 1u);
           retry_path[SF2000_BOOT_PATH_MAX - 1u] = '\0';
           if (attempts < SF2000_BOOT_RETRY_MAX)
@@ -3075,14 +3087,45 @@ int sf2000_boot_try_instant(struct sf2000_input *input)
   sf2000_retained_mark("bootloader-instant-check",
                        SF2000_RETAINED_KIND_BOOT, 1u);
 
-  /* A pending UniFrog recovery retry is owned by the menu flow (it keeps
-   * the attempt counter and the trace-magic check in one place); defer to
-   * bootloader_run so the retry bookkeeping is not duplicated here. */
-  if (((volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR)
-      [SF2000_RETAINED_UNIFROG_RETRY_SLOT] != 0u)
-    {
-      return 1;
-    }
+  /* A pending recovery retry is owned by the menu flow (it keeps the
+   * attempt counter and the started-magic check in one place); defer to
+   * bootloader_run so the retry bookkeeping is not duplicated here.
+   * For linux, only a *pre-takeover* hang leaves the latch pending (the
+   * screen service writes the started magic at its first present), so a
+   * warm instant boot after a healthy session proceeds normally; UniFrog
+   * defers on any pending latch, as before. */
+  {
+    volatile uint32_t *raw =
+      (volatile uint32_t *)(uintptr_t)SF2000_RETAINED_RAW_ADDR;
+    const char *retry_path =
+      (const char *)(uintptr_t)SF2000_BOOT_RETRY_PATH_ADDR;
+
+    if (raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] != 0u)
+      {
+        int retry_is_linux =
+          sf2000_boot_ends_with_ci(retry_path, ".asd");
+
+        if (!retry_is_linux ||
+            raw[SF2000_RETAINED_LINUX_STARTED_SLOT] !=
+              SF2000_LINUX_STARTED_MAGIC)
+          {
+            return 1;
+          }
+        /* The last linux session started (its screen service published the
+         * started magic), so this pending latch is the healthy session's
+         * own handoff record, not a hang: reset the attempt counter here so
+         * the bounded auto-retry counts from the next genuine pre-takeover
+         * hang.  Without this, every healthy instant boot increments the
+         * counter, pinning it at SF2000_BOOT_RETRY_MAX after two boots and
+         * silently disabling the retry that protects the third.  The menu
+         * flow clears the same counter when it sees the magic, so a healthy
+         * countdown boot never accumulates either. */
+        raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] = 0u;
+        sf2000_retained_mark("bootloader-retry-cleared",
+                             SF2000_RETAINED_KIND_BOOT,
+                             SF2000_LINUX_STARTED_MAGIC);
+      }
+  }
 
   have_config = sf2000_boot_config_load(&config_delay) == 0;
   if (!have_config || config_delay != 0u)
@@ -3230,11 +3273,20 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
 
     if (attempts != 0u)
       {
-        if (trace[0] == SF2000_UNIFROG_TRACE_MAGIC)
+        int retry_is_linux =
+          sf2000_boot_ends_with_ci(retry_path, ".asd");
+        uint32_t started = retry_is_linux
+                             ? raw[SF2000_RETAINED_LINUX_STARTED_SLOT]
+                             : trace[0];
+        uint32_t started_magic = retry_is_linux
+                             ? SF2000_LINUX_STARTED_MAGIC
+                             : SF2000_UNIFROG_TRACE_MAGIC;
+
+        if (started == started_magic)
           {
             raw[SF2000_RETAINED_UNIFROG_RETRY_SLOT] = 0u;
             sf2000_retained_mark("bootloader-retry-cleared",
-                                 SF2000_RETAINED_KIND_BOOT, trace[2]);
+                                 SF2000_RETAINED_KIND_BOOT, started);
           }
         else if (attempts >= SF2000_BOOT_RETRY_MAX ||
                  retry_path[0] == '\0')
@@ -3258,7 +3310,7 @@ void sf2000_bootloader_run(struct sf2000_nuttx_frontend *frontend,
                 sf2000_retained_mark("bootloader-retry",
                                      SF2000_RETAINED_KIND_BOOT, attempts);
                 strcpy(g_boot_status, "Auto-retrying last image...");
-                if (sf2000_boot_image(retry_path, 0) == 0)
+                if (sf2000_boot_image(retry_path, retry_is_linux) == 0)
                   {
                     for (;;)
                       {
